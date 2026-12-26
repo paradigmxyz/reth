@@ -23,12 +23,13 @@ use futures::{
     future::{self, Either},
     io, stream, FutureExt, StreamExt,
 };
-use reth_ecies::{stream::ECIESStream, ECIESError};
+use reth_concurrency::_async::time;
+use reth_ecies::{stream::ECIESStream, ECIESError, FrameSizeWidth};
 use reth_eth_wire::{
-    errors::EthStreamError, handshake::EthRlpxHandshake, multiplex::RlpxProtocolMultiplexer,
-    BlockRangeUpdate, Capabilities, DisconnectReason, EthSnapStream, EthStream, EthVersion,
-    HelloMessageWithProtocols, NetworkPrimitives, UnauthedP2PStream, UnifiedStatus,
-    HANDSHAKE_TIMEOUT,
+    errors::EthStreamError, handshake::EthRlpxHandshake, max_frame_size_for_payload,
+    multiplex::RlpxProtocolMultiplexer, BlockRangeUpdate, Capabilities, DisconnectReason,
+    EthSnapStream, EthStream, EthVersion, HelloMessageWithProtocols, NetworkPrimitives,
+    UnauthedP2PStream, UnifiedStatus, HANDSHAKE_TIMEOUT,
 };
 use reth_ethereum_forks::{ForkFilter, ForkId, ForkTransition, Head};
 use reth_metrics::common::mpsc::MeteredPollSender;
@@ -129,10 +130,8 @@ pub struct SessionManager<N: NetworkPrimitives> {
     metrics: SessionManagerMetrics,
     /// The [`EthRlpxHandshake`] is used to perform the initial handshake with the peer.
     handshake: Arc<dyn EthRlpxHandshake>,
-    /// Maximum allowed ETH message size for post-handshake ETH/Snap streams.
-    eth_max_message_size: usize,
-    /// Maximum uncompressed size of a message payload on the `p2p` stream.
-    p2p_max_payload_size: usize,
+    /// Message size limits and frame format of new sessions.
+    message_config: SessionMessageConfig,
     /// Shared local range information that gets propagated to active sessions.
     /// This represents the range of blocks that this node can serve to other peers.
     local_range_info: BlockRangeInfo,
@@ -157,6 +156,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
         handshake: Arc<dyn EthRlpxHandshake>,
         eth_max_message_size: usize,
         p2p_max_payload_size: usize,
+        rlpx_frame_size_width: FrameSizeWidth,
         reject_block_announcements: bool,
     ) -> Self {
         let (pending_sessions_tx, pending_sessions_rx) = mpsc::channel(config.session_event_buffer);
@@ -193,8 +193,11 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             disconnections_counter: Default::default(),
             metrics: Default::default(),
             handshake,
-            eth_max_message_size,
-            p2p_max_payload_size,
+            message_config: SessionMessageConfig {
+                eth_max_message_size,
+                p2p_max_payload_size,
+                rlpx_frame_size_width,
+            },
             local_range_info,
             reject_block_announcements,
         }
@@ -241,6 +244,9 @@ impl<N: NetworkPrimitives> SessionManager<N> {
     }
 
     /// Adds an additional protocol handler to the `RLPx` sub-protocol list.
+    ///
+    /// Callers reject the protocol first if built-in `snap/2` is enabled (see
+    /// [`NetworkError::SnapWithSubprotocols`](crate::error::NetworkError::SnapWithSubprotocols)).
     pub(crate) fn add_rlpx_sub_protocol(&mut self, protocol: impl IntoRlpxSubProtocol) {
         self.extra_protocols.push(protocol)
     }
@@ -252,7 +258,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
     }
 
     /// Spawns the given future onto a new task that is tracked in the `spawned_tasks`
-    /// [`JoinSet`](tokio::task::JoinSet).
+    /// [`JoinSet`](reth_concurrency::_async::task::JoinSet).
     fn spawn<F>(&self, f: F)
     where
         F: Future<Output = ()> + Send + 'static,
@@ -326,8 +332,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             pending_events.clone(),
             start_pending_incoming_session(
                 self.handshake.clone(),
-                self.eth_max_message_size,
-                self.p2p_max_payload_size,
+                self.message_config,
                 disconnect_rx,
                 session_id,
                 stream,
@@ -381,8 +386,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             pending_events.clone(),
             start_pending_outbound_session(
                 self.handshake.clone(),
-                self.eth_max_message_size,
-                self.p2p_max_payload_size,
+                self.message_config,
                 disconnect_rx,
                 pending_events,
                 session_id,
@@ -468,8 +472,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
     /// Closes a completed handshake that will not become an active session.
     fn disconnect_pending_connection(&self, conn: EthRlpxConnection<N>, reason: DisconnectReason) {
         self.spawn(async move {
-            let _ =
-                tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.into_inner().disconnect(reason)).await;
+            let _ = time::timeout(HANDSHAKE_TIMEOUT, conn.into_inner().disconnect(reason)).await;
         });
     }
 
@@ -495,14 +498,16 @@ impl<N: NetworkPrimitives> SessionManager<N> {
 
         let guard = self.disconnections_counter.clone();
         let secret_key = self.secret_key;
+        let message_config = self.message_config;
 
         self.spawn(async move {
             trace!(
                 target: "net::session",
                 "gracefully disconnecting incoming connection"
             );
-            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
-                if let Ok(stream) = get_ecies_stream(stream, secret_key, Direction::Incoming).await
+            let _ = time::timeout(HANDSHAKE_TIMEOUT, async move {
+                if let Ok(stream) =
+                    get_ecies_stream(stream, secret_key, Direction::Incoming, message_config).await
                 {
                     let mut unauth = UnauthedP2PStream::new(stream);
                     let _ = unauth.send_disconnect(reason).await;
@@ -605,8 +610,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             let session_id = match &event {
                 PendingSessionEvent::Established { session_id, .. } |
                 PendingSessionEvent::Disconnected { session_id, .. } |
-                PendingSessionEvent::OutgoingConnectionError { session_id, .. } |
-                PendingSessionEvent::EciesAuthError { session_id, .. } => session_id,
+                PendingSessionEvent::OutgoingConnectionError { session_id, .. } => session_id,
             };
             // Canceled attempts must not affect a replacement session for the same peer.
             if self.remove_pending_session(session_id).is_some() {
@@ -679,8 +683,8 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 // BlockRangeUpdate immediately after connection (which can cause issues with
                 // peers that don't properly handle the message).
                 let range_update_interval = (conn.version() >= EthVersion::Eth69).then(|| {
-                    let start = tokio::time::Instant::now() + RANGE_UPDATE_INTERVAL;
-                    let mut interval = tokio::time::interval_at(start, RANGE_UPDATE_INTERVAL);
+                    let start = time::Instant::now() + RANGE_UPDATE_INTERVAL;
+                    let mut interval = time::interval_at(start, RANGE_UPDATE_INTERVAL);
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     interval
                 });
@@ -729,6 +733,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                     range_update_interval,
                     last_sent_latest_block: None,
                     disconnect_deadline: None,
+                    breach: None,
                 };
 
                 let supports_snap = session.conn.supports_snap();
@@ -810,30 +815,6 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                     "connection refused"
                 );
                 Poll::Ready(SessionEvent::OutgoingConnectionError { remote_addr, peer_id, error })
-            }
-            PendingSessionEvent::EciesAuthError { remote_addr, session_id, error, direction } => {
-                trace!(
-                    target: "net::session",
-                    %error,
-                    ?session_id,
-                    ?remote_addr,
-                    "ecies auth failed"
-                );
-                match direction {
-                    Direction::Incoming => {
-                        Poll::Ready(SessionEvent::IncomingPendingSessionClosed {
-                            remote_addr,
-                            error: Some(PendingSessionHandshakeError::Ecies(error)),
-                        })
-                    }
-                    Direction::Outgoing(peer_id) => {
-                        Poll::Ready(SessionEvent::OutgoingPendingSessionClosed {
-                            remote_addr,
-                            peer_id,
-                            error: Some(PendingSessionHandshakeError::Ecies(error)),
-                        })
-                    }
-                }
             }
         }
     }
@@ -978,10 +959,10 @@ pub enum SessionEvent<N: NetworkPrimitives> {
 pub enum PendingSessionHandshakeError {
     /// The pending session failed due to an error while establishing the `eth` stream
     #[error(transparent)]
-    Eth(EthStreamError),
+    Eth(#[from] EthStreamError),
     /// The pending session failed due to an error while establishing the ECIES stream
     #[error(transparent)]
-    Ecies(ECIESError),
+    Ecies(#[from] ECIESError),
     /// Thrown when the authentication timed out
     #[error("authentication timed out")]
     Timeout,
@@ -1025,7 +1006,7 @@ pub(crate) async fn pending_session_with_timeout<F, N: NetworkPrimitives>(
 ) where
     F: Future<Output = ()>,
 {
-    if tokio::time::timeout(timeout, f).await.is_err() {
+    if time::timeout(timeout, f).await.is_err() {
         trace!(target: "net::session", ?remote_addr, ?direction, "pending session timed out");
         let event = PendingSessionEvent::Disconnected {
             remote_addr,
@@ -1037,14 +1018,24 @@ pub(crate) async fn pending_session_with_timeout<F, N: NetworkPrimitives>(
     }
 }
 
+// Message size limits and frame format that every new session of a [`SessionManager`] uses.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionMessageConfig {
+    // Maximum allowed ETH message size for post-handshake ETH/Snap streams.
+    pub(crate) eth_max_message_size: usize,
+    // Maximum uncompressed size of a message payload on the `p2p` stream.
+    pub(crate) p2p_max_payload_size: usize,
+    // Width of the `frame-size` field in `RLPx` frame headers.
+    pub(crate) rlpx_frame_size_width: FrameSizeWidth,
+}
+
 /// Starts the authentication process for a connection initiated by a remote peer.
 ///
 /// This will wait for the _incoming_ handshake request and answer it.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn start_pending_incoming_session<N: NetworkPrimitives>(
     handshake: Arc<dyn EthRlpxHandshake>,
-    eth_max_message_size: usize,
-    p2p_max_payload_size: usize,
+    message_config: SessionMessageConfig,
     disconnect_rx: oneshot::Receiver<()>,
     session_id: SessionId,
     stream: TcpStream,
@@ -1058,8 +1049,7 @@ pub(crate) async fn start_pending_incoming_session<N: NetworkPrimitives>(
 ) {
     authenticate(
         handshake,
-        eth_max_message_size,
-        p2p_max_payload_size,
+        message_config,
         disconnect_rx,
         events,
         stream,
@@ -1080,8 +1070,7 @@ pub(crate) async fn start_pending_incoming_session<N: NetworkPrimitives>(
 #[expect(clippy::too_many_arguments)]
 async fn start_pending_outbound_session<N: NetworkPrimitives>(
     handshake: Arc<dyn EthRlpxHandshake>,
-    eth_max_message_size: usize,
-    p2p_max_payload_size: usize,
+    message_config: SessionMessageConfig,
     mut disconnect_rx: oneshot::Receiver<()>,
     events: mpsc::Sender<PendingSessionEvent<N>>,
     session_id: SessionId,
@@ -1093,7 +1082,7 @@ async fn start_pending_outbound_session<N: NetworkPrimitives>(
     fork_filter: ForkFilter,
     extra_handlers: RlpxSubProtocolHandlers,
 ) {
-    let connection = tokio::select! {
+    let connection = reth_concurrency::_async::select! {
         _ = &mut disconnect_rx => {
             let _ = events.send(PendingSessionEvent::Disconnected {
                 remote_addr,
@@ -1126,8 +1115,7 @@ async fn start_pending_outbound_session<N: NetworkPrimitives>(
     };
     authenticate(
         handshake,
-        eth_max_message_size,
-        p2p_max_payload_size,
+        message_config,
         disconnect_rx,
         events,
         stream,
@@ -1147,8 +1135,7 @@ async fn start_pending_outbound_session<N: NetworkPrimitives>(
 #[expect(clippy::too_many_arguments)]
 async fn authenticate<N: NetworkPrimitives>(
     handshake: Arc<dyn EthRlpxHandshake>,
-    eth_max_message_size: usize,
-    p2p_max_payload_size: usize,
+    message_config: SessionMessageConfig,
     disconnect_rx: oneshot::Receiver<()>,
     events: mpsc::Sender<PendingSessionEvent<N>>,
     stream: TcpStream,
@@ -1163,23 +1150,17 @@ async fn authenticate<N: NetworkPrimitives>(
 ) {
     let local_addr = stream.local_addr().ok();
     let auth = async move {
-        let stream = match get_ecies_stream(stream, secret_key, direction).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                return PendingSessionEvent::EciesAuthError {
-                    remote_addr,
-                    session_id,
-                    error,
-                    direction,
-                }
-            }
-        };
-
-        let unauthed = UnauthedP2PStream::new(stream).with_max_payload_size(p2p_max_payload_size);
+        let stream = get_ecies_stream(stream, secret_key, direction, message_config)
+            .await
+            .inspect_err(|error| {
+                trace!(target: "net::session", %error, ?session_id, ?remote_addr, "ecies auth failed")
+            })?;
+        let unauthed = UnauthedP2PStream::new(stream)
+            .with_max_payload_size(message_config.p2p_max_payload_size);
 
         authenticate_stream(
             handshake,
-            eth_max_message_size,
+            message_config.eth_max_message_size,
             unauthed,
             session_id,
             remote_addr,
@@ -1206,24 +1187,37 @@ async fn authenticate<N: NetworkPrimitives>(
                 .await;
         }
         Either::Right((res, _)) => {
-            let _ = events.send(res).await;
+            let event = res.unwrap_or_else(|error| PendingSessionEvent::Disconnected {
+                remote_addr,
+                session_id,
+                direction,
+                error: Some(error),
+            });
+            let _ = events.send(event).await;
         }
     }
 }
 
-/// Returns an [`ECIESStream`] if it can be built. If not, send a
-/// [`PendingSessionEvent::EciesAuthError`] and returns `None`
+/// Returns an [`ECIESStream`] if it can be built. If not, returns the [`ECIESError`], which
+/// [`authenticate`] reports as [`PendingSessionEvent::Disconnected`].
+///
+/// The stream uses the configured frame size width and rejects frames larger than the worst-case
+/// compressed size of a `p2p_max_payload_size` payload.
 async fn get_ecies_stream<Io: AsyncRead + AsyncWrite + Unpin>(
     stream: Io,
     secret_key: SecretKey,
     direction: Direction,
+    message_config: SessionMessageConfig,
 ) -> Result<ECIESStream<Io>, ECIESError> {
-    match direction {
-        Direction::Incoming => ECIESStream::incoming(stream, secret_key).await,
+    let mut stream = match direction {
+        Direction::Incoming => ECIESStream::incoming(stream, secret_key).await?,
         Direction::Outgoing(remote_peer_id) => {
-            ECIESStream::connect(stream, secret_key, remote_peer_id).await
+            ECIESStream::connect(stream, secret_key, remote_peer_id).await?
         }
-    }
+    };
+    stream.set_frame_size_width(message_config.rlpx_frame_size_width);
+    stream.set_max_frame_size(max_frame_size_for_payload(message_config.p2p_max_payload_size));
+    Ok(stream)
 }
 
 /// Authenticate the stream via handshake
@@ -1245,24 +1239,15 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     mut status: UnifiedStatus,
     fork_filter: ForkFilter,
     mut extra_handlers: RlpxSubProtocolHandlers,
-) -> PendingSessionEvent<N> {
+) -> Result<PendingSessionEvent<N>, PendingSessionHandshakeError> {
     // Add extra protocols to the hello message
     extra_handlers.retain(|handler| hello.try_add_protocol(handler.protocol()).is_ok());
 
     let authenticated_peer_id = stream.inner().remote_id();
 
     // conduct the p2p rlpx handshake and return the rlpx authenticated stream
-    let (mut p2p_stream, their_hello) = match stream.handshake(hello).await {
-        Ok(stream_res) => stream_res,
-        Err(err) => {
-            return PendingSessionEvent::Disconnected {
-                remote_addr,
-                session_id,
-                direction,
-                error: Some(PendingSessionHandshakeError::Eth(err.into())),
-            }
-        }
-    };
+    let (mut p2p_stream, their_hello) =
+        stream.handshake(hello).await.map_err(EthStreamError::from)?;
 
     // The ECIES handshake proved possession of this key, so it is the only trustworthy identity of
     // the connection. Everything the peer states in `Hello` is unauthenticated.
@@ -1273,14 +1258,9 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     if their_hello.id != authenticated_peer_id {
         let _ = p2p_stream.disconnect(DisconnectReason::UnexpectedHandshakeIdentity).await;
 
-        return PendingSessionEvent::Disconnected {
-            remote_addr,
-            session_id,
-            direction,
-            error: Some(PendingSessionHandshakeError::UnexpectedHandshakeIdentity(
-                GotExpected { got: their_hello.id, expected: authenticated_peer_id }.into(),
-            )),
-        }
+        return Err(PendingSessionHandshakeError::UnexpectedHandshakeIdentity(
+            GotExpected { got: their_hello.id, expected: authenticated_peer_id }.into(),
+        ))
     }
 
     // if we have extra handlers, check if it must be supported by the remote
@@ -1299,79 +1279,44 @@ async fn authenticate_stream<N: NetworkPrimitives>(
                 authenticated_peer_id,
             ) == OnNotSupported::Disconnect
             {
-                return PendingSessionEvent::Disconnected {
-                    remote_addr,
-                    session_id,
-                    direction,
-                    error: Some(PendingSessionHandshakeError::UnsupportedExtraCapability),
-                };
+                return Err(PendingSessionHandshakeError::UnsupportedExtraCapability)
             }
         }
     }
 
     // Ensure we negotiated mandatory eth protocol
-    let eth_version = match p2p_stream.shared_capabilities().eth_version() {
-        Ok(version) => version,
-        Err(err) => {
-            return PendingSessionEvent::Disconnected {
-                remote_addr,
-                session_id,
-                direction,
-                error: Some(PendingSessionHandshakeError::Eth(err.into())),
-            }
-        }
-    };
+    let eth_version =
+        p2p_stream.shared_capabilities().eth_version().map_err(EthStreamError::from)?;
 
     // Before trying status handshake, set up the version to negotiated shared version
     status.set_eth_version(eth_version);
 
-    let (conn, their_status) = if p2p_stream.shared_capabilities().len() == 1 {
+    let (mut conn, their_status) = if p2p_stream.shared_capabilities().len() == 1 {
         // if the shared caps are 1, we know both support the eth version
         // if the hello handshake was successful we can try status handshake
 
         // perform the eth protocol handshake
-        match handshake
+        let their_status = handshake
             .handshake(&mut p2p_stream, status, fork_filter.clone(), HANDSHAKE_TIMEOUT)
-            .await
-        {
-            Ok(their_status) => {
-                let eth_stream =
-                    EthStream::with_max_message_size(eth_version, p2p_stream, eth_max_message_size);
-                (eth_stream.into(), their_status)
-            }
-            Err(err) => {
-                return PendingSessionEvent::Disconnected {
-                    remote_addr,
-                    session_id,
-                    direction,
-                    error: Some(PendingSessionHandshakeError::Eth(err)),
-                }
-            }
-        }
+            .await?;
+        let eth_stream =
+            EthStream::with_max_message_size(eth_version, p2p_stream, eth_max_message_size);
+        (eth_stream.into(), their_status)
     } else if p2p_stream.shared_capabilities().is_exact_eth_snap_v2() {
-        // Exactly `eth` + `snap/2` (no other extras): use the dedicated stream instead of the
-        // general-purpose satellite multiplexer. If `snap/2` is negotiated alongside other extra
-        // capabilities, fall through to the satellite path — the dedicated stream only composes
-        // `eth` and `snap/2`.
-        match EthSnapStream::handshake(
+        // Exactly `eth` + `snap/2` (no other extras): use the dedicated stream, the only one that
+        // serves `snap/2`. It is deliberately not routed through the satellite multiplexer, see
+        // <https://github.com/paradigmxyz/reth/pull/25752>. Built-in `snap/2` combined with other
+        // subprotocols is rejected at startup and on registration, so a session that negotiated
+        // `snap/2` always shares exactly these two capabilities.
+        let (stream, their_status) = EthSnapStream::handshake(
             p2p_stream,
             status,
             fork_filter,
             handshake,
             eth_max_message_size,
         )
-        .await
-        {
-            Ok((stream, their_status)) => (stream.into(), their_status),
-            Err(err) => {
-                return PendingSessionEvent::Disconnected {
-                    remote_addr,
-                    session_id,
-                    direction,
-                    error: Some(PendingSessionHandshakeError::Eth(err)),
-                }
-            }
-        }
+        .await?;
+        (stream.into(), their_status)
     } else {
         let mut multiplex_stream = RlpxProtocolMultiplexer::new(p2p_stream);
         let (protocol_start, protocol_ready) = watch::channel(false);
@@ -1401,29 +1346,22 @@ async fn authenticate_stream<N: NetworkPrimitives>(
                 .expect("remaining handler capability was negotiated");
         }
 
-        let (multiplex_stream, their_status) = match multiplex_stream
+        let (multiplex_stream, their_status) = multiplex_stream
             .into_eth_satellite_stream(status, fork_filter, handshake, eth_max_message_size)
-            .await
-        {
-            Ok((multiplex_stream, their_status)) => (multiplex_stream, their_status),
-            Err(err) => {
-                return PendingSessionEvent::Disconnected {
-                    remote_addr,
-                    session_id,
-                    direction,
-                    error: Some(PendingSessionHandshakeError::Eth(err)),
-                }
-            }
-        };
+            .await?;
         protocol_start.send_replace(true);
 
         (multiplex_stream.into(), their_status)
     };
 
+    // The limit applies after the Status handshake, which keeps its own. Oversized eth frames are
+    // then rejected from their snappy header, before any frame is decompressed.
+    EthRlpxConnection::inner_mut(&mut conn).set_eth_max_message_size(eth_max_message_size);
+
     // `port` field is effectively deprecated, so we treat 0 value as a missing port.
     let peer_listen_port = (their_hello.port != 0).then_some(their_hello.port);
 
-    PendingSessionEvent::Established {
+    Ok(PendingSessionEvent::Established {
         session_id,
         remote_addr,
         local_addr,
@@ -1434,5 +1372,5 @@ async fn authenticate_stream<N: NetworkPrimitives>(
         direction,
         client_id: their_hello.client_version,
         peer_listen_port,
-    }
+    })
 }

@@ -15,13 +15,14 @@ use alloy_consensus::{BlockHeader, Sealable};
 use alloy_primitives::{BlockNumber, B256, U256};
 use alloy_rlp::Encodable;
 use eyre::{eyre, Result};
+use reth_concurrency::sync::time::Instant;
 use reth_era::era1::types::execution::MAX_BLOCKS_PER_ERA1;
 use reth_fs_util as fs;
 use reth_primitives_traits::{Block, Receipt};
 use reth_storage_api::{BlockNumReader, BlockReader, HeaderProvider, ReceiptProvider};
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tracing::{info, warn};
 
@@ -292,39 +293,21 @@ where
     Ok(blocks)
 }
 
-/// Determines the actual last block number that can be exported.
-///
-/// Uses a `headers_range` fallback when `best_block_number` is stale due to static file storage.
-fn determine_export_range<P>(provider: &P, config: &ExportConfig) -> Result<BlockNumber>
-where
-    P: HeaderProvider + BlockNumReader,
-{
+/// Caps the requested export range at the last known canonical header.
+fn determine_export_range(
+    provider: &impl BlockNumReader,
+    config: &ExportConfig,
+) -> Result<BlockNumber> {
     let best_block_number = provider.best_block_number()?;
 
     if best_block_number >= config.last_block_number {
         return Ok(config.last_block_number);
     }
 
-    warn!(
-        "Last block {} is beyond current head {}, setting last = head",
-        config.last_block_number, best_block_number
-    );
-
-    // Check if more blocks are actually available beyond what `best_block_number()` reports.
-    match provider.headers_range(best_block_number..=config.last_block_number) {
-        Ok(headers) => match headers.last() {
-            Some(last_header) => {
-                let highest_block = last_header.number();
-                info!("Found highest available block {} via headers_range", highest_block);
-                Ok(highest_block)
-            }
-            None => {
-                warn!("No headers found in range, using best_block_number {}", best_block_number);
-                Ok(best_block_number)
-            }
-        },
-        Err(_) => {
-            warn!("headers_range failed, using best_block_number {}", best_block_number);
+    match provider.last_block_number() {
+        Ok(last_header) => Ok(last_header.clamp(best_block_number, config.last_block_number)),
+        Err(err) => {
+            warn!(%err, best_block_number, "Failed to read canonical header tip, using best block number");
             Ok(best_block_number)
         }
     }
@@ -372,8 +355,14 @@ impl ExportProgress {
 
 #[cfg(test)]
 mod tests {
-    use super::ExportConfig;
-    use reth_era::era1::types::execution::MAX_BLOCKS_PER_ERA1;
+    use super::*;
+    use alloy_consensus::Header;
+    use reth_primitives_traits::SealedHeader;
+    use reth_provider::{
+        test_utils::{create_test_provider_factory, insert_headers},
+        StageCheckpointWriter,
+    };
+    use reth_stages_types::{StageCheckpoint, StageId};
     use tempfile::tempdir;
 
     #[test]
@@ -414,5 +403,28 @@ mod tests {
         let result = oversized_config.validate();
         assert!(result.is_err(), "Oversized blocks per file should fail validation");
         assert!(result.unwrap_err().to_string().contains("exceeds ERA1 limit"));
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn export_range_uses_the_canonical_header_tip() {
+        let factory = create_test_provider_factory();
+        let mut parent_hash = B256::ZERO;
+        let headers = [0, 1, 2].map(|number| {
+            let header =
+                SealedHeader::seal_slow(Header { number, parent_hash, ..Default::default() });
+            parent_hash = header.hash();
+            header
+        });
+        insert_headers(&factory, &headers);
+        let provider = factory.provider_rw().unwrap().0;
+
+        for (finish, requested, expected) in
+            [(0, 1, 1), (0, 2, 2), (0, 3, 2), (0, u64::MAX, 2), (3, 4, 3), (3, 1, 1)]
+        {
+            provider.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(finish)).unwrap();
+            let config = ExportConfig { last_block_number: requested, ..Default::default() };
+            assert_eq!(determine_export_range(&provider, &config).unwrap(), expected);
+        }
     }
 }

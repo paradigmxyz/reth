@@ -34,7 +34,7 @@
 
 use std::{future::Future, time::Duration};
 
-use tokio::time::{timeout, Timeout};
+use reth_concurrency::_async::time::{timeout, Timeout};
 
 pub mod helpers;
 pub mod mocks;

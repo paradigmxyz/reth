@@ -6,7 +6,11 @@
 
 use super::RocksDBProvider;
 use crate::StaticFileProviderFactory;
-use alloy_primitives::BlockNumber;
+use alloy_genesis::Genesis;
+use alloy_primitives::{
+    map::{AddressSet, HashSet},
+    BlockNumber,
+};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_db::models::{storage_sharded_key::StorageShardedKey, ShardedKey};
 use reth_db_api::{table::Value, tables};
@@ -14,11 +18,10 @@ use reth_primitives_traits::NodePrimitives;
 use reth_stages_types::StageId;
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_api::{
-    BlockBodyIndicesProvider, ChangeSetReader, DBProvider, StageCheckpointReader,
+    BlockBodyIndicesProvider, BlockHashReader, ChangeSetReader, DBProvider, StageCheckpointReader,
     StorageChangeSetReader, StorageSettingsCache, TransactionsProviderExt,
 };
 use reth_storage_errors::provider::ProviderResult;
-use std::collections::HashSet;
 
 /// Batch size for changeset iteration during history healing.
 /// Balances memory usage against iteration overhead.
@@ -40,6 +43,7 @@ impl RocksDBProvider {
     ///
     /// For `StoragesHistory` and `AccountsHistory`:
     /// - Uses changesets to heal stale entries when static file tip > checkpoint.
+    /// - Restores missing genesis entries when static file tip and checkpoint are both 0.
     ///
     /// # Requirements
     ///
@@ -256,6 +260,7 @@ impl RocksDBProvider {
     /// Heals the `StoragesHistory` table by removing stale entries.
     ///
     /// Returns an unwind target if static file tip is behind checkpoint (cannot heal).
+    /// If the checkpoint and the tip are both 0, restores missing genesis entries.
     /// Otherwise iterates changesets in batches to identify and unwind affected keys.
     fn heal_storages_history<Provider>(
         &self,
@@ -292,6 +297,13 @@ impl RocksDBProvider {
         }
 
         if sf_tip == checkpoint {
+            // An interrupted stage drop can leave the index cleared without its genesis entries.
+            if checkpoint == 0 &&
+                self.first::<tables::StoragesHistory>()?.is_none() &&
+                stored_genesis_matches(provider)?
+            {
+                self.insert_genesis_storages_history(provider.chain_spec().genesis())?;
+            }
             return Ok(None);
         }
 
@@ -303,19 +315,7 @@ impl RocksDBProvider {
             );
             self.clear::<tables::StoragesHistory>()?;
 
-            let chain_spec = provider.chain_spec();
-            let genesis = chain_spec.genesis();
-            let list = tables::BlockNumberList::new([0]).expect("single block always fits");
-            for (addr, account) in &genesis.alloc {
-                if let Some(storage) = &account.storage {
-                    for key in storage.keys() {
-                        self.put::<tables::StoragesHistory>(
-                            StorageShardedKey::last(*addr, *key),
-                            &list,
-                        )?;
-                    }
-                }
-            }
+            self.insert_genesis_storages_history(provider.chain_spec().genesis())?;
 
             return Ok(None);
         }
@@ -369,6 +369,7 @@ impl RocksDBProvider {
     /// Heals the `AccountsHistory` table by removing stale entries.
     ///
     /// Returns an unwind target if static file tip is behind checkpoint (cannot heal).
+    /// If the checkpoint and the tip are both 0, restores missing genesis entries.
     /// Otherwise iterates changesets in batches to identify and unwind affected keys.
     fn heal_accounts_history<Provider>(
         &self,
@@ -405,6 +406,13 @@ impl RocksDBProvider {
         }
 
         if sf_tip == checkpoint {
+            // An interrupted stage drop can leave the index cleared without its genesis entries.
+            if checkpoint == 0 &&
+                self.first::<tables::AccountsHistory>()?.is_none() &&
+                stored_genesis_matches(provider)?
+            {
+                self.insert_genesis_accounts_history(provider.chain_spec().genesis())?;
+            }
             return Ok(None);
         }
 
@@ -416,12 +424,7 @@ impl RocksDBProvider {
             );
             self.clear::<tables::AccountsHistory>()?;
 
-            let chain_spec = provider.chain_spec();
-            let genesis = chain_spec.genesis();
-            let list = tables::BlockNumberList::new([0]).expect("single block always fits");
-            for addr in genesis.alloc.keys() {
-                self.put::<tables::AccountsHistory>(ShardedKey::last(*addr), &list)?;
-            }
+            self.insert_genesis_accounts_history(provider.chain_spec().genesis())?;
 
             return Ok(None);
         }
@@ -445,7 +448,8 @@ impl RocksDBProvider {
 
             let changesets = provider.account_changesets_range(batch_start..=batch_end)?;
 
-            let mut addresses = HashSet::with_capacity(changesets.len());
+            let mut addresses =
+                AddressSet::with_capacity_and_hasher(changesets.len(), Default::default());
             addresses.extend(changesets.iter().map(|(_, cs)| cs.address));
             let unwind_from = checkpoint + 1;
             let indices: Vec<_> = addresses.into_iter().map(|addr| (addr, unwind_from)).collect();
@@ -470,6 +474,51 @@ impl RocksDBProvider {
 
         Ok(None)
     }
+
+    // Writes the genesis storage history in one batch, so a crash leaves all of it or none.
+    fn insert_genesis_storages_history(&self, genesis: &Genesis) -> ProviderResult<()> {
+        let list = tables::BlockNumberList::new([0]).expect("single block always fits");
+        let mut batch = self.batch();
+        for (addr, account) in &genesis.alloc {
+            if let Some(storage) = &account.storage {
+                for key in storage.keys() {
+                    batch.put::<tables::StoragesHistory>(
+                        StorageShardedKey::last(*addr, *key),
+                        &list,
+                    )?;
+                }
+            }
+        }
+        // Genesis can have no storage, and a commit panics on a read-only store.
+        if batch.is_empty() {
+            return Ok(());
+        }
+        batch.commit()
+    }
+
+    // Writes the genesis account history in one batch, so a crash leaves all of it or none.
+    fn insert_genesis_accounts_history(&self, genesis: &Genesis) -> ProviderResult<()> {
+        let list = tables::BlockNumberList::new([0]).expect("single block always fits");
+        let mut batch = self.batch();
+        for addr in genesis.alloc.keys() {
+            batch.put::<tables::AccountsHistory>(ShardedKey::last(*addr), &list)?;
+        }
+        // Genesis can have no accounts, and a commit panics on a read-only store.
+        if batch.is_empty() {
+            return Ok(());
+        }
+        batch.commit()
+    }
+}
+
+// Returns whether the stored genesis block is the chain spec's. Startup rejects a mismatch only
+// after the consistency check, so the check must not write another chain's genesis entries.
+fn stored_genesis_matches<Provider>(provider: &Provider) -> ProviderResult<bool>
+where
+    Provider: StaticFileProviderFactory + ChainSpecProvider,
+{
+    let stored = provider.static_file_provider().block_hash(0)?;
+    Ok(stored == Some(provider.chain_spec().genesis_hash()))
 }
 
 #[cfg(test)]
@@ -480,9 +529,12 @@ mod tests {
     use crate::{
         init::insert_genesis_history,
         providers::{rocksdb::RocksDBBuilder, static_file::StaticFileWriter},
-        test_utils::{create_test_provider_factory, create_test_provider_factory_with_chain_spec},
-        BlockWriter, DatabaseProviderFactory, RocksDBProviderFactory, StageCheckpointWriter,
-        TransactionsProvider,
+        test_utils::{
+            create_test_provider_factory, create_test_provider_factory_with_chain_spec,
+            MockNodeTypesWithDB,
+        },
+        BlockWriter, DatabaseProviderFactory, ProviderFactory, RocksDBProviderFactory,
+        StageCheckpointWriter, TransactionsProvider,
     };
     use alloy_primitives::{Address, B256, U256};
     use reth_chainspec::MAINNET;
@@ -502,7 +554,18 @@ mod tests {
     use reth_testing_utils::generators::{self, BlockRangeParams};
     use tempfile::TempDir;
 
-    #[test]
+    // Stores the genesis header under the given hash.
+    fn store_genesis_header(
+        factory: &ProviderFactory<MockNodeTypesWithDB>,
+        hash: B256,
+    ) -> ProviderResult<()> {
+        let static_files = factory.static_file_provider();
+        let mut writer = static_files.latest_writer(StaticFileSegment::Headers)?;
+        writer.append_header(factory.chain_spec().genesis_header(), &hash)?;
+        writer.commit()
+    }
+
+    #[reth_concurrency::test]
     fn test_first_last_empty_rocksdb() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path())
@@ -519,7 +582,7 @@ mod tests {
         assert!(last.is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_first_last_with_data() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path())
@@ -537,7 +600,8 @@ mod tests {
         assert_eq!(last.unwrap().1, 100);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_empty_rocksdb_no_checkpoint_is_ok() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -557,13 +621,17 @@ mod tests {
     /// an expensive healing loop. Previously, when `sf_tip` > `checkpoint=0`, the healer
     /// would iterate billions of transactions from static files for no effect, causing
     /// the node to hang on startup with MDBX read transaction timeouts.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_checkpoint_zero_empty_rocksdb_returns_early() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
+
+        // The stored genesis belongs to another chain, so its entries must not be restored.
+        store_genesis_header(&factory, B256::ZERO).unwrap();
 
         // No checkpoints set — all default to 0 via unwrap_or(0).
         // RocksDB tables are empty.
@@ -581,7 +649,8 @@ mod tests {
         assert_eq!(rocksdb.iter::<tables::AccountsHistory>().unwrap().count(), 0);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_empty_rocksdb_with_checkpoint_is_first_run() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -609,7 +678,7 @@ mod tests {
 
     /// Tests that when checkpoint=0 and `RocksDB` has data, all entries are pruned.
     /// This simulates a crash recovery scenario where the checkpoint was lost.
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_checkpoint_zero_with_rocksdb_data_prunes_all() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -677,7 +746,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_storages_history_empty_with_checkpoint_is_first_run() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -704,7 +774,8 @@ mod tests {
         assert_eq!(result, Some(0), "sf_tip=0 < checkpoint=100 returns unwind target");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_storages_history_preserves_genesis_entries_at_checkpoint_zero(
     ) -> eyre::Result<()> {
         // Modify mainnet chainspec to include a single genesis storage slot
@@ -734,10 +805,23 @@ mod tests {
             "Genesis entries should be preserved"
         );
 
+        // A cleared table gets its genesis entries back once the stored genesis matches
+        let entries =
+            rocksdb.iter::<tables::StoragesHistory>()?.collect::<ProviderResult<Vec<_>>>()?;
+        rocksdb.clear::<tables::StoragesHistory>()?;
+        assert_eq!(rocksdb.heal_storages_history(&provider)?, None);
+        assert!(rocksdb.first::<tables::StoragesHistory>()?.is_none());
+        store_genesis_header(&factory, factory.chain_spec().genesis_hash())?;
+        assert_eq!(rocksdb.heal_storages_history(&provider)?, None);
+        assert_eq!(
+            rocksdb.iter::<tables::StoragesHistory>()?.collect::<ProviderResult<Vec<_>>>()?,
+            entries
+        );
+
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_mdbx_behind_checkpoint_needs_unwind() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -794,7 +878,7 @@ mod tests {
         assert_eq!(result, Some(2), "sf_tip < checkpoint requires unwind to sf_tip");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_rocksdb_ahead_of_checkpoint_prunes_excess() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -897,7 +981,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_storages_history_sentinel_only_with_checkpoint_is_first_run() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -935,7 +1020,8 @@ mod tests {
         assert_eq!(result, Some(0), "sf_tip=0 < checkpoint=100 returns unwind target");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_accounts_history_sentinel_only_with_checkpoint_is_first_run() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -975,7 +1061,7 @@ mod tests {
     /// Test that pruning works by fetching transactions and reading their hashes,
     /// rather than iterating all rows. This test uses random blocks with unique
     /// transactions so we can verify the correct entries are pruned.
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_transaction_hash_numbers_by_range() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path())
@@ -1086,7 +1172,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_accounts_history_empty_with_checkpoint_is_first_run() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -1113,7 +1200,8 @@ mod tests {
         assert_eq!(result, Some(0), "sf_tip=0 < checkpoint=100 returns unwind target");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_accounts_history_preserves_genesis_entries_at_checkpoint_zero(
     ) -> eyre::Result<()> {
         // Create a test provider factory for MDBX with NO checkpoint
@@ -1125,6 +1213,7 @@ mod tests {
         let provider_rw = factory.database_provider_rw().unwrap();
         insert_genesis_history(&provider_rw, factory.chain_spec().genesis.alloc.iter())?;
         provider_rw.commit()?;
+        store_genesis_header(&factory, factory.chain_spec().genesis_hash())?;
 
         let provider = factory.database_provider_ro().unwrap();
 
@@ -1138,10 +1227,28 @@ mod tests {
             "Genesis entries should be preserved"
         );
 
+        // An empty store gets the same entries genesis initialization writes
+        let temp_dir = TempDir::new()?;
+        let restored = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build()?;
+        assert_eq!(restored.check_consistency(&provider)?, None);
+        assert_eq!(
+            restored.iter::<tables::AccountsHistory>()?.collect::<ProviderResult<Vec<_>>>()?,
+            rocksdb.iter::<tables::AccountsHistory>()?.collect::<ProviderResult<Vec<_>>>()?
+        );
+        drop(restored);
+
+        // Mainnet genesis has no storage, so a read-only store passes without a write
+        let read_only = RocksDBBuilder::new(temp_dir.path())
+            .with_default_tables()
+            .with_read_only(true)
+            .build()?;
+        assert_eq!(read_only.check_consistency(&provider)?, None);
+
         Ok(())
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_accounts_history_sf_tip_equals_checkpoint_no_action() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -1234,7 +1341,8 @@ mod tests {
     ///    changed in blocks 5001-15000
     /// 6. Run `check_consistency`
     /// 7. Verify stale entries for blocks > 5000 are pruned and batching worked
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_storages_history_heals_via_changesets_large_range() {
         const TOTAL_BLOCKS: u64 = 15_000;
         const CHECKPOINT_BLOCK: u64 = 5_000;
@@ -1348,7 +1456,8 @@ mod tests {
     /// Tests that healing preserves entries at exactly the checkpoint block.
     ///
     /// This catches off-by-one bugs where checkpoint block data is incorrectly deleted.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_storages_history_preserves_checkpoint_block() {
         const CHECKPOINT_BLOCK: u64 = 100;
         const SF_TIP: u64 = 200;
@@ -1445,7 +1554,8 @@ mod tests {
     /// 7. Verify:
     ///    - Stale entries for blocks > 5000 are pruned
     ///    - The batching worked (no OOM, completed successfully)
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_accounts_history_heals_via_changesets_large_range() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -1554,7 +1664,8 @@ mod tests {
     }
 
     /// Tests that accounts history healing preserves entries at exactly the checkpoint block.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_accounts_history_preserves_checkpoint_block() {
         const CHECKPOINT_BLOCK: u64 = 100;
         const SF_TIP: u64 = 200;
@@ -1623,7 +1734,8 @@ mod tests {
         assert!(stale.is_none(), "Stale entry after checkpoint should be removed");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_check_consistency_storages_history_sf_tip_equals_checkpoint_no_action() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();

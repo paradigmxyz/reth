@@ -12,6 +12,7 @@ description = "Commonly used network types"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
 # reth
 reth-network-peers.workspace = true
 reth-net-banlist.workspace = true
@@ -27,6 +28,10 @@ serde_json = { workspace = true, features = ["std"], optional = true }
 tracing.workspace = true
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-net-banlist/fuzz",
+]
 serde = [
     "dep:serde",
     "dep:jiff",

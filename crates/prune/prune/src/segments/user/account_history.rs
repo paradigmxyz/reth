@@ -374,7 +374,8 @@ mod tests {
     };
     use std::{collections::BTreeMap, ops::AddAssign};
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn prune_legacy() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();
@@ -534,7 +535,8 @@ mod tests {
         test_prune(1400, 3, (PruneProgress::Finished, 804));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn prune_rocksdb_path() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();
@@ -636,7 +638,8 @@ mod tests {
     /// A run deletes only the changeset jars below its previous checkpoint, which is committed.
     /// Otherwise a dropped provider leaves the old checkpoint and the unpruned history shards
     /// pointing at changesets that no longer exist.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn prune_rocksdb_deletes_jars_below_previous_checkpoint() {
         let db = TestStageDB::default();
         db.factory.set_storage_settings_cache(StorageSettings::v2());
@@ -716,7 +719,8 @@ mod tests {
 
     /// Tests that when a limiter stops mid-block (with multiple changes for the same block),
     /// the checkpoint is set to `block_number - 1` to avoid dangling index entries.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     #[allow(clippy::clone_on_copy)]
     fn prune_partial_progress_mid_block() {
         let db = TestStageDB::default();
@@ -871,7 +875,8 @@ mod tests {
     /// A block holding at least a whole run's budget of changesets must not stall the `RocksDB`
     /// path: the walk deletes no changesets, so a checkpoint rewound below such a block would make
     /// every later run reread it and never advance.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn dense_block_advances_rocksdb_checkpoint() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();
@@ -979,7 +984,8 @@ mod tests {
     /// Same guarantee for `prune_static_files`, which shares the changeset walk. `Segment::prune`
     /// cannot reach it while `storage_v2` short-circuits to the `RocksDB` path, so it is called
     /// directly.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn dense_block_advances_static_file_checkpoint() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();

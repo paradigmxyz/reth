@@ -177,3 +177,11 @@ pub struct TxPoolValidatorMetrics {
     /// Number of in-flight validation job sends waiting for channel capacity
     pub inflight_validation_jobs: Gauge,
 }
+
+/// Transaction-admission batching metrics.
+#[derive(Metrics, Clone)]
+#[metrics(scope = "transaction_pool")]
+pub struct TxPoolBatcherMetrics {
+    /// Requests skipped because their response receiver closed before processing.
+    pub cancelled_batch_requests: Counter,
+}

@@ -10,7 +10,7 @@ use alloy_consensus::{BlockBody, Header};
 use reth_era::{e2s::types::IndexEntry, era1::types::execution::CompressedBody};
 use reth_ethereum_primitives::TransactionSigned;
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 #[ignore = "download intensive"]
 async fn test_mainnet_genesis_block_decompression() -> eyre::Result<()> {
     let downloader = EraTestDownloader::new().await?;
@@ -62,7 +62,7 @@ async fn test_mainnet_genesis_block_decompression() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 #[ignore = "download intensive"]
 async fn test_sepolia_genesis_block_decompression() -> eyre::Result<()> {
     let downloader = EraTestDownloader::new().await?;

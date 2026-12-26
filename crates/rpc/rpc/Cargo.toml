@@ -12,6 +12,7 @@ description = "Reth RPC implementation"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-chainspec.workspace = true
 reth-primitives-traits.workspace = true
@@ -63,7 +64,6 @@ alloy-rpc-types-mev.workspace = true
 alloy-rpc-types-txpool.workspace = true
 alloy-rpc-types-admin.workspace = true
 alloy-rpc-types-engine = { workspace = true, features = ["kzg"] }
-alloy-serde.workspace = true
 
 # rpc
 jsonrpsee.workspace = true
@@ -80,7 +80,6 @@ parking_lot.workspace = true
 # misc
 dyn-clone.workspace = true
 tracing.workspace = true
-tracing-futures.workspace = true
 futures.workspace = true
 serde.workspace = true
 sha2.workspace = true
@@ -98,12 +97,32 @@ reth-provider = { workspace = true, features = ["test-utils"] }
 reth-db-api.workspace = true
 reth-db-common.workspace = true
 
+alloy-serde.workspace = true
 rand.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 jsonrpsee = { workspace = true, features = ["server"] }
 
 [features]
+fuzz = [
+    "reth-db-api/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-chain-state/fuzz",
+    "reth-evm/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-provider/fuzz",
+    "reth-rpc-engine-api/fuzz",
+    "reth-rpc-eth-api/fuzz",
+    "reth-rpc-eth-types/fuzz",
+    "reth-rpc-server-types/fuzz",
+    "reth-tasks/fuzz",
+    "reth-transaction-pool/fuzz",
+    "reth-trie-common/fuzz",
+    "jsonrpsee-types/fuzz",
+    "jsonrpsee/fuzz",
+    "reth-network-types/fuzz",
+    "reth-db-common/fuzz",
+]
 js-tracer = [
     "dep:jiff",
     "evm2-inspectors/js-tracer",
@@ -121,4 +140,5 @@ account-ext = [
     "reth-execution-types/account-ext",
     "reth-trie-common/account-ext",
     "alloy-rpc-types-trace/account-ext",
+    "evm2-inspectors/account-ext",
 ]

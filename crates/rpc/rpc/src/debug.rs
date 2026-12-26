@@ -1,7 +1,10 @@
-use alloy_consensus::{transaction::TxHashRef, BlockHeader};
+use alloy_consensus::{
+    transaction::{SignerRecoverable, TxHashRef},
+    BlockHeader, Sealable, TxReceipt,
+};
 use alloy_eips::{eip2718::Encodable2718, BlockId, BlockNumberOrTag};
 use alloy_genesis::ChainConfig;
-use alloy_primitives::{hex::decode, uint, Address, Bytes, B256, U256, U64};
+use alloy_primitives::{bytes, hex::decode, uint, Address, Bytes, B256, U256, U64};
 use alloy_rlp::{Decodable, Encodable};
 use alloy_rpc_types::BlockTransactionsKind;
 use alloy_rpc_types_debug::ExecutionWitness;
@@ -10,16 +13,22 @@ use alloy_rpc_types_eth::{
 };
 use alloy_rpc_types_trace::{
     common::TraceResult,
-    geth::{GethDebugTracingCallOptions, GethDebugTracingOptions},
+    geth::{
+        GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingCallOptions,
+        GethDebugTracingOptions,
+    },
 };
 use evm2::evm::StateChangeSource;
 use evm2_inspectors::tracing::{
     DebugInspector, DebugInspectorError, DebugTrace, StructLogMode, TraceLimits, TransactionContext,
 };
 use futures::Stream;
-use jsonrpsee::{core::RpcResult, PendingSubscriptionSink, SubscriptionMessage};
+use jsonrpsee::{
+    core::RpcResult, PendingSubscriptionSink, ResponseSink, ResponseStream, SubscriptionMessage,
+};
 use parking_lot::RwLock;
-use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
+use reth_chainspec::{chain_config, ChainSpecProvider, EthereumHardforks};
+use reth_consensus::ConsensusError;
 use reth_engine_primitives::ConsensusEngineEvent;
 use reth_errors::RethError;
 use reth_evm::{
@@ -28,20 +37,24 @@ use reth_evm::{
     BlockExecutionError, ConfigureEvm, DynDatabase, Evm, EvmEnv, EvmEnvFor,
 };
 use reth_primitives_traits::{
-    Block as BlockTrait, BlockBody, BlockTy, ReceiptWithBloom, RecoveredBlock,
+    constants::GAS_LIMIT_BOUND_DIVISOR, Block as BlockTrait, BlockBody, BlockTy, ReceiptWithBloom,
+    Recovered, RecoveredBlock, SealedBlock,
 };
 use reth_rpc_api::DebugApiServer;
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
-    helpers::{EthTransactions, TraceExt},
-    AsEthApiError, CallManyRequest, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore,
+    helpers::{EthTransactions, InspectedTx, TraceExt},
+    AsEthApiError, BoundedCallMany, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore,
 };
-use reth_rpc_eth_types::{utils::CallManyBudget, EthApiError, StateCacheDb};
+use reth_rpc_eth_types::{
+    cache::db::apply_block_overrides, utils::CallManyBudget, EthApiError, StateCacheDb,
+    TransactionSource,
+};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use reth_storage_api::{
     BlockIdReader, BlockReaderIdExt, HashedPostStateProvider, HeaderProvider, ProviderBlock,
-    ReceiptProviderIdExt, StateProviderFactory, StateRootProvider, StorageRootProvider,
-    TransactionVariant,
+    ProviderHeader, ReceiptProviderIdExt, StateProviderFactory, StateRootProvider,
+    StorageRootProvider, TransactionVariant,
 };
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard, Runtime};
 use reth_transaction_pool::TransactionPool;
@@ -50,14 +63,13 @@ use reth_trie_common::{
     HashedStorage,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use serde_json::value::RawValue;
+use std::{collections::VecDeque, io, sync::Arc, time::Duration};
 use tokio::sync::{AcquireError, OwnedSemaphorePermit};
 use tokio_stream::StreamExt;
 
 #[cfg(feature = "js-tracer")]
-use alloy_rpc_types_trace::geth::{
-    GethDebugBuiltInTracerType, GethDebugTracerConfig, GethDebugTracerType,
-};
+use alloy_rpc_types_trace::geth::GethDebugTracerConfig;
 #[cfg(feature = "js-tracer")]
 use evm2_inspectors::tracing::js::JsInspectorInterrupt;
 #[cfg(feature = "js-tracer")]
@@ -125,10 +137,29 @@ where
         self.inner.blocking_task_guard.clone().acquire_owned().await
     }
 
+    /// Keep the IO permit with the blocking task even if the caller drops the request.
+    async fn read_raw_blocking<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Eth::Provider) -> reth_errors::ProviderResult<R> + Send + 'static,
+    ) -> RpcResult<R> {
+        let eth = self.eth_api();
+        let permit =
+            eth.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
+        let task = eth.spawn_blocking_io(move |eth| {
+            let _permit = permit;
+            Ok(read(eth.provider()))
+        });
+        task.await.map_err(Into::into)?.to_rpc_result()
+    }
+
     /// Traces every transaction of a block through the block executor, see
     /// [`Call::block_executor`](reth_rpc_eth_api::helpers::Call::block_executor).
     ///
     /// A supplied permit stays with the worker if the waiting request times out or is dropped.
+    ///
+    /// The replay recovers the sender of a transaction the block holds no sender for when it
+    /// reaches the transaction. A block from `debug_traceBlock` holds no senders, so overrides of
+    /// the pre-execution and block executor hooks it reaches should read `block.sealed_block()`.
     async fn trace_block(
         &self,
         block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
@@ -136,16 +167,47 @@ where
         opts: GethDebugTracingOptions,
         permit: Option<OwnedSemaphorePermit>,
     ) -> Result<Vec<TraceResult<DebugTrace, String>>, Eth::Error> {
+        let results = Vec::with_capacity(block.body().transactions().len());
+        self.trace_block_with(block, evm_env, opts, permit, results, |results, result| {
+            results.push(result);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Same as [`Self::trace_block`], but passes the result of each transaction to `push`, in block
+    /// order, as soon as the transaction is traced, and returns `results` after the last one.
+    ///
+    /// `push` runs on the tracing thread, so it may block. An error from `push` stops the trace
+    /// and is returned.
+    async fn trace_block_with<T, F>(
+        &self,
+        block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
+        evm_env: EvmEnvFor<Eth::Evm>,
+        opts: GethDebugTracingOptions,
+        permit: Option<OwnedSemaphorePermit>,
+        mut results: T,
+        mut push: F,
+    ) -> Result<T, Eth::Error>
+    where
+        T: Send + 'static,
+        F: FnMut(&mut T, TraceResult<DebugTrace, String>) -> Result<(), Eth::Error>
+            + Send
+            + 'static,
+    {
         self.eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
                 let _permit = permit;
-                let mut results = Vec::with_capacity(block.body().transactions().len());
 
                 eth_api.apply_pre_execution_changes(&block, &mut db)?;
 
                 let block_env = *evm_env.block_env();
+                let homestead = eth_api
+                    .provider()
+                    .chain_spec()
+                    .is_homestead_active_at_block(block.header().number());
 
-                let mut transactions = block.transactions_recovered().enumerate().peekable();
+                let mut transactions = block.body().transactions().iter().enumerate().peekable();
                 let trace_limits = eth_api.trace_limits();
                 let inspector = new_debug_inspector(opts).map_err(Eth::Error::from_eth_err)?;
                 let mut response =
@@ -156,6 +218,14 @@ where
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into())
                     }
+                    let sender = match block.senders().get(index) {
+                        Some(sender) => Ok(*sender),
+                        // Depending on EIP-2 we need to recover the transactions differently.
+                        None if homestead => tx.recover_signer(),
+                        None => tx.recover_signer_unchecked(),
+                    }
+                    .map_err(Eth::Error::from_eth_err)?;
+                    let tx = Recovered::new_unchecked(tx, sender);
                     let tx_hash = *tx.tx_hash();
                     let tx_env = eth_api.evm_config().tx_env(tx.cloned());
 
@@ -178,13 +248,16 @@ where
                         .map_err(Eth::Error::from_eth_err)?;
                     response.charge(&inspector);
 
-                    results.push(TraceResult::Success { result, tx_hash: Some(tx_hash) });
+                    push(&mut results, TraceResult::Success { result, tx_hash: Some(tx_hash) })?;
                     if transactions.peek().is_some() {
                         inspector.fuse().map_err(Eth::Error::from_eth_err)?;
                         inspector.set_limits(response.limit(trace_limits));
                         // need to apply the state changes of this transaction before executing the
                         // next transaction
                         executor.commit_transaction(output).map_err(Eth::Error::from_evm_err)?;
+                        inspector.set_next_log_index(
+                            executor.receipts().iter().map(|receipt| receipt.logs().len()).sum(),
+                        );
                     }
                 }
 
@@ -282,6 +355,9 @@ where
                             }));
                             break
                         }
+                        inspector.set_next_log_index(
+                            executor.receipts().iter().map(|receipt| receipt.logs().len()).sum(),
+                        );
                     }
                 }
 
@@ -295,7 +371,9 @@ where
     ///
     /// This expects a rlp encoded block
     ///
-    /// Note, the parent of this block must be present, or it will fail.
+    /// Note, the parent of this block must be present, or it will fail. Unless the block is
+    /// already stored, its header must extend its parent: the next block number, a timestamp no
+    /// earlier than the parent's and a gas limit within the parent's bound or the RPC gas cap.
     ///
     /// The block is supplied by the caller, so its replay is bounded by a timeout of 30 seconds: no
     /// transaction starts after it expires, the request then fails with
@@ -311,6 +389,16 @@ where
         let block: ProviderBlock<Eth::Provider> = Decodable::decode(&mut rlp_block.as_ref())
             .map_err(BlockError::RlpDecodeRawBlock)
             .map_err(Eth::Error::from_eth_err)?;
+        // A stored header already passed consensus, which may allow gas limit changes the check
+        // doesn't, such as the London elasticity doubling.
+        if self
+            .provider()
+            .header(block.header().hash_slow())
+            .map_err(Eth::Error::from_eth_err)?
+            .is_none()
+        {
+            self.ensure_header_extends_parent(block.header())?;
+        }
 
         let evm_env = self
             .eth_api()
@@ -319,29 +407,60 @@ where
             .map_err(RethError::other)
             .map_err(Eth::Error::from_eth_err)?;
 
-        // Depending on EIP-2 we need to recover the transactions differently
-        let senders =
-            if self.provider().chain_spec().is_homestead_active_at_block(block.header().number()) {
-                block.body().recover_signers()
-            } else {
-                block.body().recover_signers_unchecked()
-            }
-            .map_err(Eth::Error::from_eth_err)?;
+        // The replay recovers each sender when it reaches its transaction, so a transaction that
+        // fails stops the recovery of the rest.
+        let block = RecoveredBlock::new_sealed(SealedBlock::seal_slow(block), Vec::new());
 
         // Dropping the replay cancels it before its next transaction.
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             RAW_BLOCK_TRACE_TIMEOUT,
-            self.trace_block(
-                Arc::new(block.into_recovered_with_signers(senders)),
-                evm_env,
-                opts,
-                Some(permit),
-            ),
+            self.trace_block(Arc::new(block), evm_env, opts, Some(permit)),
         )
         .await
         .map_err(|_| {
             Eth::Error::from_eth_err(EthApiError::ExecutionTimedOut(RAW_BLOCK_TRACE_TIMEOUT))
         })?
+    }
+
+    /// Checks that a header consensus has not validated extends its parent, so the block is not
+    /// traced with a hardfork older than its parent's or a gas limit the chain wouldn't allow.
+    ///
+    /// The header must have the next block number and a timestamp no earlier than its parent's;
+    /// chains with sub-second blocks give consecutive blocks the same timestamp. Its gas limit may
+    /// exceed the parent's by the consensus bound, or reach the RPC gas cap.
+    fn ensure_header_extends_parent(
+        &self,
+        header: &ProviderHeader<Eth::Provider>,
+    ) -> Result<(), Eth::Error> {
+        let parent = self
+            .provider()
+            .header(header.parent_hash())
+            .map_err(Eth::Error::from_eth_err)?
+            .ok_or_else(|| EthApiError::HeaderNotFound(header.parent_hash().into()))?;
+        let max_gas_limit = parent
+            .gas_limit()
+            .saturating_add(parent.gas_limit() / GAS_LIMIT_BOUND_DIVISOR)
+            .max(self.eth_api().call_gas_limit());
+
+        let err = if parent.number().checked_add(1) != Some(header.number()) {
+            ConsensusError::ParentBlockNumberMismatch {
+                parent_block_number: parent.number(),
+                block_number: header.number(),
+            }
+        } else if header.timestamp() < parent.timestamp() {
+            ConsensusError::TimestampIsInPast {
+                parent_timestamp: parent.timestamp(),
+                timestamp: header.timestamp(),
+            }
+        } else if header.gas_limit() > max_gas_limit {
+            ConsensusError::GasLimitInvalidIncrease {
+                parent_gas_limit: parent.gas_limit(),
+                child_gas_limit: header.gas_limit(),
+            }
+        } else {
+            return Ok(())
+        };
+        Err(EthApiError::InvalidParams(err.to_string()).into())
     }
 
     /// Replays a block and returns the trace of each transaction.
@@ -350,6 +469,48 @@ where
         block_id: BlockId,
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult<DebugTrace, String>>, Eth::Error> {
+        let (block, evm_env) = self.block_to_trace(block_id).await?;
+        self.trace_block(block, evm_env, opts, None).await
+    }
+
+    /// Same as [`Self::debug_trace_block`], but sends the JSON-RPC result in parts: the list
+    /// opens with the trace of the first transaction and every other trace follows as soon as its
+    /// transaction is traced.
+    ///
+    /// The tracing permit is acquired before the block is looked up and held until the last
+    /// transaction is traced, which doesn't wait for the client to read the parts. Dropping the
+    /// stream cancels the replay before its next transaction.
+    pub async fn debug_trace_block_stream(
+        &self,
+        block_id: BlockId,
+        opts: GethDebugTracingOptions,
+    ) -> Result<ResponseStream, Eth::Error> {
+        let permit = self.acquire_trace_permit().await.ok();
+        let (block, evm_env) = self.block_to_trace(block_id).await?;
+        let this = self.clone();
+        Ok(ResponseStream::new(move |tx| async move {
+            let parts = tx.clone();
+            let first = this
+                .trace_block_with(block, evm_env, opts, permit, true, move |first, result| {
+                    let prefix: &[u8] = if std::mem::take(first) { b"[" } else { b"," };
+                    // If the response was dropped or exceeds the size limit, the client gets
+                    // that instead of this error.
+                    send_trace(&parts, prefix, result).map_err(|err| {
+                        Eth::Error::from_eth_err(EthApiError::Internal(RethError::other(err)))
+                    })
+                })
+                .await?;
+            let end: &'static [u8] = if first { b"[]" } else { b"]" };
+            tx.send(end.into()).map_err(|_| Eth::Error::from_eth_err(EthApiError::InternalEthError))
+        }))
+    }
+
+    /// Looks up a block to replay and the EVM environment to replay it in.
+    async fn block_to_trace(
+        &self,
+        block_id: BlockId,
+    ) -> Result<(Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>, EvmEnvFor<Eth::Evm>), Eth::Error>
+    {
         let block = self
             .eth_api()
             .recovered_block(block_id)
@@ -360,8 +521,7 @@ where
             return Err(EthApiError::GenesisNotTraceable.into())
         }
         let evm_env = self.eth_api().evm_env_for_header(block.sealed_block().sealed_header())?;
-
-        self.trace_block(block, evm_env, opts, None).await
+        Ok((block, evm_env))
     }
 
     /// Trace the transaction according to the provided options.
@@ -372,40 +532,64 @@ where
         tx_hash: B256,
         opts: GethDebugTracingOptions,
     ) -> Result<DebugTrace, Eth::Error> {
-        let (transaction, block, bal) =
-            match self.eth_api().transaction_and_block_and_maybe_bal(tx_hash).await? {
-                None => return Err(EthApiError::TracingTransactionNotFound.into()),
-                Some(res) => res,
-            };
+        let permit = self.acquire_trace_permit().await;
+        let Some((TransactionSource::Block { transaction: tx, index, .. }, block, mut bal)) =
+            self.eth_api().transaction_and_block_and_maybe_bal(tx_hash).await?
+        else {
+            return Err(EthApiError::TracingTransactionNotFound.into())
+        };
+        let index = index as usize;
+
+        // Only these tracers can report call logs, a new tracer that does must be added here.
+        let needs_log_index = matches!(
+            opts.tracer,
+            Some(GethDebugTracerType::BuiltInTracer(
+                GethDebugBuiltInTracerType::CallTracer |
+                    GethDebugBuiltInTracerType::Erc7562Tracer |
+                    GethDebugBuiltInTracerType::MuxTracer
+            ))
+        );
+        // On the BAL path, use receipts for block-level log indices or replay if they are missing.
+        let mut next_log_index = 0;
+        if needs_log_index && index > 0 && bal.is_some() {
+            if let Some(receipts) = self
+                .eth_api()
+                .cache()
+                .get_receipts(block.hash())
+                .await
+                .map_err(Eth::Error::from_eth_err)?
+            {
+                next_log_index =
+                    receipts.iter().take(index).map(|receipt| receipt.logs().len()).sum();
+            } else {
+                bal = None;
+            }
+        }
 
         let interrupt = JsTraceInterrupt::new(&opts)?;
         let tracer_interrupt = interrupt.clone();
         let trace = self.eth_api().spawn_with_state_at_block(
             block.parent_hash(),
             move |eth_api, mut db| {
-                // configure env for the target transaction
-                let (tx, tx_info) = transaction.split();
-                let tx_hash = *tx.tx_hash();
-
-                // index should always be available because `transaction_and_block` only
-                // returns transactions included in a block
-                let index =
-                    tx_info.index.expect("transaction_and_block only returns block transactions")
-                        as usize;
-
+                let _permit = permit;
                 let inspector = new_debug_inspector(opts).map_err(Eth::Error::from_eth_err)?;
                 let limits =
                     ResponseBudget::new(&inspector, eth_api.eth_api_settings().max_response_size)
                         .limit(eth_api.trace_limits());
-                let inspector = tracer_interrupt.attach(inspector.with_limits(limits));
+                let mut inspector = tracer_interrupt.attach(inspector.with_limits(limits));
+                // configure env for the target transaction
                 let tx_env = eth_api.evm_config().tx_env(tx);
-                let (mut inspector, res, evm_env) = eth_api.inspect_transaction_in_block(
-                    &block,
-                    &mut db,
-                    inspector,
-                    index,
-                    bal.as_deref(),
-                )?;
+                let InspectedTx { mut inspector, result, evm_env } = eth_api
+                    .inspect_transaction_in_block(
+                        &block,
+                        &mut db,
+                        |replayed_logs| {
+                            inspector.set_next_log_index(next_log_index + replayed_logs);
+                            inspector
+                        },
+                        index,
+                        bal.as_deref(),
+                    )?;
                 let trace = inspector
                     .get_trace(
                         Some(TransactionContext {
@@ -415,7 +599,7 @@ where
                         }),
                         &tx_env,
                         evm_env.block_env(),
-                        &res,
+                        &result,
                         &mut db,
                     )
                     .map_err(Eth::Error::from_eth_err)?;
@@ -464,11 +648,13 @@ where
                 .await;
         }
 
+        let permit = self.acquire_trace_permit().await;
         let interrupt = JsTraceInterrupt::new(&tracing_options)?;
         let tracer_interrupt = interrupt.clone();
         let this = self.clone();
         let trace =
             self.eth_api().spawn_with_call_at(call, at, overrides, move |db, evm_env, tx_env| {
+                let _permit = permit;
                 let inspector =
                     new_debug_inspector(tracing_options).map_err(Eth::Error::from_eth_err)?;
                 let limits = ResponseBudget::new(
@@ -504,6 +690,7 @@ where
         tracing_options: GethDebugTracingOptions,
         overrides: EvmOverrides,
     ) -> Result<DebugTrace, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         // Get the target block to check transaction count
         let (block, bal) = self
             .eth_api()
@@ -532,6 +719,7 @@ where
         let trace = self.eth_api().spawn_with_state_at_block(
             block.parent_hash(),
             move |eth_api, mut db| {
+                let _permit = permit;
                 // 1. position the state before the transaction at the index
                 eth_api.replay_block_until(&mut db, &block, tx_index, bal.as_deref())?;
 
@@ -569,6 +757,7 @@ where
         if bundles.is_empty() {
             return Err(EthApiError::InvalidParams(String::from("bundles are empty.")).into())
         }
+        let permit = self.acquire_trace_permit().await;
         let mut budget = CallManyBudget::for_bundles(&bundles, self.eth_api().call_gas_limit())?;
 
         let StateContext { transaction_index, block_number } = state_context.unwrap_or_default();
@@ -604,6 +793,7 @@ where
 
         self.eth_api()
             .spawn_with_state_at_block(at, move |eth_api, mut db| {
+                let _permit = permit;
                 // the outer vec for the bundles
                 let mut all_bundles = Vec::with_capacity(bundles.len());
 
@@ -629,7 +819,15 @@ where
                     let mut results = Vec::with_capacity(bundle.transactions.len());
                     let Bundle { transactions, block_override } = bundle;
 
-                    let block_overrides = block_override.map(Box::new);
+                    // The block overrides hold for every transaction in the bundle, so apply them
+                    // once rather than before each call. An empty bundle applies none, as before,
+                    // when its overrides were only applied with a transaction.
+                    let mut bundle_evm_env = evm_env.clone();
+                    if let Some(block_override) = block_override &&
+                        !transactions.is_empty()
+                    {
+                        apply_block_overrides(block_override, &mut db, &mut bundle_evm_env);
+                    }
 
                     let mut transactions = transactions.into_iter().peekable();
                     while let Some(tx) = transactions.next() {
@@ -638,10 +836,14 @@ where
                         }
                         // apply state overrides only once, before the first transaction
                         let state_overrides = state_overrides.take();
-                        let overrides = EvmOverrides::new(state_overrides, block_overrides.clone());
+                        let overrides = EvmOverrides::state(state_overrides);
 
-                        let (evm_env, mut tx_env) =
-                            eth_api.prepare_call_env(evm_env.clone(), tx, &mut db, overrides)?;
+                        let (evm_env, mut tx_env) = eth_api.prepare_call_env(
+                            bundle_evm_env.clone(),
+                            tx,
+                            &mut db,
+                            overrides,
+                        )?;
                         budget.admit(&mut tx_env)?;
 
                         let (next_inspector, res) = eth_api
@@ -681,14 +883,7 @@ where
         hash: B256,
         mode: Option<ExecutionWitnessMode>,
     ) -> Result<ExecutionWitness, Eth::Error> {
-        let this = self.clone();
-        let block = this
-            .eth_api()
-            .recovered_block(hash.into())
-            .await?
-            .ok_or(EthApiError::HeaderNotFound(hash.into()))?;
-
-        self.debug_execution_witness_for_block(block, mode.unwrap_or_default()).await
+        self.execution_witness(hash.into(), mode, None).await
     }
 
     /// The `debug_executionWitness` method allows for re-execution of a block with the purpose of
@@ -700,14 +895,7 @@ where
         block_id: BlockId,
         mode: Option<ExecutionWitnessMode>,
     ) -> Result<ExecutionWitness, Eth::Error> {
-        let this = self.clone();
-        let block = this
-            .eth_api()
-            .recovered_block(block_id)
-            .await?
-            .ok_or(EthApiError::HeaderNotFound(block_id))?;
-
-        self.debug_execution_witness_for_block(block, mode.unwrap_or_default()).await
+        self.execution_witness(block_id, mode, None).await
     }
 
     /// Generates an execution witness, using the given recovered block.
@@ -716,9 +904,41 @@ where
         block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
         mode: ExecutionWitnessMode,
     ) -> Result<ExecutionWitness, Eth::Error> {
+        self.execution_witness_for_block(block, mode, None).await
+    }
+
+    /// Generates an execution witness for the block with the given id, see
+    /// [`Self::execution_witness_for_block`].
+    async fn execution_witness(
+        &self,
+        block_id: BlockId,
+        mode: Option<ExecutionWitnessMode>,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<ExecutionWitness, Eth::Error> {
+        let block = self
+            .eth_api()
+            .recovered_block(block_id)
+            .await?
+            .ok_or(EthApiError::HeaderNotFound(block_id))?;
+
+        self.execution_witness_for_block(block, mode.unwrap_or_default(), permit).await
+    }
+
+    /// Generates an execution witness, using the given recovered block.
+    ///
+    /// The block executes without cancellation checks, so a supplied permit stays with the worker
+    /// if the waiting request is dropped.
+    async fn execution_witness_for_block(
+        &self,
+        block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
+        mode: ExecutionWitnessMode,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<ExecutionWitness, Eth::Error> {
         let block_number = block.header().number();
         self.eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
+                let _permit = permit;
+
                 let output = eth_api
                     .evm_config()
                     .executor(&mut db)
@@ -775,6 +995,7 @@ where
         F: FnOnce(&mut StateCacheDb) -> Result<R, Eth::Error> + Send + 'static,
         R: Send + 'static,
     {
+        let permit = self.acquire_trace_permit().await;
         let block = self
             .eth_api()
             .recovered_block(block_id)
@@ -791,6 +1012,7 @@ where
 
         self.eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
+                let _permit = permit;
                 eth_api.replay_block_until(&mut db, &block, tx_index + 1, None)?;
 
                 f(&mut db)
@@ -869,9 +1091,11 @@ where
         hashed_state: HashedPostState,
         block_id: Option<BlockId>,
     ) -> Result<(B256, TrieUpdates), Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         self.inner
             .eth_api
             .spawn_blocking_io(move |this| {
+                let _permit = permit;
                 let state = this
                     .provider()
                     .state_by_block_id(block_id.unwrap_or_default())
@@ -885,22 +1109,29 @@ where
     ///
     /// The block is either canonical or a bad block the engine rejected. Execution stops at the
     /// first transaction that is invalid on top of its predecessors, so the result for a bad block
-    /// holds the roots before that transaction.
+    /// holds the roots before that transaction. A bad block's header must extend its parent like a
+    /// raw block's, see [`Self::debug_trace_raw_block`].
     pub async fn intermediate_roots(&self, block_hash: B256) -> Result<Vec<B256>, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         let block = match self.eth_api().recovered_block(block_hash.into()).await? {
             Some(block) => block,
             None => {
-                self.inner
+                let block = self
+                    .inner
                     .bad_block_store
                     .get(block_hash)
                     .ok_or(EthApiError::HeaderNotFound(block_hash.into()))?
-                    .block
+                    .block;
+                // Bad blocks include blocks that failed header validation against their parent.
+                self.ensure_header_extends_parent(block.header())?;
+                block
             }
         };
         let evm_env = self.eth_api().evm_env_for_header(block.sealed_block().sealed_header())?;
 
         self.eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
+                let _permit = permit;
                 let tx_count = block.body().transactions().len();
                 let mut state = eth_api.apply_pre_execution_changes(&block, &mut db)?;
 
@@ -1005,6 +1236,42 @@ fn new_debug_inspector(
     DebugInspector::new_with_struct_log_mode(opts, StructLogMode::Raw)
 }
 
+/// Sends `result` after `prefix` as the next parts of a streamed block trace.
+///
+/// The struct logs of a default trace are already JSON, which can be most of the trace, so they
+/// are sent as a part of their own instead of being copied into the serialized trace.
+fn send_trace(
+    sink: &ResponseSink,
+    prefix: &[u8],
+    result: TraceResult<DebugTrace, String>,
+) -> Result<(), serde_json::Error> {
+    /// The struct logs are the last field of the frame, and the hex `txHash` that may follow it
+    /// can't contain this.
+    const EMPTY_LOGS: &[u8] = br#""structLogs":[]"#;
+
+    let TraceResult::Success { result: DebugTrace::RawDefault(mut frame), tx_hash } = result else {
+        return sink.send_json(prefix, &result)
+    };
+    let logs = std::mem::replace(&mut frame.struct_logs, RawValue::from_string("[]".to_owned())?);
+    let mut head = prefix.to_vec();
+    serde_json::to_writer(
+        &mut head,
+        &TraceResult::<_, String>::Success { result: DebugTrace::RawDefault(frame), tx_hash },
+    )?;
+    let Some(at) = head.windows(EMPTY_LOGS.len()).rposition(|field| field == EMPTY_LOGS) else {
+        return Err(serde_json::Error::io(io::Error::other("struct logs not found in the trace")))
+    };
+    // The struct logs replace the empty list at the end of the field.
+    let end = at + EMPTY_LOGS.len();
+    let mut head = bytes::Bytes::from(head);
+    let tail = head.split_off(end);
+    head.truncate(end - b"[]".len());
+    let logs = bytes::Bytes::from(Box::<str>::from(logs).into_boxed_bytes());
+    [head, logs, tail].into_iter().try_for_each(|part| {
+        sink.send(part).map_err(|_| serde_json::Error::io(io::ErrorKind::BrokenPipe.into()))
+    })
+}
+
 impl<Eth> DebugApiServer<RpcTxReq<Eth::NetworkTypes>> for DebugApi<Eth>
 where
     Eth: EthTransactions + TraceExt,
@@ -1032,13 +1299,15 @@ where
     /// Handler for `debug_getRawBlock`
     async fn raw_block(&self, block_id: BlockId) -> RpcResult<Bytes> {
         let block = self
-            .provider()
-            .block_by_id(block_id)
-            .to_rpc_result()?
+            .read_raw_blocking(move |provider| {
+                let Some(block) = provider.block_by_id(block_id)? else { return Ok(None) };
+                let mut res = Vec::new();
+                block.encode(&mut res);
+                Ok(Some(res.into()))
+            })
+            .await?
             .ok_or(EthApiError::HeaderNotFound(block_id))?;
-        let mut res = Vec::new();
-        block.encode(&mut res);
-        Ok(res.into())
+        Ok(block)
     }
 
     /// Handler for `debug_getRawBlockAccessList`
@@ -1062,24 +1331,23 @@ where
     /// Handler for `debug_getRawTransactions`
     /// Returns the bytes of the transaction for the given hash.
     async fn raw_transactions(&self, block_id: BlockId) -> RpcResult<Vec<Bytes>> {
-        let block: RecoveredBlock<BlockTy<Eth::Primitives>> = self
-            .provider()
-            .block_with_senders_by_id(block_id, TransactionVariant::NoHash)
-            .to_rpc_result()?
-            .unwrap_or_default();
-        Ok(block.into_transactions_recovered().map(|tx| tx.encoded_2718().into()).collect())
+        self.read_raw_blocking(move |provider| {
+            let block = provider.block_with_senders_by_id(block_id, TransactionVariant::NoHash)?;
+            let txs = block.unwrap_or_default().into_transactions_recovered();
+            Ok(txs.map(|tx| tx.encoded_2718().into()).collect())
+        })
+        .await
     }
 
     /// Handler for `debug_getRawReceipts`
     async fn raw_receipts(&self, block_id: BlockId) -> RpcResult<Vec<Bytes>> {
-        Ok(self
-            .provider()
-            .receipts_by_block_id(block_id)
-            .to_rpc_result()?
-            .ok_or(EthApiError::HeaderNotFound(block_id))?
-            .into_iter()
-            .map(|receipt| ReceiptWithBloom::from(receipt).encoded_2718().into())
-            .collect())
+        self.read_raw_blocking(move |provider| {
+            let receipts = provider.receipts_by_block_id(block_id)?;
+            let encode = |receipt| ReceiptWithBloom::from(receipt).encoded_2718().into();
+            Ok(receipts.map(|receipts| receipts.into_iter().map(encode).collect()))
+        })
+        .await?
+        .ok_or_else(|| EthApiError::HeaderNotFound(block_id).into())
     }
 
     /// Handler for `debug_getBadBlocks`
@@ -1206,7 +1474,7 @@ where
                         break
                     }
                 };
-                let permit = tokio::select! {
+                let permit = reth_concurrency::_async::select! {
                     _ = sink.closed() => break,
                     permit = this.acquire_trace_permit() => match permit {
                         Ok(permit) => permit,
@@ -1274,9 +1542,8 @@ where
         &self,
         block: B256,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>> {
-        let _permit = self.acquire_trace_permit().await;
-        Self::debug_trace_block(self, block.into(), opts.unwrap_or_default())
+    ) -> RpcResult<ResponseStream> {
+        self.debug_trace_block_stream(block.into(), opts.unwrap_or_default())
             .await
             .map_err(Into::into)
     }
@@ -1286,9 +1553,8 @@ where
         &self,
         block: BlockNumberOrTag,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>> {
-        let _permit = self.acquire_trace_permit().await;
-        Self::debug_trace_block(self, block.into(), opts.unwrap_or_default())
+    ) -> RpcResult<ResponseStream> {
+        self.debug_trace_block_stream(block.into(), opts.unwrap_or_default())
             .await
             .map_err(Into::into)
     }
@@ -1299,7 +1565,6 @@ where
         tx_hash: B256,
         opts: Option<GethDebugTracingOptions>,
     ) -> RpcResult<DebugTrace> {
-        let _permit = self.acquire_trace_permit().await;
         Self::debug_trace_transaction(self, tx_hash, opts.unwrap_or_default())
             .await
             .map_err(Into::into)
@@ -1312,7 +1577,6 @@ where
         block_id: Option<BlockId>,
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<DebugTrace> {
-        let _permit = self.acquire_trace_permit().await;
         Self::debug_trace_call(self, request, block_id, opts.unwrap_or_default())
             .await
             .map_err(Into::into)
@@ -1320,15 +1584,11 @@ where
 
     async fn debug_trace_call_many(
         &self,
-        bundles: CallManyRequest<Vec<Bundle<RpcTxReq<Eth::NetworkTypes>>>>,
+        bundles: BoundedCallMany<Vec<Bundle<RpcTxReq<Eth::NetworkTypes>>>>,
         state_context: Option<StateContext>,
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<Vec<DebugTrace>>> {
-        // Decoding is bounded by the call limit, so malformed input is rejected without waiting
-        // for a tracing permit.
-        let bundles = bundles.into_inner()?;
-        let _permit = self.acquire_trace_permit().await;
-        Self::debug_trace_call_many(self, bundles, state_context, opts).await.map_err(Into::into)
+        Self::debug_trace_call_many(self, bundles.0, state_context, opts).await.map_err(Into::into)
     }
 
     /// Handler for `debug_executionWitness`
@@ -1337,8 +1597,8 @@ where
         block: BlockId,
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness> {
-        let _permit = self.acquire_trace_permit().await;
-        Self::debug_execution_witness(self, block, mode).await.map_err(Into::into)
+        let permit = self.acquire_trace_permit().await.ok();
+        self.execution_witness(block, mode, permit).await.map_err(Into::into)
     }
 
     /// Handler for `debug_executionWitnessByBlockHash`
@@ -1347,8 +1607,8 @@ where
         hash: B256,
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness> {
-        let _permit = self.acquire_trace_permit().await;
-        Self::debug_execution_witness_by_block_hash(self, hash, mode).await.map_err(Into::into)
+        let permit = self.acquire_trace_permit().await.ok();
+        self.execution_witness(hash.into(), mode, permit).await.map_err(Into::into)
     }
 
     /// Handler for `debug_accountAt`
@@ -1358,7 +1618,6 @@ where
         tx_index: Index,
         address: Address,
     ) -> RpcResult<Option<Account>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::debug_account_at(self, block_id, tx_index, address).await.map_err(Into::into)
     }
 
@@ -1369,7 +1628,6 @@ where
         tx_index: Index,
         address: Address,
     ) -> RpcResult<Option<AccountInfo>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::debug_account_info_at(self, block_id, tx_index, address).await.map_err(Into::into)
     }
 
@@ -1390,7 +1648,7 @@ where
     }
 
     async fn debug_chain_config(&self) -> RpcResult<ChainConfig> {
-        Ok(crate::chain_config::chain_config(&*self.provider().chain_spec()))
+        Ok(chain_config(&*self.provider().chain_spec()))
     }
 
     async fn debug_chaindb_property(&self, _property: String) -> RpcResult<()> {
@@ -1490,7 +1748,6 @@ where
         block_hash: B256,
         _opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<B256>> {
-        let _permit = self.acquire_trace_permit().await;
         self.intermediate_roots(block_hash).await.map_err(Into::into)
     }
 
@@ -1562,12 +1819,14 @@ where
         block_hash: B256,
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>> {
-        let _permit = self.acquire_trace_permit().await;
+        let permit = self.acquire_trace_permit().await.ok();
         let entry = self
             .inner
             .bad_block_store
             .get(block_hash)
             .ok_or_else(|| internal_rpc_err("bad block not found in cache"))?;
+        // Bad blocks include blocks that failed header validation against their parent.
+        self.ensure_header_extends_parent(entry.block.header()).map_err(Into::into)?;
 
         let evm_env = self
             .eth_api()
@@ -1577,7 +1836,7 @@ where
             .to_rpc_result()?;
 
         let opts = opts.map(|o| o.tracing_options).unwrap_or_default();
-        self.trace_block(entry.block.clone(), evm_env, opts, None).await.map_err(Into::into)
+        self.trace_block(entry.block.clone(), evm_env, opts, permit).await.map_err(Into::into)
     }
 }
 
@@ -1757,7 +2016,7 @@ impl JsTraceInterrupt {
         async move {
             #[cfg(feature = "js-tracer")]
             if let Some((_interrupt_on_drop, timeout)) = js {
-                return tokio::time::timeout(timeout, trace)
+                return reth_concurrency::_async::time::timeout(timeout, trace)
                     .await
                     .map_err(|_| E::from_eth_err(EthApiError::ExecutionTimedOut(timeout)))?
             }
@@ -1784,13 +2043,18 @@ mod tests {
     use crate::{eth::helpers::types::EthRpcConverter, EthApi};
     use alloy_consensus::{Header, TxLegacy};
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::{bytes, keccak256, TxKind, U256};
+    use alloy_primitives::{bytes, keccak256, Signature, TxKind, U256};
     use alloy_rpc_types_eth::TransactionRequest;
+    use alloy_rpc_types_trace::geth::{CallConfig, GethTrace};
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
+    use evm2_inspectors::tracing::RawDefaultFrame;
+    use jsonrpsee::{types::ErrorCode, RpcModule};
     use reth_chainspec::{ChainSpec, ChainSpecBuilder};
     use reth_db_api::{tables, transaction::DbTxMut};
     use reth_db_common::init::init_genesis;
-    use reth_ethereum_primitives::{Block, BlockBody, Transaction};
+    use reth_ethereum_primitives::{
+        Block, BlockBody, EthPrimitives, Transaction, TransactionSigned,
+    };
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::StorageEntry;
@@ -1798,12 +2062,16 @@ mod tests {
         create_test_provider_factory, create_test_provider_factory_with_chain_spec,
         ExtendedAccount, MockEthProvider, NoopProvider,
     };
-    use reth_rpc_eth_api::EthApiServer;
+    use reth_rpc_eth_api::{
+        helpers::GetBlockAccessList,
+        node::{RpcNodeCoreAdapter, RpcNodeCoreExt},
+        EthApiServer,
+    };
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
-    use reth_transaction_pool::test_utils::testing_pool;
+    use reth_transaction_pool::test_utils::{testing_pool, TestPool};
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_call_out_of_range_block_error() {
         let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
             NoopProvider::default(),
@@ -1841,7 +2109,7 @@ mod tests {
         assert_eq!(err.code(), -32001);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn struct_logs_halt_past_byte_limit() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -1887,7 +2155,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn struct_logs_share_response_size_limit() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -1986,6 +2254,157 @@ mod tests {
         debug_api(Some(1)).debug_trace_call(call, None, opts).await.unwrap();
     }
 
+    type MockDebugApi = DebugApi<
+        EthApi<
+            RpcNodeCoreAdapter<MockEthProvider, TestPool, NoopNetwork, EthEvmConfig>,
+            EthRpcConverter<ChainSpec>,
+        >,
+    >;
+
+    /// Parent of the blocks traced by the header tests: number 1 with a 30M gas limit.
+    fn header_test_parent() -> Header {
+        Header { number: 1, timestamp: 100, gas_limit: 30_000_000, ..Default::default() }
+    }
+
+    fn header_test_debug_api(
+        gas_cap: u64,
+        events: Vec<ConsensusEngineEvent<EthPrimitives>>,
+    ) -> MockDebugApi {
+        let provider = MockEthProvider::default();
+        let parent = header_test_parent();
+        provider.add_header(parent.hash_slow(), parent);
+        let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .gas_cap(gas_cap.into())
+        .build();
+        DebugApi::new(
+            eth_api,
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::iter(events),
+        )
+    }
+
+    /// Returns a child of [`header_test_parent`] changed by `f`.
+    fn header_test_block(f: impl FnOnce(&mut Header)) -> Block {
+        let parent = header_test_parent();
+        let mut header = Header {
+            parent_hash: parent.hash_slow(),
+            number: 2,
+            timestamp: parent.timestamp,
+            gas_limit: parent.gas_limit,
+            ..Default::default()
+        };
+        f(&mut header);
+        Block { header, body: Default::default() }
+    }
+
+    #[reth_concurrency::test]
+    async fn trace_raw_block_requires_header_to_extend_parent() {
+        let max_increase = 30_000_000 + 30_000_000 / GAS_LIMIT_BOUND_DIVISOR;
+        for (gas_cap, block, expected) in [
+            (1_000_000, header_test_block(|_| {}), None),
+            (1_000_000, header_test_block(|h| h.gas_limit = max_increase), None),
+            (100_000_000, header_test_block(|h| h.gas_limit = 100_000_000), None),
+            (
+                1_000_000,
+                header_test_block(|h| h.gas_limit = max_increase + 1),
+                Some("child gas_limit 30029297 exceeds the max allowed increase (30000000/1024)"),
+            ),
+            (
+                100_000_000,
+                header_test_block(|h| h.gas_limit = u64::MAX),
+                Some(
+                    "child gas_limit 18446744073709551615 exceeds the max allowed increase (30000000/1024)",
+                ),
+            ),
+            (
+                100_000_000,
+                header_test_block(|h| h.timestamp = 99),
+                Some("block timestamp 99 is in the past compared to the parent timestamp 100"),
+            ),
+            (
+                100_000_000,
+                header_test_block(|h| h.number = 3),
+                Some("block number 3 does not match parent block number 1"),
+            ),
+        ] {
+            let debug_api = header_test_debug_api(gas_cap, Vec::new());
+            let rlp_block = alloy_rlp::encode(&block).into();
+            let result = debug_api.debug_trace_raw_block(rlp_block, Default::default()).await;
+            match expected {
+                None => assert!(result.unwrap().is_empty()),
+                Some(expected) => assert_eq!(result.unwrap_err().to_string(), expected),
+            }
+        }
+
+        // A stored header passed consensus, so a gas limit jump past the bound still traces.
+        let block = header_test_block(|h| h.gas_limit = 60_000_000);
+        let debug_api = header_test_debug_api(1_000_000, Vec::new());
+        debug_api.provider().add_header(block.header.hash_slow(), block.header.clone());
+        let result =
+            debug_api.debug_trace_raw_block(alloy_rlp::encode(&block).into(), Default::default());
+        assert!(result.await.unwrap().is_empty());
+    }
+
+    #[reth_concurrency::test]
+    async fn trace_raw_block_recovers_senders_as_replay_reaches_them() {
+        let key = generate_key(&mut generators::rng());
+        let mut block = header_test_block(|_| {});
+        block.body.transactions = vec![
+            sign_tx_with_key_pair(
+                key,
+                Transaction::Legacy(TxLegacy { gas_limit: 100_000_000, ..Default::default() }),
+            ),
+            // No sender can be recovered from this signature.
+            TransactionSigned::new_unhashed(
+                Transaction::Legacy(TxLegacy::default()),
+                Signature::new(U256::ZERO, U256::ZERO, false),
+            ),
+        ];
+        let debug_api = header_test_debug_api(1_000_000, Vec::new());
+        let rlp_block = alloy_rlp::encode(&block).into();
+        let err = debug_api.debug_trace_raw_block(rlp_block, Default::default()).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "transaction gas limit 100000000 is more than blocks available gas 30000000"
+        );
+    }
+
+    #[reth_concurrency::test]
+    async fn trace_bad_block_requires_header_to_extend_parent() {
+        let block = SealedBlock::seal_slow(header_test_block(|h| h.gas_limit = u64::MAX));
+        let hash = block.hash();
+        let debug_api = header_test_debug_api(
+            100_000_000,
+            vec![ConsensusEngineEvent::InvalidBlock {
+                block: Box::new(block),
+                error: "invalid header".to_string(),
+            }],
+        );
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
+            while debug_api.inner.bad_block_store.get(hash).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let expected =
+            "child gas_limit 18446744073709551615 exceeds the max allowed increase (30000000/1024)";
+        let err = DebugApiServer::debug_trace_bad_block(&debug_api, hash, None).await.unwrap_err();
+        assert_eq!(err.code(), -32602);
+        assert_eq!(err.message(), expected);
+        let err =
+            DebugApiServer::debug_intermediate_roots(&debug_api, hash, None).await.unwrap_err();
+        assert_eq!(err.code(), -32602);
+        assert_eq!(err.message(), expected);
+    }
+
     #[cfg(feature = "js-tracer")]
     fn js_tracer_opts(timeout: Option<&str>) -> GethDebugTracingOptions {
         GethDebugTracingOptions {
@@ -2045,7 +2464,7 @@ mod tests {
     }
 
     #[cfg(feature = "js-tracer")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn js_trace_interrupt_times_out_and_interrupts_tracer() {
         let interrupt = JsTraceInterrupt::new(&js_tracer_opts(Some("10ms"))).unwrap();
         let err =
@@ -2067,7 +2486,7 @@ mod tests {
         assert!(tracer_interrupt.is_interrupted());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn witness_preserves_parent_storage_and_code_reads() {
         let address = Address::with_last_byte(1);
         let slots = [B256::with_last_byte(1), B256::with_last_byte(2)];
@@ -2082,7 +2501,7 @@ mod tests {
         ));
         init_genesis(&factory).unwrap();
         let provider = factory.latest().unwrap();
-        let proof = provider.proof(Default::default(), address, &slots).unwrap();
+        let proof = provider.proof(address, &slots).unwrap();
         let mut state = evm2::evm::CacheDB::<evm2::evm::EmptyDB>::default();
         state.cache.accounts.insert(address, None);
         state.cache.storage.entry(address).or_default().wipe();
@@ -2118,7 +2537,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn hashed_post_state_zeroes_destroyed_account_parent_storage() {
         let factory = create_test_provider_factory();
         let address = Address::with_last_byte(1);
@@ -2158,5 +2577,256 @@ mod tests {
 
         assert_eq!(storage.storage[&hashed_old_slot], U256::ZERO);
         assert_eq!(storage.storage[&hashed_new_slot], new_value);
+    }
+
+    #[reth_concurrency::test]
+    async fn debug_trace_transaction_counts_pruned_logs() {
+        let provider = MockEthProvider::default();
+        let target = Address::with_last_byte(0x42);
+        provider.add_account(
+            target,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("60006000a060006000a000")),
+        );
+        let key = generate_key(&mut generators::rng());
+        let sender = Address::from_raw_public_key(&key.public_key().serialize_uncompressed()[1..]);
+        let transactions = (0..2)
+            .map(|nonce| {
+                sign_tx_with_key_pair(
+                    key,
+                    Transaction::Legacy(TxLegacy {
+                        nonce,
+                        gas_limit: 100_000,
+                        to: TxKind::Call(target),
+                        ..Default::default()
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let tx_hash = *transactions[1].tx_hash();
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        let block_hash = header.hash_slow();
+        provider.add_block(
+            block_hash,
+            Block { header, body: BlockBody { transactions, ..Default::default() } },
+        );
+        let evm_config = EthEvmConfig::new(provider.chain_spec());
+        let api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            evm_config,
+        )
+        .modify_eth_state_cache_config(|config| config.cache_computed_bals = true)
+        .build();
+        assert!(!api.get_block_access_list(block_hash.into()).await.unwrap().unwrap().is_empty());
+        let (_, cached_bal) =
+            api.cache().get_recovered_block_and_maybe_bal(block_hash).await.unwrap().unwrap();
+        assert!(cached_bal.is_some());
+        assert!(api.cache().get_receipts(block_hash).await.unwrap().is_none());
+        let debug = DebugApi::new(
+            api,
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::empty(),
+        );
+        let trace = debug
+            .debug_trace_transaction(
+                tx_hash,
+                GethDebugTracingOptions::call_tracer(CallConfig::default().with_log()),
+            )
+            .await
+            .unwrap();
+        let DebugTrace::Geth(GethTrace::CallTracer(frame)) = trace else {
+            panic!("expected call trace")
+        };
+        assert_eq!(frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>(), [2, 3]);
+
+        // The BAL has the sender's nonce at the target. Make ordinary replay fail on the prefix
+        // so successful traces demonstrate that they kept using the cached BAL.
+        provider.add_account(sender, ExtendedAccount::new(1, U256::ZERO));
+        let noop = GethDebugTracingOptions::default()
+            .with_tracer(GethDebugBuiltInTracerType::NoopTracer.into());
+        let trace = debug.debug_trace_transaction(tx_hash, noop).await.unwrap();
+        assert!(matches!(trace, DebugTrace::Geth(GethTrace::NoopTracer(_))));
+        let trace = debug
+            .debug_trace_transaction(tx_hash, GethDebugTracingOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(trace, DebugTrace::RawDefault(_)));
+    }
+
+    #[reth_concurrency::test]
+    async fn send_trace_matches_serialized_traces() {
+        let frame = |gas_used| {
+            DebugTrace::RawDefault(RawDefaultFrame {
+                failed: false,
+                gas: 21_000,
+                execution_gas_used: gas_used,
+                state_gas_used: gas_used,
+                gas_refund: gas_used,
+                return_value: bytes!("c0ffee"),
+                struct_logs: RawValue::from_string(r#"[{"pc":0,"op":"STOP"}]"#.to_owned()).unwrap(),
+            })
+        };
+        // Struct logs with and without the EIP-8037 gas fields and a transaction hash, and a trace
+        // of another tracer.
+        let traces = vec![
+            TraceResult::Success { result: frame(None), tx_hash: Some(B256::repeat_byte(1)) },
+            TraceResult::Success { result: frame(Some(7)), tx_hash: None },
+            TraceResult::Success {
+                result: DebugTrace::Geth(GethTrace::NoopTracer(Default::default())),
+                tx_hash: Some(B256::repeat_byte(2)),
+            },
+        ];
+        let expected = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{}}}"#,
+            serde_json::to_string(&traces).unwrap()
+        );
+
+        let mut module = RpcModule::new(());
+        module
+            .register_streaming_method("trace", move |_, _| {
+                let traces = traces.clone();
+                async move {
+                    Ok(ResponseStream::new(move |sink| async move {
+                        for (index, trace) in traces.into_iter().enumerate() {
+                            let prefix: &[u8] = if index == 0 { b"[" } else { b"," };
+                            send_trace(&sink, prefix, trace)
+                                .map_err(|_| ErrorCode::InternalError)?;
+                        }
+                        sink.send(bytes::Bytes::from_static(b"]"))
+                            .map_err(|_| ErrorCode::InternalError)
+                    }))
+                }
+            })
+            .unwrap();
+        let (response, _) = module
+            .raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"trace"}"#, 1)
+            .await
+            .unwrap();
+        assert_eq!(response, expected);
+    }
+
+    /// `debug_executionWitness` moves its tracing permit into the blocking task that executes the
+    /// block, so dropping the request does not free the permit while that task still runs.
+    #[reth_concurrency::test]
+    async fn execution_witness_permit_stays_with_blocking_task() {
+        let provider = MockEthProvider::default();
+        let key = generate_key(&mut generators::rng());
+        let transaction = sign_tx_with_key_pair(
+            key,
+            Transaction::Legacy(TxLegacy {
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::with_last_byte(0x42)),
+                ..Default::default()
+            }),
+        );
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        let block_hash = header.hash_slow();
+        let block = Block {
+            header,
+            body: BlockBody { transactions: vec![transaction], ..Default::default() },
+        };
+        provider.add_block(block_hash, block);
+        let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let guard = BlockingTaskGuard::new(1);
+        let debug_api =
+            DebugApi::new(eth_api, guard.clone(), &Runtime::test(), futures::stream::empty());
+
+        // The blocking task resolves the parent state itself, so the paused lookup shows that it
+        // started and stalls it there.
+        let (started, resume) = provider.pause_next_state_lookup();
+        let mut request =
+            Box::pin(DebugApiServer::debug_execution_witness(&debug_api, block_hash.into(), None));
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
+            reth_concurrency::_async::select! {
+                _ = &mut request => panic!("request finished before its blocking task paused"),
+                _ = started => {}
+            }
+        })
+        .await
+        .unwrap();
+        drop(request);
+        assert!(futures::FutureExt::now_or_never(guard.clone().acquire_owned()).is_none());
+
+        resume.send(()).unwrap();
+        // Completes once the execution has exited and released its permit.
+        let permit =
+            reth_concurrency::_async::time::timeout(Duration::from_secs(5), guard.acquire_owned())
+                .await
+                .unwrap();
+        drop(permit.unwrap());
+    }
+
+    /// `debug_stateRootWithUpdates` computes the root under a tracing permit.
+    #[reth_concurrency::test]
+    async fn state_root_with_updates_waits_for_a_tracing_permit() {
+        let provider = MockEthProvider::default();
+        let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let guard = BlockingTaskGuard::new(1);
+        let debug_api =
+            DebugApi::new(eth_api, guard.clone(), &Runtime::test(), futures::stream::empty());
+
+        let held = guard.acquire_owned().await.unwrap();
+        let mut request = Box::pin(DebugApiServer::debug_state_root_with_updates(
+            &debug_api,
+            HashedPostState::default(),
+            None,
+        ));
+        assert!(reth_concurrency::_async::time::timeout(Duration::from_secs(1), &mut request)
+            .await
+            .is_err());
+
+        drop(held);
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), request)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[reth_concurrency::test]
+    async fn raw_block_reads_wait_for_blocking_io_permits() {
+        let api = header_test_debug_api(1_000_000, Vec::new());
+        let mut block = header_test_block(|_| {});
+        let tx = Transaction::Legacy(TxLegacy::default());
+        let tx = TransactionSigned::new_unhashed(tx, Signature::test_signature());
+        block.body.transactions.push(tx.clone());
+        let receipt = reth_ethereum_primitives::Receipt::default();
+        let id = BlockId::number(block.header.number);
+        api.provider().add_receipts(block.header.number, vec![receipt.clone()]);
+        api.provider().add_block(block.header.hash_slow(), block.clone());
+
+        let guard = api.eth_api().blocking_io_request_semaphore();
+        let permits = guard.available_permits();
+        let held = guard.try_acquire_many(permits.try_into().unwrap()).unwrap();
+        let mut reads = std::pin::pin!(async {
+            futures::join!(api.raw_block(id), api.raw_transactions(id), api.raw_receipts(id))
+        });
+        assert!(futures::poll!(&mut reads).is_pending());
+        drop(held);
+        // Each waiting request is assigned a permit before it is polled again.
+        assert_eq!(guard.available_permits(), permits - 3);
+
+        let (raw, transactions, receipts) =
+            reth_concurrency::_async::time::timeout(Duration::from_secs(5), reads).await.unwrap();
+        assert_eq!(raw.unwrap(), alloy_rlp::encode(block));
+        assert_eq!(transactions.unwrap(), [tx.encoded_2718()]);
+        assert_eq!(receipts.unwrap(), [ReceiptWithBloom::from(receipt).encoded_2718()]);
+        assert_eq!(guard.available_permits(), permits);
+
+        guard.close();
+        assert_eq!(api.raw_block(id).await.unwrap_err(), EthApiError::InternalEthError.into());
     }
 }

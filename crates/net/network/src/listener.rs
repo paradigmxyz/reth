@@ -1,24 +1,30 @@
 //! Contains connection-oriented interfaces.
 
-use futures::{ready, Stream, StreamExt};
+use futures::{ready, stream, stream::BoxStream, StreamExt};
+use reth_concurrency::_async::time::sleep;
 use std::{
     io,
     net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::net::{TcpListener, TcpStream};
+
+/// How long the listener waits before it accepts again after a persistent accept error.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
 /// A tcp connection listener.
 ///
 /// Listens for incoming connections.
 #[must_use = "Transport does nothing unless polled."]
-#[derive(Debug)]
+#[derive(derive_more::Debug)]
 pub struct ConnectionListener {
     /// Local address of the listener stream.
     local_address: SocketAddr,
-    /// The active tcp listener for incoming connections.
-    incoming: TcpListenerStream,
+    /// Accepted connections, paused for a moment after a persistent accept error.
+    #[debug(skip)]
+    incoming: BoxStream<'static, io::Result<(TcpStream, SocketAddr)>>,
 }
 
 impl ConnectionListener {
@@ -30,8 +36,15 @@ impl ConnectionListener {
     }
 
     /// Creates a new connection listener stream.
-    pub(crate) const fn new(listener: TcpListener, local_address: SocketAddr) -> Self {
-        Self { local_address, incoming: TcpListenerStream { inner: listener } }
+    pub(crate) fn new(listener: TcpListener, local_address: SocketAddr) -> Self {
+        let incoming = stream::unfold(listener, async |listener| {
+            let accepted = listener.accept().await;
+            if let Err(err) = &accepted {
+                accept_error_backoff(err).await;
+            }
+            Some((accepted, listener))
+        });
+        Self { local_address, incoming: incoming.boxed() }
     }
 
     /// Polls the type to make progress.
@@ -57,7 +70,7 @@ impl ConnectionListener {
     }
 }
 
-/// Event type produced by the [`TcpListenerStream`].
+/// Event type produced by the [`ConnectionListener`].
 pub enum ListenerEvent {
     /// Received a new incoming.
     Incoming {
@@ -68,7 +81,7 @@ pub enum ListenerEvent {
     },
     /// Returned when the underlying connection listener has been closed.
     ///
-    /// This is the case if the [`TcpListenerStream`] should ever return `None`
+    /// This is the case if the listener stream should ever return `None`
     ListenerClosed {
         /// Address of the closed listener.
         local_address: SocketAddr,
@@ -80,52 +93,71 @@ pub enum ListenerEvent {
     Error(io::Error),
 }
 
-/// A stream of incoming [`TcpStream`]s.
-#[derive(Debug)]
-struct TcpListenerStream {
-    /// listener for incoming connections.
-    inner: TcpListener,
-}
-
-impl Stream for TcpListenerStream {
-    type Item = io::Result<(TcpStream, SocketAddr)>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.inner.poll_accept(cx) {
-            Poll::Ready(Ok(conn)) => Poll::Ready(Some(Ok(conn))),
-            Poll::Ready(Err(err)) => Poll::Ready(Some(Err(err))),
-            Poll::Pending => Poll::Pending,
-        }
+// Waits before the next accept, unless `err` concerns only the connection being accepted.
+//
+// Other errors, such as running out of file descriptors, come back on every accept.
+async fn accept_error_backoff(err: &io::Error) {
+    if !matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused |
+            io::ErrorKind::ConnectionAborted |
+            io::ErrorKind::ConnectionReset
+    ) {
+        tracing::error!(target: "net", %err, "Failed to accept TCP connection, retrying after backoff");
+        sleep(ACCEPT_ERROR_BACKOFF).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reth_concurrency::_async::time;
     use std::{
-        net::{Ipv4Addr, SocketAddrV4},
+        future::poll_fn,
+        net::{Ipv4Addr, SocketAddrV4, UdpSocket},
         pin::pin,
     };
-    use tokio::macros::support::poll_fn;
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test]
     async fn test_incoming_listener() {
-        let listener =
-            ConnectionListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
-                .await
-                .unwrap();
-        let local_addr = listener.local_address();
+        let mut listener = pin!(ConnectionListener::bind(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::UNSPECIFIED,
+            0
+        )))
+        .await
+        .unwrap());
+        let _client = TcpStream::connect(listener.local_address()).await.unwrap();
 
-        tokio::task::spawn(async move {
-            let mut listener = pin!(listener);
-            match poll_fn(|cx| listener.as_mut().poll(cx)).await {
-                ListenerEvent::Incoming { .. } => {}
-                _ => {
-                    panic!("unexpected event")
-                }
-            }
-        });
+        let event = poll_fn(|cx| listener.as_mut().poll(cx)).await;
+        assert!(matches!(event, ListenerEvent::Incoming { .. }));
+    }
 
-        let _ = TcpStream::connect(local_addr).await.unwrap();
+    #[reth_concurrency::test(start_paused = true)]
+    async fn test_accept_error_backoff() {
+        // A udp socket with a pending datagram is ready, but every accept on it fails.
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let local_address = socket.local_addr().unwrap();
+        socket.send_to(&[0], local_address).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let listener = TcpListener::from_std(socket2::Socket::from(socket).into()).unwrap();
+        let mut listener = pin!(ConnectionListener::new(listener, local_address));
+
+        let start = time::Instant::now();
+        let event = poll_fn(|cx| listener.as_mut().poll(cx)).await;
+        assert!(matches!(event, ListenerEvent::Error(_)));
+        assert_eq!(start.elapsed(), ACCEPT_ERROR_BACKOFF);
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn test_connection_error_no_backoff() {
+        let start = time::Instant::now();
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            accept_error_backoff(&kind.into()).await;
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 }

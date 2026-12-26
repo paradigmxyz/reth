@@ -29,6 +29,24 @@ pub enum SnapResponse {
     BlockAccessLists(BlockAccessListsMessage),
 }
 
+impl SnapResponse {
+    /// Returns whether the response withholds requested data: an empty range or bytecode reply
+    /// without proof, or block access lists with missing entries.
+    pub fn is_missing_data(&self) -> bool {
+        match self {
+            Self::AccountRange(response) => {
+                response.accounts.is_empty() && response.proof.is_empty()
+            }
+            Self::StorageRanges(response) => response.slots.is_empty() && response.proof.is_empty(),
+            Self::ByteCodes(response) => response.codes.is_empty(),
+            Self::BlockAccessLists(response) => {
+                response.block_access_lists.0.is_empty() ||
+                    response.block_access_lists.0.iter().any(Option::is_none)
+            }
+        }
+    }
+}
+
 impl TryFrom<SnapProtocolMessage> for SnapResponse {
     /// The original message, returned unchanged when it is a request rather than a response.
     type Error = SnapProtocolMessage;

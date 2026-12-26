@@ -99,12 +99,12 @@ fn success(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manifest_selection_reuse_and_repair() {
     check_manifest_selection_reuse_and_repair(false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custom_static_files_selection_reuse_and_repair() {
     check_manifest_selection_reuse_and_repair(true).await;
 }
@@ -168,7 +168,7 @@ async fn check_manifest_selection_reuse_and_repair(custom_static_files: bool) {
     assert_eq!(fs::read(static_files.join("headers")).unwrap(), b"headers.tar.zst");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_does_not_download_or_create_datadir() {
     let server = Snapshot::new().serve(true).await;
     let dir = tempfile::tempdir().unwrap();
@@ -180,7 +180,7 @@ async fn plan_does_not_download_or_create_datadir() {
     assert_eq!(server.requests(), vec![("/snapshot/manifest.json".into(), None)]);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_streaming_and_resume() {
     for (resumable, ranges) in [(false, false), (true, true), (true, false)] {
         let bytes = archive_bytes("db/snapshot", b"snapshot contents");
@@ -214,7 +214,7 @@ async fn legacy_streaming_and_resume() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custom_static_files_legacy_http_and_local_archives() {
     for local in [false, true] {
         let bytes = archive_bytes("./static_files/nested/headers", b"snapshot contents");
@@ -249,7 +249,7 @@ async fn custom_static_files_legacy_http_and_local_archives() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_chain_is_rejected_before_force_removes_data() {
     let mut snapshot = Snapshot::new();
     snapshot.manifest["chain_id"] = json!(11155111);
@@ -264,7 +264,7 @@ async fn wrong_chain_is_rejected_before_force_removes_data() {
     assert_eq!(server.requests(), vec![("/snapshot/manifest.json".into(), None)]);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bad_output_checksum_prevents_finalization() {
     let mut snapshot = Snapshot::new();
     snapshot.manifest["components"]["state"]["output_files"][0]["blake3"] =
@@ -289,7 +289,7 @@ async fn bad_output_checksum_prevents_finalization() {
     assert!(!dir.path().join("db/mdbx.dat").exists());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completion_only_suggests_startup_for_matching_chain() {
     for (chain_id, expected_suffix) in [(1, " Run `reth node` to start syncing."), (42431, "")] {
         let mut snapshot = Snapshot::new();
@@ -326,7 +326,7 @@ async fn completion_only_suggests_startup_for_matching_chain() {
     }
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn future_transaction_cutoff_restores_a_bootable_node() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/rpc/rpc-e2e-tests/testdata/rpc-compat");

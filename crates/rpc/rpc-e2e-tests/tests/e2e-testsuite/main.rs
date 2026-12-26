@@ -1,4 +1,5 @@
 //! RPC compatibility tests using execution-apis test data
+#![cfg(not(all(feature = "fuzz", dst)))]
 
 use alloy_genesis::Genesis;
 use eyre::Result;
