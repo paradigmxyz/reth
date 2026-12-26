@@ -12,7 +12,7 @@ use alloy_consensus::{
     BlockHeader,
 };
 use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag, HashOrNumber};
-use alloy_primitives::{Address, BlockHash, BlockNumber, TxHash, TxNumber, B256};
+use alloy_primitives::{Address, BlockHash, BlockNumber, TxHash, TxNumber, B256, U256};
 use reth_chain_state::{
     BlockState, CanonicalInMemoryState, ExecutedBlock, InMemoryStateSnapshot, Snapshotted,
 };
@@ -32,7 +32,7 @@ use reth_storage_api::{
 };
 use reth_storage_errors::provider::ProviderResult;
 use reth_storage_overlay::{OverlayBuilder, OverlayManager, OverlayStateProvider, OwnedProvider};
-use reth_trie::bundle_state::PlainStorageRevert;
+use reth_trie::bundle_state::{AccountInfoRevert, PlainStorageRevert};
 use std::{
     ops::{Add, Bound, RangeBounds, RangeInclusive, Sub},
     sync::Arc,
@@ -1359,28 +1359,19 @@ impl<N: ProviderNodeTypes> StorageChangeSetReader for ConsistentProvider<N> {
         storage_key: B256,
     ) -> ProviderResult<Option<StorageEntry>> {
         if let Some(state) = self.head_block().and_then(|b| b.block_on_chain(block_number.into())) {
-            let changeset = state
-                .block_ref()
-                .execution_output
-                .state
-                .reverts
-                .to_plain_state_reverts()
-                .storage
-                .into_iter()
-                .flatten()
-                .find_map(|revert: PlainStorageRevert| {
-                    if revert.address != address {
-                        return None
+            let key: U256 = storage_key.into();
+            for transition in state.block_ref().execution_output.state.reverts.iter() {
+                for (addr, revert) in transition {
+                    // A wipe alone contributes no slots to the plain changeset.
+                    if *addr == address &&
+                        !revert.storage.is_empty() &&
+                        let Some(value) = revert.storage.get(&key)
+                    {
+                        return Ok(Some(StorageEntry::new(storage_key, value.to_previous_value())))
                     }
-                    revert.storage_revert.into_iter().find_map(|(key, value)| {
-                        let plain_key = B256::from(key);
-                        (plain_key == storage_key).then(|| StorageEntry {
-                            key: plain_key,
-                            value: value.to_previous_value(),
-                        })
-                    })
-                });
-            Ok(changeset)
+                }
+            }
+            Ok(None)
         } else {
             self.ensure_changesets_available(PruneSegment::StorageHistory, block_number)?;
 
@@ -1441,19 +1432,21 @@ impl<N: ProviderNodeTypes> ChangeSetReader for ConsistentProvider<N> {
         address: Address,
     ) -> ProviderResult<Option<AccountBeforeTx>> {
         if let Some(state) = self.head_block().and_then(|b| b.block_on_chain(block_number.into())) {
-            // Search in-memory state for the account changeset
-            let changeset = state
-                .block_ref()
-                .execution_output
-                .state
-                .reverts
-                .to_plain_state_reverts()
-                .accounts
-                .into_iter()
-                .flatten()
-                .find(|(addr, _)| addr == &address)
-                .map(|(address, info)| AccountBeforeTx { address, info: info.map(Into::into) });
-            Ok(changeset)
+            for transition in state.block_ref().execution_output.state.reverts.iter() {
+                for (addr, revert) in transition {
+                    if *addr != address {
+                        continue;
+                    }
+                    // Storage-only changes do not contribute an account row.
+                    let info = match &revert.account {
+                        AccountInfoRevert::DoNothing => continue,
+                        AccountInfoRevert::DeleteIt => None,
+                        AccountInfoRevert::RevertTo(info) => Some(info),
+                    };
+                    return Ok(Some(AccountBeforeTx { address, info: info.map(Into::into) }))
+                }
+            }
+            Ok(None)
         } else {
             self.ensure_changesets_available(PruneSegment::AccountHistory, block_number)?;
 
@@ -1493,7 +1486,7 @@ mod tests {
         BlockWriter,
     };
     use alloy_eips::BlockHashOrNumber;
-    use alloy_primitives::{B256, U256};
+    use evm2::evm::AccountInfo;
     use itertools::Itertools;
     use rand::Rng;
     use reth_chain_state::{
@@ -1522,7 +1515,7 @@ mod tests {
     use reth_testing_utils::generators::{
         self, random_block_range, random_changeset_range, random_eoa_accounts, BlockRangeParams,
     };
-    use reth_trie::bundle_state::BundleState;
+    use reth_trie::bundle_state::{AccountRevert, BundleState, RevertToSlot, Reverts};
     use std::{
         collections::HashMap,
         ops::{Bound, Range, RangeBounds},
@@ -2407,6 +2400,56 @@ mod tests {
         )?;
         assert_eq!(items, [0, 1]);
         assert_eq!(items.as_ptr(), db_ptr);
+        Ok(())
+    }
+
+    #[reth_concurrency::test]
+    fn point_reads_match_first_in_memory_changeset_entry() -> eyre::Result<()> {
+        let mut writer = test_canonical_in_memory_state_writer(InMemoryState::new().1);
+        let mut block = TestBlockBuilder::eth().get_executed_block_with_number(1, B256::ZERO);
+        let address = Address::with_last_byte(1);
+        let other = Address::with_last_byte(2);
+        let wipe = AccountRevert { wipe_storage: true, ..Default::default() };
+        let mut storage_only = AccountRevert::default();
+        storage_only.storage.insert(U256::ZERO, RevertToSlot::Destroyed);
+        let mut created =
+            AccountRevert { account: AccountInfoRevert::DeleteIt, ..Default::default() };
+        created.storage.insert(U256::ZERO, RevertToSlot::Some(U256::ONE));
+        created.storage.insert(U256::from(42), RevertToSlot::Some(U256::MAX));
+        let changed = AccountRevert {
+            account: AccountInfoRevert::RevertTo(AccountInfo { nonce: 7, ..Default::default() }),
+            ..Default::default()
+        };
+        Arc::make_mut(&mut block.execution_output).state.reverts = Reverts::new(vec![
+            vec![(address, wipe), (other, changed.clone())],
+            vec![(address, storage_only)],
+            vec![(address, created)],
+            vec![(address, changed)],
+        ]);
+        writer.update_chain(NewCanonicalChain::Commit { new: vec![block] });
+        let provider = ConsistentProvider::new(
+            create_test_provider_factory(),
+            writer.canonical_in_memory_state().clone(),
+        )?;
+
+        let accounts = provider.account_block_changeset(1)?;
+        let storage = provider.storage_changeset(1)?;
+        assert_eq!(accounts.len(), 3);
+        assert_eq!(storage.len(), 3);
+        for addr in [address, other, Address::ZERO] {
+            assert_eq!(
+                provider.get_account_before_block(1, addr)?,
+                accounts.iter().find(|row| row.address == addr).cloned()
+            );
+            for key in [B256::ZERO, B256::with_last_byte(42), B256::from(U256::MAX)] {
+                let expected =
+                    storage.iter().find(|(id, entry)| id.address() == addr && entry.key == key);
+                assert_eq!(
+                    provider.get_storage_before_block(1, addr, key)?,
+                    expected.map(|(_, entry)| *entry)
+                );
+            }
+        }
         Ok(())
     }
 }
