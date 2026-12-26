@@ -127,6 +127,17 @@ const ERE_NIMBUS_MAINNET_URL: &str = "https://mainnet.ere.nimbus.team/";
 /// Mainnet `.ere` files from <https://mainnet.ere.nimbus.team/>, which carry header proofs.
 const ERE_NIMBUS_MAINNET_FILES_NAMES: [&str; 1] = ["mainnet-00000-a6860fef.ere"];
 
+/// Nimbus sepolia url for downloading sepolia `.ere` files
+const ERE_NIMBUS_SEPOLIA_URL: &str = "https://sepolia.ere.nimbus.team/";
+
+/// Sepolia `.ere` files from <https://sepolia.ere.nimbus.team/>. The merge happens in era 177.
+const ERE_NIMBUS_SEPOLIA_FILES_NAMES: [&str; 4] = [
+    "sepolia-00000-8e3e7dc9.ere",
+    "sepolia-00088-b60d6c25.ere",
+    "sepolia-00177-db555dec.ere",
+    "sepolia-00182-959852e5.ere",
+];
+
 /// Nimbus hoodi url for downloading hoodi `.ere` files
 const ERE_NIMBUS_HOODI_URL: &str = "https://hoodi.ere.nimbus.team/";
 
@@ -182,7 +193,7 @@ impl EraTestDownloader {
         // set up the client
         let mut client = EraClient::new(Client::new(), final_url, folder);
         // Nimbus publishes no checksums for `.ere` files, so download them like `.era` files.
-        if [ERE_NIMBUS_MAINNET_URL, ERE_NIMBUS_HOODI_URL].contains(&url) {
+        if [ERE_NIMBUS_MAINNET_URL, ERE_NIMBUS_SEPOLIA_URL, ERE_NIMBUS_HOODI_URL].contains(&url) {
             client = client.with_era_type(EraFileType::Era);
         }
 
@@ -243,6 +254,9 @@ impl EraTestDownloader {
             }
             (MAINNET, EraFileType::Ere) => Ok((ERE_MAINNET_URL, &ERE_MAINNET_FILES_NAMES[..])),
             (SEPOLIA, EraFileType::Era1) => Ok((ERA1_SEPOLIA_URL, &ERA1_SEPOLIA_FILES_NAMES[..])),
+            (SEPOLIA, EraFileType::Ere) => {
+                Ok((ERE_NIMBUS_SEPOLIA_URL, &ERE_NIMBUS_SEPOLIA_FILES_NAMES[..]))
+            }
             (HOODI, EraFileType::Era) => Ok((ERA_HOODI_URL, &ERA_HOODI_FILES_NAMES[..])),
             (HOODI, EraFileType::Ere) => {
                 Ok((ERE_NIMBUS_HOODI_URL, &ERE_NIMBUS_HOODI_FILES_NAMES[..]))
