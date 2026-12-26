@@ -656,9 +656,10 @@ pub trait SnapSyncContext: Send {
     }
 
     /// Waits for a reason to retry the stalled step and returns `true` if one came, such as new
-    /// peers connecting or a retry delay passing. Returns `false` if the run should stop instead,
-    /// so the caller can refresh its headers, as when a new target arrived or the source of
-    /// targets is gone.
+    /// peers connecting or a retry delay passing. Peers that connected after the step began count
+    /// as new, since it may have failed without asking them. Returns `false` if the run should stop
+    /// instead, so the caller can refresh its headers, as when a new target arrived or the source
+    /// of targets is gone.
     fn wait_for_progress(&mut self, head: u64) -> impl Future<Output = bool> + Send;
 }
 
