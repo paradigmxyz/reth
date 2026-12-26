@@ -106,12 +106,20 @@ where
         block_id: BlockId,
         cancel: &CancelOnDrop,
     ) -> EthResult<AddressMap<U256>> {
-        let Some(block_number) = self.provider().block_number_for_id(block_id)? else {
+        let Some(header) = self.provider().sealed_header_by_id(block_id)? else {
             return Err(EthApiError::HeaderNotFound(block_id))
         };
+        let block_number = header.number();
+        let block_hash = header.hash();
 
-        let state = self.provider().state_by_block_id(block_id)?;
+        let state = self.provider().history_by_block_hash(block_hash)?;
         let accounts_before = self.provider().account_block_changeset(block_number)?;
+        // `account_block_changeset` reads by canonical block number, so verify the pinned block is
+        // still canonical at that height after reading the changesets.
+        if self.provider().block_hash(block_number)? != Some(block_hash) {
+            return Err(EthApiError::HeaderNotFound(block_hash.into()))
+        }
+
         let hash_map = accounts_before.iter().try_fold(
             AddressMap::default(),
             |mut hash_map, account_before| -> EthResult<_> {
@@ -171,28 +179,46 @@ where
         block_count: u64,
         cancel: &CancelOnDrop,
     ) -> EthResult<Option<ExecutionOutcome<N::Receipt>>> {
-        let Some(start_block) = self.provider().block_number_for_id(block_id)? else {
+        let Some(block_hash) = self.provider().block_hash_for_id(block_id)? else {
             return Ok(None)
         };
 
+        let Some(first_block) = self
+            .provider()
+            .sealed_block_with_senders(block_hash.into(), TransactionVariant::WithHash)?
+        else {
+            return Ok(None)
+        };
+
+        let start_block = first_block.number();
         if start_block == 0 {
             return Ok(Some(ExecutionOutcome::default()))
         }
 
-        let state_provider = self.provider().history_by_block_number(start_block - 1)?;
+        let state_provider = self.provider().history_by_block_hash(first_block.parent_hash())?;
         let db = StateProviderDatabase::new((&state_provider).into_evm_state_provider());
 
         let mut blocks = Vec::with_capacity(block_count as usize);
-        for block_number in start_block..start_block + block_count {
+        let mut parent_hash = first_block.hash();
+        blocks.push(first_block);
+
+        for offset in 1..block_count {
+            if cancel.is_cancelled() {
+                return Err(EthApiError::InternalEthError)
+            }
+            let Some(block_number) = start_block.checked_add(offset) else {
+                break;
+            };
             let Some(block) = self
                 .provider()
                 .sealed_block_with_senders(block_number.into(), TransactionVariant::WithHash)?
             else {
-                if block_number == start_block {
-                    return Ok(None)
-                }
                 break;
             };
+            if block.parent_hash() != parent_hash {
+                return Err(EthApiError::HeaderNotFound(parent_hash.into()))
+            }
+            parent_hash = block.hash();
             blocks.push(block);
         }
 
@@ -648,3 +674,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod reorg_tests;
