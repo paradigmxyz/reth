@@ -23,6 +23,7 @@ mod proof_params;
 pub mod pubsub;
 mod reward_percentiles;
 mod simulate;
+mod trace_call;
 pub mod types;
 
 pub use bundle::{EthBundleApiServer, EthCallBundleApiServer};
@@ -39,6 +40,7 @@ pub use reth_rpc_eth_types::error::{
     AsEthApiError, FromEthApiError, FromEvmError, IntoEthApiError,
 };
 pub use reward_percentiles::BoundedRewardPercentiles;
+pub use trace_call::DebugTraceCallOptions;
 pub use types::{EthApiTypes, FullEthApiTypes, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction};
 
 use reth_trie_common as _;

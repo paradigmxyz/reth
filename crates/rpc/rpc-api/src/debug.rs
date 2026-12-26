@@ -10,7 +10,7 @@ use alloy_rpc_types_trace::{
 };
 use evm2_inspectors::tracing::DebugTrace;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, ResponseStream};
-use reth_rpc_eth_api::BoundedCallMany;
+use reth_rpc_eth_api::{BoundedCallMany, DebugTraceCallOptions};
 use reth_trie_common::{updates::TrieUpdates, ExecutionWitnessMode, HashedPostState};
 
 /// Debug rpc interface.
@@ -125,14 +125,15 @@ pub trait DebugApi<TxReq: RpcObject> {
     /// The block can optionally be specified either by hash or by number as
     /// the second argument.
     /// The trace can be configured similar to `debug_traceTransaction`,
-    /// see [`GethDebugTracingOptions`]. A withdrawals block override, including an empty list,
-    /// returns `-32602`. The method returns the same output as `debug_traceTransaction`.
+    /// see [`GethDebugTracingOptions`]. A withdrawals block override, including an empty list, an
+    /// unsupported block override key and a difficulty block override after the merge return
+    /// `-32602`. The method returns the same output as `debug_traceTransaction`.
     #[method(name = "traceCall")]
     async fn debug_trace_call(
         &self,
         request: TxReq,
         block_id: Option<BlockId>,
-        opts: Option<GethDebugTracingCallOptions>,
+        opts: Option<DebugTraceCallOptions>,
     ) -> RpcResult<DebugTrace>;
 
     /// The `debug_traceCallMany` method lets you run an `eth_callMany` within the context of the
