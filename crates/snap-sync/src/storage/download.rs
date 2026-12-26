@@ -27,7 +27,7 @@ use std::{fmt, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 /// Default number of contracts asked for per storage request.
-pub const DEFAULT_STORAGE_ACCOUNTS: usize = 128;
+pub const DEFAULT_STORAGE_ACCOUNTS: usize = 512;
 
 /// Default number of scheduled slots fetched again per repair batch.
 pub const DEFAULT_REPAIR_SLOTS: usize = 128;
