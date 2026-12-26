@@ -560,13 +560,13 @@ mod tests {
         error::EthRpcErrorCode,
         simulate::{SimBlock, SimulatePayload},
         state::{AccountOverride, EvmOverrides, StateOverride},
-        AccessListResult, BlockOverrides, Bundle, TransactionRequest,
+        AccessList, AccessListItem, AccessListResult, BlockOverrides, Bundle, TransactionRequest,
     };
     use alloy_rpc_types_mev::{
         BundleItem, EthCallBundle, Inclusion, MevSendBundle, ProtocolVersion, SimBundleOverrides,
     };
     use alloy_rpc_types_trace::{parity::TraceType, tracerequest::TraceCallRequest};
-    use evm2::{evm::CacheDB, AccountInfo};
+    use evm2::{evm::CacheDB, interpreter::opcode::op, AccountInfo};
     use jsonrpsee_types::error::{INTERNAL_ERROR_CODE, INVALID_PARAMS_CODE, SERVER_IS_BUSY_CODE};
     use rand::Rng;
     use reth_chain_state::CanonStateSubscriptions;
@@ -2229,7 +2229,7 @@ mod tests {
         }
     }
 
-    // These fixtures touch the same accounts and slots with and without the generated list.
+    // Sends the generated list back and checks that the result stays the same.
     async fn create_access_list_for_code(
         code: &'static [u8],
         gas_limit: u64,
@@ -2323,6 +2323,96 @@ mod tests {
         assert_eq!(result.access_list.0[0].address, Address::with_last_byte(0xff));
         assert!(result.access_list.0[0].storage_keys.is_empty());
         assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 6 + 100));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_reruns_until_stable() {
+        // BALANCE(0x20); if gasleft() > 6400 { SLOAD(1) }. Only the run with 0x20 listed takes
+        // the branch, so the second run finds slot 1 and the third run settles the list.
+        let code = &[
+            op::PUSH1,
+            0x20,
+            op::BALANCE,
+            op::POP,
+            op::GAS,
+            op::PUSH3,
+            0x00,
+            0x19,
+            0x00,
+            op::SWAP1,
+            op::GT,
+            op::PUSH1,
+            0x0f,
+            op::JUMPI,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::STOP,
+        ];
+        let result = create_access_list_for_code(code, 30_000).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![
+                AccessListItem { address: Address::with_last_byte(0x20), storage_keys: vec![] },
+                AccessListItem {
+                    address: Address::repeat_byte(0xaa),
+                    storage_keys: vec![B256::with_last_byte(1)],
+                },
+            ])
+        );
+        assert_eq!(result.gas_used, U256::from(21_000 + 2 * 2_400 + 1_900 + 129));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_drops_slots_a_rerun_skips() {
+        // if gasleft() > 6000 { SLOAD(1) } else if gasleft() > 3500 { SLOAD(2) } else { REVERT }.
+        // The second run skips slot 1 for slot 2, and listing both would reach the revert.
+        let code = &[
+            op::GAS,
+            op::PUSH2,
+            0x17,
+            0x70,
+            op::LT,
+            op::PUSH1,
+            0x15,
+            op::JUMPI,
+            op::GAS,
+            op::PUSH2,
+            0x0d,
+            0xac,
+            op::LT,
+            op::PUSH1,
+            0x1a,
+            op::JUMPI,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::REVERT,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::STOP,
+        ];
+        let result = create_access_list_for_code(code, 30_000).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![AccessListItem {
+                address: Address::repeat_byte(0xaa),
+                storage_keys: vec![B256::with_last_byte(2)],
+            }])
+        );
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 146));
     }
 
     #[reth_concurrency::test]

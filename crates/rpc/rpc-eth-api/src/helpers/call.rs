@@ -45,6 +45,9 @@ use std::fmt;
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, trace};
 
+// Most calls settle in two runs. The cap bounds calls that keep reaching new accounts or slots.
+const MAX_ACCESS_LIST_RUNS: usize = 4;
+
 /// Result type for `eth_simulateV1` RPC method.
 pub type SimulatedBlocksResult<N, E> = Result<Vec<SimulatedBlock<RpcBlock<N>>>, E>;
 
@@ -505,7 +508,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     /// Creates [`AccessListResult`] for the [`RpcTxReq`] at the given
     /// [`BlockId`].
     ///
-    /// Waits for a blocking IO permit, which the blocking task holds until both executions are
+    /// Waits for a blocking IO permit, which the blocking task holds until all executions are
     /// done, even if the returned future is dropped.
     fn create_access_list_with(
         &self,
@@ -544,23 +547,45 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
                 let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
 
-                // EIP-7702 authorities are warmed during authorization processing, so listing them
-                // would only add access list cost.
-                let inspector = AccessListInspector::new(initial)
-                    .with_excluded_from_tx(tx_env.inner(), chain_id);
-                let (inspector, _) = evm
-                    .transact_with_inspector(&tx_env, inspector)
-                    .map_err(Self::Error::from_evm_err)?;
-                let access_list = inspector.into_access_list();
+                // Rerun with the touched entries until a run touches nothing new, since a warmer
+                // run can reach further.
+                let mut access_list = initial.normalized();
+                let mut run = 1;
+                let result = loop {
+                    tx_env.inner_mut().set_access_list(access_list.clone());
+                    // EIP-7702 authorities are warmed during authorization processing, so listing
+                    // them would only add access list cost.
+                    let inspector = AccessListInspector::new(access_list.clone())
+                        .with_excluded_from_tx(tx_env.inner(), chain_id);
+                    let (inspector, result) = evm
+                        .transact_with_inspector(&tx_env, inspector)
+                        .map_err(Self::Error::from_evm_err)?;
+                    let touched = inspector.into_access_list();
 
-                if is_cancelled() {
-                    return Err(EthApiError::InternalEthError.into())
-                }
+                    // A rerun can skip a listed slot, so it only has to touch nothing new. The
+                    // first run must match, as it drops requested entries that are always warm.
+                    let settled = if run == 1 {
+                        touched == access_list
+                    } else {
+                        touched.iter().all(|item| {
+                            access_list.contains_address(item.address) &&
+                                item.storage_keys.iter().all(|slot| {
+                                    access_list.contains_storage(item.address, *slot).1
+                                })
+                        })
+                    };
+                    if settled || run == MAX_ACCESS_LIST_RUNS {
+                        break result.result
+                    }
+                    if is_cancelled() {
+                        return Err(EthApiError::InternalEthError.into())
+                    }
 
-                // The generated list can change gas used on revert or turn an out-of-gas
-                // failure into success. Report both gas and error from the execution with it.
-                tx_env.inner_mut().set_access_list(access_list.clone());
-                let result = evm.transact_result(&tx_env).map_err(Self::Error::from_evm_err)?;
+                    access_list = touched;
+                    run += 1;
+                };
+
+                // Gas and error come from the run with the returned list.
                 let gas_used = result.tx_gas_used();
                 let error = Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result)
                     .err()
