@@ -60,6 +60,7 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 ///         State->>Fetcher: Delegate Response
 ///         Fetcher-->>Client: Send Response via channel
 ///         opt Bad Response
+///             Client->>Fetcher: Prefer other peers
 ///             Client->>Peers: Penalize Peer
 ///         end
 ///         Peers->>Peers: Apply Reputation Change
@@ -77,10 +78,15 @@ pub struct FetchClient<N: NetworkPrimitives = EthNetworkPrimitives> {
     pub(crate) peers_handle: PeersHandle,
     /// Number of active peer sessions the node's currently handling.
     pub(crate) num_active_peers: Arc<AtomicUsize>,
+    /// Sender half of the channel for peers that sent an invalid response.
+    pub(crate) bad_messages_tx: UnboundedSender<PeerId>,
 }
 
 impl<N: NetworkPrimitives> DownloadClient for FetchClient<N> {
+    /// Also makes the fetcher prefer other peers, starting with the next request sent by the
+    /// caller.
     fn report_bad_message(&self, peer_id: PeerId) {
+        let _ = self.bad_messages_tx.send(peer_id);
         self.peers_handle.reputation_change(peer_id, ReputationChangeKind::BadMessage);
     }
 
