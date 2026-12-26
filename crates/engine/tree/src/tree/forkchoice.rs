@@ -346,23 +346,30 @@ where
         &self,
         hash: B256,
     ) -> Result<Option<SealedHeader<N::BlockHeader>>, ProviderError> {
-        if let Some(header) = self.canonical_in_memory_state().header_by_hash(hash) {
+        let canonical = self.canonical_in_memory_state();
+        if let Some(header) = canonical.header_by_hash(hash) {
             return Ok(Some(header))
+        }
+
+        // An executed block above the tip cannot be canonical, even if it is still on disk.
+        let tip = canonical.get_canonical_block_number();
+        if canonical.in_memory_state().state_by_hash(hash).is_some_and(|block| block.number() > tip)
+        {
+            return Ok(None)
         }
 
         let Some(header) = self.provider.sealed_header_by_hash(hash)? else { return Ok(None) };
         // Reorged-out headers remain on disk until persistence catches up, so reject old tips above
         // the in-memory head and use in-memory hashes to reject old blocks at shared heights.
         let number = header.number();
-        if number > self.canonical_in_memory_state().get_canonical_block_number() {
+        if number > tip {
             return Ok(None)
         }
-        let canonical_hash =
-            if let Some(hash) = self.canonical_in_memory_state().hash_by_number(number) {
-                Some(hash)
-            } else {
-                self.provider.block_hash(number)?
-            };
+        let canonical_hash = if let Some(hash) = canonical.hash_by_number(number) {
+            Some(hash)
+        } else {
+            self.provider.block_hash(number)?
+        };
 
         Ok((canonical_hash == Some(hash)).then_some(header))
     }
