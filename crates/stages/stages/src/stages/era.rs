@@ -1,7 +1,7 @@
 use crate::{StageCheckpoint, StageId};
 use alloy_primitives::{BlockHash, BlockNumber};
 use futures_util::{Stream, StreamExt};
-use reqwest::{Client, Url};
+use reqwest::Url;
 use reth_config::config::EtlConfig;
 use reth_db_api::{table::Value, transaction::DbTxMut};
 use reth_era::{
@@ -10,7 +10,7 @@ use reth_era::{
     era1::file::Era1Reader,
     ere::file::EreReader,
 };
-use reth_era_downloader::{read_dir, read_era_dir, EraClient, EraMeta, EraStream, EraStreamConfig};
+use reth_era_downloader::{read_dir_with_verification, read_era_dir, EraMeta, EraStream};
 use reth_era_utils as era;
 use reth_etl::Collector;
 use reth_primitives_traits::{FullBlockBody, FullBlockHeader, NodePrimitives};
@@ -26,6 +26,7 @@ use std::{
     path::Path,
     task::{ready, Context, Poll},
 };
+use tracing::warn;
 
 type Item<Header, Body> =
     Box<dyn Iterator<Item = eyre::Result<(Header, Body)>> + Send + Sync + Unpin>;
@@ -67,8 +68,13 @@ where
     Body: FullBlockBody<OmmerHeader = Header>,
 {
     fn create(self, input: ExecInput) -> Result<ThreadSafeEraStream<Header, Body>, StageError> {
+        let (Self::Url { verify_checksums, .. } | Self::Path { verify_checksums, .. }) = &self;
+        if !verify_checksums {
+            warn!(target: "sync::stages::era", "Checksum verification is disabled, only import ERA files from a trusted source");
+        }
+
         match self {
-            Self::Path(path) => {
+            Self::Path { path, verify_checksums } => {
                 // Consensus `.era` files are slot-indexed and ship no `checksums.txt`, so they use
                 // a different directory reader than the block-indexed `.era1`/`.ere` files.
                 if EraFileType::from_dir(&path).map_err(|e| StageError::Fatal(e.into()))? ==
@@ -77,25 +83,15 @@ where
                     Self::convert(read_era_dir(path).map_err(|e| StageError::Fatal(e.into()))?)
                 } else {
                     Self::convert(
-                        read_dir(path, input.next_block())
+                        read_dir_with_verification(path, input.next_block(), verify_checksums)
                             .map_err(|e| StageError::Fatal(e.into()))?,
                     )
                 }
             }
-            Self::Url(url, folder) => {
-                let _ = reth_fs_util::create_dir_all(&folder);
-                // `start_from` maps a block number to a file index, valid only for block-indexed
-                // `.era1`/`.ere`. Consensus `.era` files are slot-indexed, so stream from 0 and let
-                // the pipeline skip already-imported blocks.
-                let is_era = EraFileType::from_url(url.as_str()) == EraFileType::Era;
-                let client = EraClient::new(Client::new(), url, folder);
-                let mut config = EraStreamConfig::default();
-                if !is_era {
-                    config = config.start_from(input.next_block());
-                }
-
-                Self::convert(EraStream::new(client, config))
-            }
+            Self::Url { url, folder, verify_checksums } => Self::convert(
+                EraStream::from_url(url, folder, input.next_block(), verify_checksums)
+                    .map_err(|e| StageError::Fatal(e.into()))?,
+            ),
         }
     }
 }
@@ -116,7 +112,6 @@ impl EraImportSource {
             meta.and_then(|meta| {
                 // The reader is selected per file from its extension: consensus `.era` (beacon
                 // blocks with an embedded execution payload), `.ere`/`.erae`, or `.era1`.
-                let file = reth_fs_util::open(meta.path())?;
                 let iter = match meta
                     .path()
                     .file_name()
@@ -128,16 +123,16 @@ impl EraImportSource {
                         // are skipped); `buf` is scratch space reused for the RLP re-encode.
                         let mut buf = Vec::new();
                         Box::new(
-                            EraReader::new(file).iter().filter_map(move |block| {
+                            era::open::<EraReader<_>>(&meta)?.iter().filter_map(move |block| {
                                 era::Era::decode(block, &mut buf).transpose()
                             }),
                         ) as Item<Header, Body>
                     }
                     Some(EraFileType::Ere) => {
-                        Box::new(EreReader::new(file).iter().map(era::Ere::decode))
+                        Box::new(era::open::<EreReader<_>>(&meta)?.iter().map(era::Ere::decode))
                             as Item<Header, Body>
                     }
-                    _ => Box::new(Era1Reader::new(file).iter().map(era::decode))
+                    _ => Box::new(era::open::<Era1Reader<_>>(&meta)?.iter().map(era::decode))
                         as Item<Header, Body>,
                 };
 
@@ -298,9 +293,21 @@ where
 #[derive(Debug, Clone)]
 pub enum EraImportSource {
     /// Remote HTTP accessible host.
-    Url(Url, Box<Path>),
+    Url {
+        /// Index page of the host.
+        url: Url,
+        /// Directory where downloaded files are stored temporarily.
+        folder: Box<Path>,
+        /// Whether `.era1` and `.ere` files are verified against the host's `checksums.txt`.
+        verify_checksums: bool,
+    },
     /// Local directory.
-    Path(Box<Path>),
+    Path {
+        /// Directory containing the files.
+        path: Box<Path>,
+        /// Whether `.era1` and `.ere` files are verified against the `checksums.txt` in `path`.
+        verify_checksums: bool,
+    },
 }
 
 impl EraImportSource {
@@ -315,13 +322,17 @@ impl EraImportSource {
     /// * The `default` gives the default [`Url`] if none of the previous parameters are provided.
     /// * For any [`Url`] the `folder` is used as the download directory for storing files
     ///   temporarily. It and its contents must be readable and writable.
+    /// * If `verify_checksums` is `false`, files are imported without a `checksums.txt`.
     pub fn maybe_new(
         path: Option<Box<Path>>,
         url: Option<Url>,
         default: impl FnOnce() -> Option<Url>,
         folder: impl FnOnce() -> Box<Path>,
+        verify_checksums: bool,
     ) -> Option<Self> {
-        path.map(Self::Path).or_else(|| url.or_else(default).map(|url| Self::Url(url, folder())))
+        path.map(|path| Self::Path { path, verify_checksums }).or_else(|| {
+            url.or_else(default).map(|url| Self::Url { url, folder: folder(), verify_checksums })
+        })
     }
 }
 
@@ -477,6 +488,29 @@ mod tests {
                 assert_eq!(body, block.body());
             }
         }
+
+        // The directory has no `checksums.txt`.
+        let create = |verify_checksums| {
+            let path = dir.path().into();
+            let source = EraImportSource::Path { path, verify_checksums };
+            EraStreamFactory::<Header, BlockBody<TransactionSigned>>::create(
+                source,
+                ExecInput::default(),
+            )
+        };
+        let error = create(true).err().unwrap();
+        assert_eq!(error.to_string(), "Missing file `checksums.txt` in the `dir`");
+        let item = create(false).unwrap().next().await.unwrap().unwrap();
+        assert_eq!(item.count(), blocks.len());
+
+        // An empty file must not pass for one without blocks.
+        let path = dir.path().join("mainnet-00001-abcd1234.ere");
+        File::create(&path).unwrap();
+        let stream = stream::iter(vec![Ok::<_, eyre::Error>(EreTestMeta { path: path.clone() })]);
+        let mut stream =
+            EraImportSource::convert::<Header, BlockBody<TransactionSigned>>(stream).unwrap();
+        let error = stream.next().await.unwrap().err().unwrap();
+        assert_eq!(error.to_string(), format!("Empty ERA file {}", path.display()));
     }
 
     mod test_runner {

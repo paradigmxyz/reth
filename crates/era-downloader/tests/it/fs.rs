@@ -1,6 +1,6 @@
 use alloy_primitives::hex::ToHexExt;
 use futures_util::StreamExt;
-use reth_era_downloader::{read_dir, read_era_dir};
+use reth_era_downloader::{read_dir, read_dir_with_verification, read_era_dir};
 use sha2::Digest;
 use tokio::fs;
 
@@ -129,6 +129,29 @@ async fn test_streaming_from_local_directory_accepts_supported_filename_variants
 
     let actual = stream.next().await.unwrap().expect("should be ok");
     assert_eq!(actual, folder.join(file_name).into_boxed_path());
+    assert!(stream.next().await.is_none(), "no extra files should be streamed");
+}
+
+/// Without verification, files are streamed from the start block even if `checksums.txt` is missing
+/// or does not match.
+#[test_case::test_case(None; "missing checksums")]
+#[test_case::test_case(Some("aa\nbb"); "wrong checksums")]
+#[reth_concurrency::test]
+async fn test_streaming_from_local_directory_without_verification(checksums: Option<&str>) {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().to_owned();
+
+    if let Some(checksums) = checksums {
+        fs::write(folder.join("checksums.txt"), checksums).await.unwrap();
+    }
+    fs::write(folder.join("hoodi-00000-6fac6299.ere"), CONTENTS_0).await.unwrap();
+    fs::write(folder.join("hoodi-00001-b6d99f37.ere"), CONTENTS_1).await.unwrap();
+
+    let folder = folder.into_boxed_path();
+    let mut stream = read_dir_with_verification(folder.clone(), 8192, false).unwrap();
+
+    let actual = stream.next().await.unwrap().expect("should be ok");
+    assert_eq!(actual, folder.join("hoodi-00001-b6d99f37.ere").into_boxed_path());
     assert!(stream.next().await.is_none(), "no extra files should be streamed");
 }
 

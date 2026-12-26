@@ -3,19 +3,18 @@ use crate::common::{AccessRights, CliNodeTypes, Environment, EnvironmentArgs};
 use alloy_chains::{ChainKind, NamedChain};
 use clap::{Args, Parser};
 use eyre::eyre;
-use reqwest::{Client, Url};
+use reqwest::Url;
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_era::common::file_ops::EraFileType;
-use reth_era_downloader::{read_dir, read_era_dir, EraClient, EraStream, EraStreamConfig};
+use reth_era_downloader::{read_dir_with_verification, read_era_dir, EraStream};
 use reth_era_utils as era;
 use reth_etl::Collector;
-use reth_fs_util as fs;
 use reth_node_core::version::version_metadata;
 use reth_provider::StaticFileProviderFactory;
 use reth_static_file_types::StaticFileSegment;
 use std::{path::PathBuf, sync::Arc};
-use tracing::info;
+use tracing::{info, warn};
 
 /// Syncs ERA encoded blocks from a local or remote source.
 #[derive(Debug, Parser)]
@@ -41,6 +40,14 @@ pub struct ImportEraCommand<C: ChainSpecParser> {
     /// start. Byzantium onwards only, from `.era1` or `.ere` files that carry receipts.
     #[arg(long, verbatim_doc_comment)]
     with_receipts: bool,
+
+    /// Import `.era1` and `.ere` files without verifying them against `checksums.txt`.
+    ///
+    /// Needed for hosts and directories that provide no checksums. The import does not fully
+    /// validate blocks, so only use this with a source you trust. `.era` files never have
+    /// checksums.
+    #[arg(long, verbatim_doc_comment)]
+    skip_checksums: bool,
 }
 
 #[derive(Debug, Args)]
@@ -120,6 +127,10 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ImportEraC
         let is_receipt_verifiable =
             move |number: u64| chain_spec.is_byzantium_active_at_block(number);
 
+        if self.skip_checksums {
+            warn!(target: "reth::cli", "Checksum verification is disabled, only import ERA files from a trusted source");
+        }
+
         if let Some(path) = self.import.path {
             let era_type = EraFileType::from_dir(&path)?.ok_or_else(|| {
                 eyre!(
@@ -142,7 +153,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ImportEraC
                     &is_receipt_verifiable,
                 )?,
                 EraFileType::Ere => era::import::<era::Ere, _, _, _, _, _, _>(
-                    read_dir(path, next_block)?,
+                    read_dir_with_verification(path, next_block, !self.skip_checksums)?,
                     &provider_factory,
                     &mut hash_collector,
                     self.to_block,
@@ -150,7 +161,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ImportEraC
                     &is_receipt_verifiable,
                 )?,
                 EraFileType::Era1 => era::import::<era::Era1, _, _, _, _, _, _>(
-                    read_dir(path, next_block)?,
+                    read_dir_with_verification(path, next_block, !self.skip_checksums)?,
                     &provider_factory,
                     &mut hash_collector,
                     self.to_block,
@@ -172,17 +183,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ImportEraC
             let folder =
                 self.env.datadir.resolve_datadir(self.env.chain.chain()).data_dir().join("era");
 
-            fs::create_dir_all(&folder)?;
-
-            let mut config = EraStreamConfig::default();
-            // `start_from` maps a block number to a file index as `block / BLOCKS_PER_FILE`, valid
-            // only for execution-layer files (era1/ere). Consensus `.era` files are slot-indexed,
-            // so stream from 0 and let the pipeline skip already-imported blocks.
-            if !matches!(era_type, EraFileType::Era) {
-                config = config.start_from(next_block);
-            }
-            let client = EraClient::new(Client::new(), url, folder).with_era_type(era_type);
-            let stream = EraStream::new(client, config);
+            let stream = EraStream::from_url(url, folder, next_block, !self.skip_checksums)?;
 
             match era_type {
                 EraFileType::Ere => era::import::<era::Ere, _, _, _, _, _, _>(

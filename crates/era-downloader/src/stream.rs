@@ -1,7 +1,8 @@
 use crate::{client::HttpClient, EraClient, BLOCKS_PER_FILE};
 use alloy_primitives::BlockNumber;
 use futures_util::{stream::FuturesOrdered, FutureExt, Stream, StreamExt};
-use reqwest::Url;
+use reqwest::{Client, Url};
+use reth_era::common::file_ops::EraFileType;
 use reth_fs_util as fs;
 use std::{
     collections::VecDeque,
@@ -100,6 +101,34 @@ impl<Http> EraStream<Http> {
                 downloading: 0,
             },
         }
+    }
+}
+
+impl EraStream<Client> {
+    /// Streams the files hosted at `url` from the one containing `next_block`, downloading them to
+    /// `folder`, which is created if missing.
+    ///
+    /// If `verify_checksums` is `false`, the host needs no `checksums.txt`.
+    pub fn from_url(
+        url: Url,
+        folder: impl Into<Box<Path>>,
+        next_block: BlockNumber,
+        verify_checksums: bool,
+    ) -> eyre::Result<Self> {
+        let folder = folder.into();
+        fs::create_dir_all(&folder)?;
+
+        let mut config = EraStreamConfig::default();
+        // `start_from` maps a block number to a file index, valid only for block-indexed
+        // `.era1`/`.ere`. Consensus `.era` files are slot-indexed, so stream them from 0 and let
+        // the import skip blocks it already has.
+        if EraFileType::from_url(url.as_str()) != EraFileType::Era {
+            config = config.start_from(next_block);
+        }
+        let client =
+            EraClient::new(Client::new(), url, folder).with_checksum_verification(verify_checksums);
+
+        Ok(Self::new(client, config))
     }
 }
 
@@ -382,5 +411,24 @@ impl<Http: HttpClient + Clone + Send + Sync + 'static> StartingStream<Http> {
         Pin::new(&mut self.next_url).set(Box::pin(async move { client.url(index).await }));
 
         self.state = State::NextUrl(max_missing);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test_case::test_case("https://hoodi.ere.nimbus.team/", 1; "block indexed ere")]
+    #[test_case::test_case("https://era.ithaca.xyz/era1/index.html", 1; "block indexed era1")]
+    #[test_case::test_case("https://mainnet.era.nimbus.team/", 0; "slot indexed era")]
+    fn from_url_starts_at_the_file_with_the_next_block(url: &str, index: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("era");
+
+        let stream =
+            EraStream::from_url(url.parse().unwrap(), folder.as_path(), 8192, false).unwrap();
+
+        assert_eq!(stream.starting_stream.index, index);
+        assert!(folder.is_dir());
     }
 }
