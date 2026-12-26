@@ -68,13 +68,13 @@ where
     Body: FullBlockBody<OmmerHeader = Header>,
 {
     fn create(self, input: ExecInput) -> Result<ThreadSafeEraStream<Header, Body>, StageError> {
-        let (Self::Url { verify_checksums, .. } | Self::Path { verify_checksums, .. }) = &self;
+        let Self { location, verify_checksums } = self;
         if !verify_checksums {
             warn!(target: "sync::stages::era", "Checksum verification is disabled, only import ERA files from a trusted source");
         }
 
-        match self {
-            Self::Path { path, verify_checksums } => {
+        match location {
+            EraLocation::Path(path) => {
                 // Consensus `.era` files are slot-indexed and ship no `checksums.txt`, so they use
                 // a different directory reader than the block-indexed `.era1`/`.ere` files.
                 if EraFileType::from_dir(&path).map_err(|e| StageError::Fatal(e.into()))? ==
@@ -88,7 +88,7 @@ where
                     )
                 }
             }
-            Self::Url { url, folder, verify_checksums } => Self::convert(
+            EraLocation::Url(url, folder) => Self::convert(
                 EraStream::from_url(url, folder, input.next_block(), verify_checksums)
                     .map_err(|e| StageError::Fatal(e.into()))?,
             ),
@@ -291,23 +291,9 @@ where
 
 /// Describes where to get the era files from.
 #[derive(Debug, Clone)]
-pub enum EraImportSource {
-    /// Remote HTTP accessible host.
-    Url {
-        /// Index page of the host.
-        url: Url,
-        /// Directory where downloaded files are stored temporarily.
-        folder: Box<Path>,
-        /// Whether `.era1` and `.ere` files are verified against the host's `checksums.txt`.
-        verify_checksums: bool,
-    },
-    /// Local directory.
-    Path {
-        /// Directory containing the files.
-        path: Box<Path>,
-        /// Whether `.era1` and `.ere` files are verified against the `checksums.txt` in `path`.
-        verify_checksums: bool,
-    },
+pub struct EraImportSource {
+    location: EraLocation,
+    verify_checksums: bool,
 }
 
 impl EraImportSource {
@@ -322,18 +308,32 @@ impl EraImportSource {
     /// * The `default` gives the default [`Url`] if none of the previous parameters are provided.
     /// * For any [`Url`] the `folder` is used as the download directory for storing files
     ///   temporarily. It and its contents must be readable and writable.
-    /// * If `verify_checksums` is `false`, files are imported without a `checksums.txt`.
     pub fn maybe_new(
         path: Option<Box<Path>>,
         url: Option<Url>,
         default: impl FnOnce() -> Option<Url>,
         folder: impl FnOnce() -> Box<Path>,
-        verify_checksums: bool,
     ) -> Option<Self> {
-        path.map(|path| Self::Path { path, verify_checksums }).or_else(|| {
-            url.or_else(default).map(|url| Self::Url { url, folder: folder(), verify_checksums })
-        })
+        path.map(EraLocation::Path)
+            .or_else(|| url.or_else(default).map(|url| EraLocation::Url(url, folder())))
+            .map(|location| Self { location, verify_checksums: true })
     }
+
+    /// Sets whether `.era1` and `.ere` files are verified against the `checksums.txt` of the
+    /// source. Enabled by default.
+    pub const fn with_checksum_verification(mut self, verify_checksums: bool) -> Self {
+        self.verify_checksums = verify_checksums;
+        self
+    }
+}
+
+// Where the era files are.
+#[derive(Debug, Clone)]
+enum EraLocation {
+    // Remote HTTP accessible host, and the folder for its downloads.
+    Url(Url, Box<Path>),
+    // Local directory.
+    Path(Box<Path>),
 }
 
 #[cfg(test)]
@@ -491,8 +491,8 @@ mod tests {
 
         // The directory has no `checksums.txt`.
         let create = |verify_checksums| {
-            let path = dir.path().into();
-            let source = EraImportSource::Path { path, verify_checksums };
+            let location = EraLocation::Path(dir.path().into());
+            let source = EraImportSource { location, verify_checksums };
             EraStreamFactory::<Header, BlockBody<TransactionSigned>>::create(
                 source,
                 ExecInput::default(),
