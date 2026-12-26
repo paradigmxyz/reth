@@ -13,9 +13,92 @@ use crate::{
     HashBuilder, Nibbles, TRIE_ACCOUNT_RLP_MAX_SIZE,
 };
 use alloy_consensus::EMPTY_ROOT_HASH;
-use alloy_primitives::{keccak256, map::B256Map, Address, B256, U256};
-use alloy_rlp::{BufMut, Encodable};
+use alloy_primitives::{keccak256, map::B256Map, Address, B256, KECCAK256_EMPTY, U256};
 use alloy_trie::proof::AddedRemovedKeys;
+
+/// Encodes a `U256` storage value as RLP directly into a stack buffer without dynamic dispatch.
+#[inline]
+fn encode_u256_rlp(value: U256, buf: &mut [u8; 33]) -> &[u8] {
+    if value.is_zero() {
+        buf[0] = 0x80;
+        return &buf[..1]
+    }
+    let leading = value.leading_zeros() / 8;
+    let len = 32 - leading;
+    let be = value.to_be_bytes::<32>();
+    if len == 1 && be[31] < 0x80 {
+        buf[0] = be[31];
+        &buf[..1]
+    } else {
+        buf[0] = 0x80 + len as u8;
+        buf[1..1 + len].copy_from_slice(&be[leading..]);
+        &buf[..1 + len]
+    }
+}
+
+/// Encodes an [`Account`] and its `storage_root` as an RLP [`alloy_trie::TrieAccount`]
+/// directly into a stack buffer without heap allocation or `dyn BufMut` dispatch.
+#[inline]
+fn encode_account_rlp(
+    account: Account,
+    storage_root: B256,
+    buf: &mut [u8; TRIE_ACCOUNT_RLP_MAX_SIZE],
+) -> &[u8] {
+    // Payload length is at least 1 + 1 + 33 + 33 = 68 > 55 and at most 108 < 256,
+    // so the outer RLP list header is always 2 bytes: [0xf8, payload_len].
+    let mut pos = 2usize;
+
+    // 1. nonce (u64)
+    let nonce = account.nonce;
+    if nonce == 0 {
+        buf[pos] = 0x80;
+        pos += 1;
+    } else if nonce < 0x80 {
+        buf[pos] = nonce as u8;
+        pos += 1;
+    } else {
+        let leading = (nonce.leading_zeros() / 8) as usize;
+        let len = 8 - leading;
+        let be = nonce.to_be_bytes();
+        buf[pos] = 0x80 + len as u8;
+        buf[pos + 1..pos + 1 + len].copy_from_slice(&be[leading..]);
+        pos += 1 + len;
+    }
+
+    // 2. balance (U256)
+    let balance = account.balance;
+    if balance.is_zero() {
+        buf[pos] = 0x80;
+        pos += 1;
+    } else {
+        let leading = balance.leading_zeros() / 8;
+        let len = 32 - leading;
+        let be = balance.to_be_bytes::<32>();
+        if len == 1 && be[31] < 0x80 {
+            buf[pos] = be[31];
+            pos += 1;
+        } else {
+            buf[pos] = 0x80 + len as u8;
+            buf[pos + 1..pos + 1 + len].copy_from_slice(&be[leading..]);
+            pos += 1 + len;
+        }
+    }
+
+    // 3. storage_root (B256)
+    buf[pos] = 0xa0;
+    buf[pos + 1..pos + 33].copy_from_slice(storage_root.as_slice());
+    pos += 33;
+
+    // 4. code_hash (B256)
+    let code_hash = account.bytecode_hash.unwrap_or(KECCAK256_EMPTY);
+    buf[pos] = 0xa0;
+    buf[pos + 1..pos + 33].copy_from_slice(code_hash.as_slice());
+    pos += 33;
+
+    buf[0] = 0xf8;
+    buf[1] = (pos - 2) as u8;
+    &buf[..pos]
+}
 use reth_execution_errors::{StateRootError, StorageRootError};
 use reth_primitives_traits::Account;
 use tracing::{debug, instrument, trace, Span};
@@ -286,62 +369,93 @@ where
                     tracker.inc_leaf();
                     storage_ctx.hashed_entries_walked += 1;
 
-                    // calculate storage root, calculating the remaining threshold so we have
-                    // bounded memory usage even while in the middle of storage root calculation
-                    let remaining_threshold = self.threshold.saturating_sub(
-                        storage_ctx.total_updates_len(&account_node_iter, &hash_builder),
-                    );
+                    let hashed_storage = match hashed_storage_cursor.as_mut() {
+                        Some(cursor) => {
+                            cursor.set_hashed_address(hashed_address);
+                            cursor
+                        }
+                        None => hashed_storage_cursor.insert(
+                            self.hashed_cursor_factory.hashed_storage_cursor(hashed_address)?,
+                        ),
+                    };
 
-                    if hashed_storage_cursor.is_none() {
-                        hashed_storage_cursor =
-                            Some(self.hashed_cursor_factory.hashed_storage_cursor(hashed_address)?);
-                    }
-                    if storage_trie_cursor.is_none() {
-                        storage_trie_cursor =
-                            Some(self.trie_cursor_factory.storage_trie_cursor(hashed_address)?);
-                    }
-
-                    let storage_result = StorageRootCalculation {
-                        hashed_address,
-                        prefix_set: self
-                            .prefix_sets
+                    let prefix_set = if self.prefix_sets.storage_prefix_sets.is_empty() {
+                        PrefixSet::default()
+                    } else {
+                        self.prefix_sets
                             .storage_prefix_sets
                             .get(&hashed_address)
                             .cloned()
-                            .unwrap_or_default(),
-                        previous_state: None,
-                        walk_all_changed_branch_children: self.walk_all_changed_branch_children,
-                        threshold: remaining_threshold,
-                        retain_updates,
-                    }
-                    .calculate(
-                        storage_trie_cursor.as_mut().expect("storage trie cursor is initialized"),
-                        hashed_storage_cursor
-                            .as_mut()
-                            .expect("hashed storage cursor is initialized"),
-                        #[cfg(feature = "metrics")]
-                        &self.metrics.storage_trie,
-                    )?;
-                    if let Some(storage_state) = storage_ctx.process_storage_root_result(
-                        storage_result,
-                        hashed_address,
-                        account,
-                        &mut hash_builder,
-                        retain_updates,
-                    )? {
-                        // storage root hit threshold, need to pause
-                        return Ok(storage_ctx.create_progress_state(
-                            account_node_iter,
-                            hash_builder,
+                            .unwrap_or_default()
+                    };
+
+                    // Fast path for accounts with empty storage (most accounts): avoid
+                    // opening `storage_trie_cursor` or constructing `StorageRootCalculation`
+                    // and `StorageTrieUpdates`.
+                    if (!retain_updates || prefix_set.is_empty()) &&
+                        hashed_storage.is_storage_empty()?
+                    {
+                        storage_ctx.add_account_leaf(
                             hashed_address,
-                            Some(storage_state),
-                        ))
+                            account,
+                            EMPTY_ROOT_HASH,
+                            &mut hash_builder,
+                        );
+                    } else {
+                        // calculate storage root, calculating the remaining threshold so we have
+                        // bounded memory usage even while in the middle of storage root calculation
+                        let remaining_threshold = if !retain_updates || self.threshold == u64::MAX {
+                            u64::MAX
+                        } else {
+                            self.threshold.saturating_sub(
+                                storage_ctx.total_updates_len(&account_node_iter, &hash_builder),
+                            )
+                        };
+
+                        let storage_trie = match storage_trie_cursor.as_mut() {
+                            Some(cursor) => cursor,
+                            None => storage_trie_cursor.insert(
+                                self.trie_cursor_factory.storage_trie_cursor(hashed_address)?,
+                            ),
+                        };
+
+                        let storage_result = StorageRootCalculation {
+                            hashed_address,
+                            prefix_set,
+                            previous_state: None,
+                            walk_all_changed_branch_children: self.walk_all_changed_branch_children,
+                            threshold: remaining_threshold,
+                            retain_updates,
+                        }
+                        .calculate_non_empty(
+                            storage_trie,
+                            hashed_storage,
+                            #[cfg(feature = "metrics")]
+                            &self.metrics.storage_trie,
+                        )?;
+                        if let Some(storage_state) = storage_ctx.process_storage_root_result(
+                            storage_result,
+                            hashed_address,
+                            account,
+                            &mut hash_builder,
+                            retain_updates,
+                        )? {
+                            // storage root hit threshold, need to pause
+                            return Ok(storage_ctx.create_progress_state(
+                                account_node_iter,
+                                hash_builder,
+                                hashed_address,
+                                Some(storage_state),
+                            ))
+                        }
                     }
 
                     // decide if we need to return intermediate progress
-                    let total_updates_len =
-                        storage_ctx.total_updates_len(&account_node_iter, &hash_builder);
-                    if retain_updates && total_updates_len >= self.threshold {
+                    if retain_updates &&
+                        self.threshold != u64::MAX &&
+                        storage_ctx.total_updates_len(&account_node_iter, &hash_builder) >=
+                            self.threshold
+                    {
                         return Ok(storage_ctx.create_progress_state(
                             account_node_iter,
                             hash_builder,
@@ -399,8 +513,8 @@ where
 /// Contains state mutated during state root calculation and storage root result handling.
 #[derive(Debug)]
 pub(crate) struct StateRootContext {
-    /// Reusable buffer for encoding account data.
-    account_rlp: Vec<u8>,
+    /// Reusable stack buffer for encoding account data.
+    account_rlp: [u8; TRIE_ACCOUNT_RLP_MAX_SIZE],
     /// Accumulates updates from account and storage root calculation.
     trie_updates: TrieUpdates,
     /// Tracks total hashed entries walked.
@@ -413,11 +527,24 @@ impl StateRootContext {
     /// Creates a new state root context.
     fn new() -> Self {
         Self {
-            account_rlp: Vec::with_capacity(TRIE_ACCOUNT_RLP_MAX_SIZE),
+            account_rlp: [0u8; TRIE_ACCOUNT_RLP_MAX_SIZE],
             trie_updates: TrieUpdates::default(),
             hashed_entries_walked: 0,
             updated_storage_nodes: 0,
         }
+    }
+
+    /// Encodes the account with `storage_root` and feeds the leaf into `hash_builder`.
+    #[inline]
+    fn add_account_leaf(
+        &mut self,
+        hashed_address: B256,
+        account: Account,
+        storage_root: B256,
+        hash_builder: &mut HashBuilder,
+    ) {
+        let rlp = encode_account_rlp(account, storage_root, &mut self.account_rlp);
+        hash_builder.add_leaf(Nibbles::unpack_array(&hashed_address.0), rlp);
     }
 
     /// Creates a [`StateRootProgress`] when the threshold is hit, from the state of the current
@@ -435,9 +562,17 @@ impl StateRootContext {
         K: AsRef<AddedRemovedKeys>,
     {
         let (walker_stack, walker_deleted_keys) = account_node_iter.walker.split();
-        self.trie_updates.removed_nodes.extend(walker_deleted_keys);
+        if self.trie_updates.removed_nodes.is_empty() {
+            self.trie_updates.removed_nodes = walker_deleted_keys;
+        } else {
+            self.trie_updates.removed_nodes.extend(walker_deleted_keys);
+        }
         let (hash_builder, hash_builder_updates) = hash_builder.split();
-        self.trie_updates.account_nodes.extend(hash_builder_updates);
+        if self.trie_updates.account_nodes.is_empty() {
+            self.trie_updates.account_nodes = hash_builder_updates;
+        } else {
+            self.trie_updates.account_nodes.extend(hash_builder_updates);
+        }
 
         let account_state = IntermediateRootState { hash_builder, walker_stack, last_hashed_key };
 
@@ -492,10 +627,7 @@ impl StateRootContext {
                 }
 
                 // Encode the account with the computed storage root
-                self.account_rlp.clear();
-                let trie_account = account.into_trie_account(storage_root);
-                trie_account.encode(&mut self.account_rlp as &mut dyn BufMut);
-                hash_builder.add_leaf(Nibbles::unpack(hashed_address), &self.account_rlp);
+                self.add_account_leaf(hashed_address, account, storage_root, hash_builder);
                 Ok(None)
             }
             StorageRootProgress::Progress(state, storage_slots_walked, updates) => {
@@ -819,6 +951,42 @@ impl StorageRootCalculation {
             ))
         }
 
+        Self {
+            hashed_address,
+            prefix_set,
+            previous_state,
+            walk_all_changed_branch_children,
+            threshold,
+            retain_updates,
+        }
+        .calculate_non_empty(
+            trie_cursor,
+            hashed_storage_cursor,
+            #[cfg(feature = "metrics")]
+            metrics,
+        )
+    }
+
+    /// Computes the storage root assuming `hashed_storage_cursor` has already had
+    /// `set_hashed_address` called and the empty-storage shortcut was already checked.
+    pub(crate) fn calculate_non_empty<TC, HC>(
+        self,
+        trie_cursor: &mut TC,
+        hashed_storage_cursor: &mut HC,
+        #[cfg(feature = "metrics")] metrics: &TrieRootMetrics,
+    ) -> Result<StorageRootProgress, StorageRootError>
+    where
+        TC: TrieStorageCursor,
+        HC: HashedStorageCursor<Value = U256>,
+    {
+        let Self {
+            hashed_address,
+            prefix_set,
+            previous_state,
+            walk_all_changed_branch_children,
+            threshold,
+            retain_updates,
+        } = self;
         trie_cursor.set_hashed_address(hashed_address);
 
         let mut tracker = TrieTracker::default();
@@ -849,6 +1017,7 @@ impl StorageRootCalculation {
         };
 
         let mut hashed_entries_walked = 0;
+        let mut slot_rlp_buf = [0u8; 33];
         while let Some(node) = storage_node_iter.try_next()? {
             match node {
                 TrieElement::Branch(node) => {
@@ -859,18 +1028,21 @@ impl StorageRootCalculation {
                     tracker.inc_leaf();
                     hashed_entries_walked += 1;
                     hash_builder.add_leaf(
-                        Nibbles::unpack(hashed_slot),
-                        alloy_rlp::encode_fixed_size(&value).as_ref(),
+                        Nibbles::unpack_array(&hashed_slot.0),
+                        encode_u256_rlp(value, &mut slot_rlp_buf),
                     );
 
                     // Check if we need to return intermediate progress
-                    let total_updates_len =
-                        storage_node_iter.walker.removed_keys_len() + hash_builder.updates_len();
-                    if retain_updates && total_updates_len as u64 >= threshold {
+                    if retain_updates &&
+                        threshold != u64::MAX &&
+                        (storage_node_iter.walker.removed_keys_len() + hash_builder.updates_len())
+                            as u64 >=
+                            threshold
+                    {
                         let (walker_stack, walker_deleted_keys) = storage_node_iter.walker.split();
-                        trie_updates.removed_nodes.extend(walker_deleted_keys);
+                        trie_updates.removed_nodes = walker_deleted_keys;
                         let (hash_builder, hash_builder_updates) = hash_builder.split();
-                        trie_updates.storage_nodes.extend(hash_builder_updates);
+                        trie_updates.storage_nodes = hash_builder_updates;
 
                         let state = IntermediateRootState {
                             hash_builder,
