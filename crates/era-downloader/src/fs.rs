@@ -8,9 +8,21 @@ use sha2::{Digest, Sha256};
 use std::{fmt::Debug, fs::DirEntry, io, io::BufRead, path::Path, str::FromStr};
 
 /// Creates a new ordered asynchronous [`Stream`] of ERA1 files read from `dir`.
+///
+/// Every file is verified against the `checksums.txt` in `dir`, which must exist.
 pub fn read_dir(
     dir: impl AsRef<Path> + Send + Sync + 'static,
     start_from: BlockNumber,
+) -> eyre::Result<impl Stream<Item = eyre::Result<EraLocalMeta>> + Send + Sync + 'static + Unpin> {
+    read_dir_with_verification(dir, start_from, true)
+}
+
+/// Like [`read_dir`], but reads the files without a `checksums.txt` if `verify_checksums` is
+/// `false`.
+pub fn read_dir_with_verification(
+    dir: impl AsRef<Path> + Send + Sync + 'static,
+    start_from: BlockNumber,
+    verify_checksums: bool,
 ) -> eyre::Result<impl Stream<Item = eyre::Result<EraLocalMeta>> + Send + Sync + 'static + Unpin> {
     let mut checksums = None;
 
@@ -19,23 +31,28 @@ pub fn read_dir(
         dir,
         |ty| matches!(ty, EraFileType::Era1 | EraFileType::Ere),
         |path| {
-            if path.file_name() == Some("checksums.txt".as_ref()) {
+            if verify_checksums && path.file_name() == Some("checksums.txt".as_ref()) {
                 let reader = io::BufReader::new(fs::open(path)?);
                 checksums = Some(reader.lines());
             }
             Ok(())
         },
     )?;
-    let mut checksums = checksums.ok_or_eyre("Missing file `checksums.txt` in the `dir`")?;
+    if verify_checksums && checksums.is_none() {
+        return Err(eyre!("Missing file `checksums.txt` in the `dir`"));
+    }
 
     let start_index = start_from as usize / BLOCKS_PER_FILE;
-    for _ in 0..start_index {
-        // skip the first entries in the checksums iterator so that both iters align
-        checksums.next().transpose()?.ok_or_eyre("Got less checksums than ERA files")?;
+    if let Some(checksums) = &mut checksums {
+        for _ in 0..start_index {
+            // skip the first entries in the checksums iterator so that both iters align
+            checksums.next().transpose()?.ok_or_eyre("Got less checksums than ERA files")?;
+        }
     }
 
     Ok(stream::iter(entries.into_iter().skip_while(move |(n, _)| *n < start_index).map(
         move |(_, path)| {
+            let Some(checksums) = &mut checksums else { return Ok(EraLocalMeta::new(path)) };
             let expected_checksum =
                 checksums.next().transpose()?.ok_or_eyre("Got less checksums than ERA files")?;
             let expected_checksum = hex::decode(expected_checksum)?;

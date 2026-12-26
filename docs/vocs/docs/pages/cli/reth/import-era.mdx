@@ -158,6 +158,13 @@ Storage:
           above the checkpoint receipts are pruned on the next node start, below it the node cannot
           start. Byzantium onwards only, from `.era1` or `.ere` files that carry receipts.
 
+      --skip-checksums
+          Import `.era1` and `.ere` files without verifying them against `checksums.txt`.
+
+          Needed for hosts and directories that provide no checksums. The import does not fully
+          validate blocks, so only use this with a source you trust. `.era` files never have
+          checksums.
+
 Logging:
       --log.stdout.format <FORMAT>
           The format to use for logs written to stdout

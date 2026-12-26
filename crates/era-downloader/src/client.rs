@@ -51,6 +51,7 @@ pub struct EraClient<Http> {
     url: Url,
     folder: Box<Path>,
     era_type: EraFileType,
+    verify_checksums: bool,
     file_lists: Arc<Mutex<HashMap<EraFileType, FileList>>>,
 }
 
@@ -63,12 +64,27 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
     /// [`with_era_type`](Self::with_era_type) to override.
     pub fn new(client: Http, url: Url, folder: impl Into<Box<Path>>) -> Self {
         let era_type = EraFileType::from_url(url.as_str());
-        Self { client, url, folder: folder.into(), era_type, file_lists: Default::default() }
+        Self {
+            client,
+            url,
+            folder: folder.into(),
+            era_type,
+            verify_checksums: true,
+            file_lists: Default::default(),
+        }
     }
 
     /// Override the auto-detected [`EraFileType`].
     pub const fn with_era_type(mut self, era_type: EraFileType) -> Self {
         self.era_type = era_type;
+        self
+    }
+
+    /// Sets whether `era1` and `ere` files are verified against the host's `checksums.txt`.
+    ///
+    /// Enabled by default. When disabled, `checksums.txt` is not requested at all.
+    pub const fn with_checksum_verification(mut self, verify_checksums: bool) -> Self {
+        self.verify_checksums = verify_checksums;
         self
     }
 
@@ -119,7 +135,7 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
                 }
             }
 
-            if self.era_type.has_checksums() {
+            if self.verifies_checksums() {
                 self.assert_checksum(number, actual_checksum?)
                     .await
                     .map_err(|e| eyre!("{e} for {file_name} at {}", path.display()))?;
@@ -200,7 +216,8 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
     /// Fetches the list of ERA1/ERA files from `url` and stores it in a file located within
     /// `folder`.
     /// For era files, checksum.txt file does not exist, so the checksum verification is
-    /// skipped.
+    /// skipped. It is also skipped if disabled by
+    /// [`with_checksum_verification`](Self::with_checksum_verification).
     ///
     /// A successful fetch replaces the filename and checksum snapshot shared with this client's
     /// clones. Later lookups use that snapshot until the next successful fetch; changes made to
@@ -212,8 +229,8 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
         let index_path = self.folder.to_path_buf().join(INDEX_HTML_FILE);
         let checksums_path = self.folder.to_path_buf().join(Self::CHECKSUMS);
 
-        // Only for files that ship checksums (era1, ere) we also download the checksums file.
-        if self.era_type.has_checksums() {
+        // Only for files verified by checksum (era1, ere) we also download the checksums file.
+        if self.verifies_checksums() {
             let checksums_url = self.url.join(Self::CHECKSUMS)?;
             try_join!(
                 self.download_file_to_path(self.url.clone(), &index_path),
@@ -226,7 +243,7 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
 
         // Parse and extract era filenames from index.html
         let file_names = self.extract_era_filenames(&index_path).await?;
-        let checksums = if self.era_type.has_checksums() {
+        let checksums = if self.verifies_checksums() {
             fs::read(&checksums_path)
                 .await
                 .map_err(|error| FsPathError::read(error, &checksums_path))?
@@ -312,7 +329,7 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
 
         match File::open(path).await {
             Ok(file) => {
-                if self.era_type.has_checksums() {
+                if self.verifies_checksums() {
                     let number = self
                         .file_name_to_number(name)
                         .ok_or_else(|| eyre!("Cannot parse ERA number from {name}"))?;
@@ -326,7 +343,7 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
 
                     Ok(is_verified)
                 } else {
-                    // For era files there is no checksums.txt, so verification is skipped.
+                    // Without checksums any completed download is accepted.
                     Ok(true)
                 }
             }
@@ -390,6 +407,11 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
         file_name.split('-').nth(1).and_then(|v| usize::from_str(v).ok())
     }
 
+    // Whether files of the configured type are checked against `checksums.txt`.
+    const fn verifies_checksums(&self) -> bool {
+        self.verify_checksums && self.era_type.has_checksums()
+    }
+
     /// Whether `file_name` is a downloaded ERA file of this client's configured type.
     ///
     /// Excludes partial (`*.tmp`) and sidecar files that share the `<network>-<number>-...` stem,
@@ -409,10 +431,12 @@ struct FileList {
 /// Extracts an era filename ending in one of `extensions` from a single index line.
 ///
 /// `extensions` are tried in order; pass them longest-first so `.ere` never matches inside `.erae`.
+/// Names that continue after the extension, such as unfinished `.ere.tmp` uploads, are ignored.
 fn extract_era_filename<'a>(line: &'a str, extensions: &[&str]) -> Option<&'a str> {
     for ext in extensions {
         // The separator can be multibyte, so the name starts after its full UTF-8 width.
         if let Some(j) = line.find(ext) &&
+            !line[j + ext.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '.') &&
             let Some((i, sep)) =
                 line[..j].char_indices().rfind(|&(_, c)| !c.is_alphanumeric() && c != '-')
         {
@@ -489,6 +513,14 @@ mod tests {
         Some("mainnet-00600-a81ae85f.era1"); "era1 anchor"
     )]
     #[test_case("<a href=\"checksums.txt\">", &[".erae", ".ere"], None; "no era file on line")]
+    #[test_case(
+        "<a href=\"hoodi-00520-9c90e16e.ere.tmp\">", &[".erae", ".ere"],
+        None; "unfinished ere upload"
+    )]
+    #[test_case(
+        "<a href=\"mainnet-00000-a6860fef.erae.tmp\">", &[".erae", ".ere"],
+        None; "unfinished erae upload"
+    )]
     #[test_case(
         "<a href=\"\u{2026}mainnet-00000-a81ae85f.era1\">", &[".era1"],
         Some("mainnet-00000-a81ae85f.era1"); "multibyte separator before name"
@@ -625,6 +657,29 @@ mod tests {
             Some("mainnet-00000-original.era1")
         );
         assert_eq!(client.expected_checksum(0).await.unwrap(), vec![0]);
+    }
+
+    #[reth_concurrency::test]
+    async fn disabled_verification_downloads_without_checksums() {
+        let folder = tempfile::tempdir().unwrap();
+        let http = ListingClient::default();
+        let name = "hoodi-00000-6fac6299.ere";
+        *http.index.lock().await = format!("<a href=\"{name}\">\n");
+        let url = Url::parse("https://example.com/ere/").unwrap();
+        let client = EraClient::new(http.clone(), url.clone(), folder.path());
+        let mut unverified = client.clone().with_checksum_verification(false);
+
+        unverified.fetch_file_list().await.unwrap();
+        assert_eq!(http.calls.load(Ordering::Relaxed), 1, "checksums must not be requested");
+        let path = unverified.download_to_file(url.join(name).unwrap()).await.unwrap();
+        assert_eq!(path, folder.path().join(name).into_boxed_path());
+        assert!(unverified.is_downloaded(name, &path).await.unwrap());
+
+        client.fetch_file_list().await.unwrap();
+        assert_eq!(
+            client.is_downloaded(name, &path).await.unwrap_err().to_string(),
+            "Missing hash for number 0"
+        );
     }
 
     #[reth_concurrency::test]

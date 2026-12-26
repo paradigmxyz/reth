@@ -132,6 +132,7 @@ not (
   (binary_id(=reth-era-downloader) and (
     test(=client::tests::changing_archive_type_uses_a_separate_file_list) or
     test(=client::tests::concurrent_refreshes_do_not_interleave_sidecars) or
+    test(=client::tests::disabled_verification_downloads_without_checksums) or
     test(=client::tests::failed_sidecar_download_flushes_received_bytes) or
     test(=client::tests::file_list_refresh_updates_clones_and_preserves_lazy_errors) or
     test(=client::tests::lookups_without_fetch_use_existing_sidecars)
@@ -160,6 +161,8 @@ not (
     test(=fs::test_streaming_from_local_directory_accepts_supported_filename_variants::test_case_1_ere_profile_postfix) or
     test(=fs::test_streaming_from_local_directory_accepts_supported_filename_variants::test_case_2_era_count_segment) or
     test(=fs::test_streaming_from_local_directory_accepts_supported_filename_variants::test_case_3_ere_era_count_with_profile_postfix) or
+    test(=fs::test_streaming_from_local_directory_without_verification::test_case_1_missing_checksums) or
+    test(=fs::test_streaming_from_local_directory_without_verification::test_case_2_wrong_checksums) or
     test(=list::test_getting_era1_file_name_after_fetching_file_list::test_case_1_nimbus) or
     test(=list::test_getting_era1_file_name_after_fetching_file_list::test_case_2_ethportal) or
     test(=list::test_getting_era1_file_name_after_fetching_file_list::test_case_3_ithaca) or
