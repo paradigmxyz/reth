@@ -239,8 +239,11 @@ impl<Provider: DBProvider, N: NodePrimitives> OverlayStateProvider<OwnedProvider
             Default::default(),
             is_v2,
         );
+        let state_block_number =
+            execution_overlay.block_hashes().last().map_or(BlockNumber::MAX, |block| block.number);
         provider.execution_overlay = OnceCell::from(CachedExecutionOverlay {
             overlay: execution_overlay,
+            state_block_number,
             historical_fallback: None,
         });
         provider
@@ -414,9 +417,7 @@ where
         Ok(TrieInputSorted::new(nodes, state, prefix_sets))
     }
 
-    fn execution_overlay(
-        &self,
-    ) -> ProviderResult<(&Arc<ExecutionOverlay>, Option<&HistoricalFallback>)>
+    fn execution_overlay(&self) -> ProviderResult<&CachedExecutionOverlay>
     where
         Provider::Target: StageCheckpointReader
             + PruneCheckpointReader
@@ -426,11 +427,11 @@ where
             + BlockNumReader,
     {
         if let Some(overlay) = self.execution_overlay.get() {
-            return Ok((&overlay.overlay, overlay.historical_fallback.as_ref()))
+            return Ok(overlay)
         }
 
         let (state_trie_tip_block, finish_tip_block) = database_state_frontiers(self.provider())?;
-        let (overlay, fallback_block_number) = self
+        let (overlay, state_block_number, fallback_block_number) = self
             .overlay_builder
             .as_ref()
             .expect("execution overlay must be initialized or lazily resolvable")
@@ -473,10 +474,9 @@ where
                 })
             })
             .transpose()?;
-        let overlay = CachedExecutionOverlay { overlay, historical_fallback };
+        let overlay = CachedExecutionOverlay { overlay, state_block_number, historical_fallback };
         let _ = self.execution_overlay.set(overlay);
-        let overlay = self.execution_overlay.get().expect("execution overlay was just initialized");
-        Ok((&overlay.overlay, overlay.historical_fallback.as_ref()))
+        Ok(self.execution_overlay.get().expect("execution overlay was just initialized"))
     }
 
     /// Pins cached trie reverts for the first read, or returns `false` if they aren't cached and
@@ -534,7 +534,8 @@ where
         + BlockNumReader,
 {
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
-        let (overlay, historical_fallback) = self.execution_overlay()?;
+        let CachedExecutionOverlay { overlay, historical_fallback, .. } =
+            self.execution_overlay()?;
         if let Some(account) = overlay.accounts().get(address) {
             return Ok(account.as_ref().map(Account::from))
         }
@@ -593,8 +594,13 @@ where
         + StorageChangeSetReader
         + BlockNumReader,
 {
+    /// Returns `None` for blocks after the state block, whether or not they are persisted.
     fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {
-        let (overlay, _) = self.execution_overlay()?;
+        let CachedExecutionOverlay { overlay, state_block_number, .. } =
+            self.execution_overlay()?;
+        if number > *state_block_number {
+            return Ok(None)
+        }
         if let Some(block) = overlay.block_hashes().iter().find(|block| block.number == number) {
             return Ok(Some(block.hash))
         }
@@ -606,7 +612,13 @@ where
         start: BlockNumber,
         end: BlockNumber,
     ) -> ProviderResult<Vec<B256>> {
-        let (overlay, _) = self.execution_overlay()?;
+        let CachedExecutionOverlay { overlay, state_block_number, .. } =
+            self.execution_overlay()?;
+        // Like `block_hash`, stop at the state block.
+        let end = end.min(state_block_number.saturating_add(1));
+        if start >= end {
+            return Ok(Vec::new())
+        }
         let mut block_hashes =
             overlay.block_hashes().iter().filter(|block| (start..end).contains(&block.number));
         let Some(first_block) = block_hashes.next() else {
@@ -634,7 +646,7 @@ where
         &self,
         code_hash: &B256,
     ) -> ProviderResult<Option<reth_primitives_traits::Bytecode>> {
-        let (overlay, _) = self.execution_overlay()?;
+        let overlay = &self.execution_overlay()?.overlay;
         if let Some(bytecode) = overlay.code_hashes().get(code_hash) {
             return Ok(Some(reth_primitives_traits::Bytecode(bytecode.clone())));
         }
@@ -966,7 +978,8 @@ where
         address: Address,
         storage_key: alloy_primitives::StorageKey,
     ) -> ProviderResult<Option<alloy_primitives::StorageValue>> {
-        let (overlay, historical_fallback) = self.execution_overlay()?;
+        let CachedExecutionOverlay { overlay, historical_fallback, .. } =
+            self.execution_overlay()?;
         if let Some(value) = overlay.storage_value(address, U256::from_be_bytes(storage_key.0)) {
             return Ok(Some(value));
         }
@@ -1150,6 +1163,8 @@ type StateTrieOverlayCache =
 #[derive(Clone, Debug)]
 struct CachedExecutionOverlay {
     overlay: Arc<ExecutionOverlay>,
+    /// Number of the block whose post-state this provider reads.
+    state_block_number: BlockNumber,
     historical_fallback: Option<HistoricalFallback>,
 }
 
@@ -1427,7 +1442,7 @@ mod tests {
             assert!(manager.in_memory_state().state_by_hash(hash).is_none());
         }
 
-        let (execution_overlay, _) = provider.execution_overlay().unwrap();
+        let execution_overlay = &provider.execution_overlay().unwrap().overlay;
         assert_eq!(
             execution_overlay.block_hashes(),
             [blocks[2].recovered_block().num_hash(), blocks[3].recovered_block().num_hash()]
