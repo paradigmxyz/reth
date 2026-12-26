@@ -103,60 +103,6 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
         self.blocking_io_task_guard().clone().acquire_many_owned(n)
     }
 
-    /// Acquires permits from the blocking IO request semaphore based on a calculated weight.
-    ///
-    /// The weight determines the maximum number of concurrent requests of this type that can run.
-    /// For example, if the semaphore has 256 total permits and `weight=10`, then at most 10
-    /// concurrent requests of this type are allowed.
-    ///
-    /// The total number of permits, `total_permits`, is the `max_blocking_io_requests` value of
-    /// [`eth_api_settings`](EthApiTypes::eth_api_settings), the size that the semaphore is built
-    /// with. It is not the number of permits that are free at the time of the call. A request
-    /// never takes more than this number.
-    ///
-    /// The permits acquired per request is calculated as `total_permits / weight + 1`, capped at
-    /// `total_permits`. With this number, no more than `weight` requests of this type hold
-    /// permits at the same time.
-    ///
-    /// This should be used to explicitly limit concurrent requests based on their expected
-    /// resource consumption:
-    ///
-    /// - **Block range queries**: Higher weight for larger ranges (fewer concurrent requests)
-    /// - **Complex calls**: Higher weight for expensive operations
-    /// - **Batch operations**: Higher weight for larger batches
-    /// - **Historical queries**: Higher weight for deeper history lookups
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// // For a heavy request, use higher weight to limit concurrency
-    /// let weight = 20; // Allow at most 20 concurrent requests of this type
-    /// let _permit = self.acquire_weighted_blocking_io(weight).await?;
-    /// ```
-    ///
-    /// This helps prevent resource exhaustion from concurrent expensive operations while allowing
-    /// many cheap operations to run in parallel.
-    ///
-    /// See also [`Semaphore::acquire_many_owned`](`tokio::sync::Semaphore::acquire_many_owned`).
-    fn acquire_weighted_blocking_io(
-        &self,
-        weight: u32,
-    ) -> impl Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send {
-        let total_permits = u32::try_from(self.eth_api_settings().max_blocking_io_requests)
-            .unwrap_or(u32::MAX)
-            .max(1);
-        let weight = weight.max(1);
-
-        // One permit more than the quotient. The quotient alone lets more than `weight` requests
-        // run when it rounds down, and lets `weight` requests take every permit when it is exact.
-        //
-        // The result is capped at the total: a request for more permits than the semaphore holds
-        // never resolves, and every later request waits behind it.
-        let permits_to_acquire = (total_permits / weight).saturating_add(1).min(total_permits);
-
-        self.blocking_io_task_guard().clone().acquire_many_owned(permits_to_acquire)
-    }
-
     /// Executes the future on a new blocking task.
     ///
     /// Note: This is expected for futures that are dominated by blocking IO operations, for tracing
