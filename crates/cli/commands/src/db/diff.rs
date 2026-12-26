@@ -8,6 +8,7 @@ use reth_db_api::{
     Tables,
 };
 use reth_db_common::DbTool;
+use reth_fs_util as fs;
 use reth_node_builder::{NodeTypes, NodeTypesWithDBAdapter};
 use reth_node_core::{
     args::DatabaseArgs,
@@ -16,7 +17,6 @@ use reth_node_core::{
 use std::{
     collections::BTreeMap,
     fmt::Debug,
-    fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
@@ -55,7 +55,8 @@ impl Command {
     /// element" for that database.
     ///
     /// The discrepancies and extra elements, along with a brief summary of the diff results are
-    /// then written to a file in the output directory.
+    /// then written to a file in the output directory. If a compared table has no differences,
+    /// its previous report is removed.
     pub fn execute<T: NodeTypes>(
         self,
         tool: &DbTool<NodeTypesWithDBAdapter<T, DatabaseEnv>>,
@@ -105,15 +106,16 @@ fn write_report(table: &str, result: &TableDiffResult, output_dir: &Path) -> eyr
     let discrepancies = result.discrepancies.len();
     let extra_elements = result.extra_elements.len();
 
+    let file_name = format!("{table}.txt");
+    let report_path = output_dir.join(&file_name);
     if discrepancies == 0 && extra_elements == 0 {
+        fs::remove_file_if_exists(&report_path)?;
         info!("No discrepancies or extra elements found in table {table}");
         return Ok(());
     }
 
-    // create directory and open file
     fs::create_dir_all(output_dir)?;
-    let file_name = format!("{table}.txt");
-    let mut file = BufWriter::new(File::create(output_dir.join(&file_name))?);
+    let mut file = BufWriter::new(fs::create_file(&report_path)?);
 
     // Make a pretty summary header for the table
     writeln!(file, "Diff results for {table}")?;
@@ -164,9 +166,25 @@ fn write_report(table: &str, result: &TableDiffResult, output_dir: &Path) -> eyr
     }
 
     file.flush()?;
-    let full_file_name = output_dir.join(file_name);
-    info!("Done writing diff results for {table} to {}", full_file_name.display());
+    info!("Done writing diff results for {table} to {}", report_path.display());
     Ok(())
+}
+
+#[test]
+fn clean_comparison_removes_only_its_stale_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = Tables::CanonicalHeaders.name();
+    let report = dir.path().join(format!("{table}.txt"));
+    let mut differences = TableDiffResult::default();
+    differences.extra_elements.insert(Vec::new(), "Extra header".to_owned());
+    write_report(table, &differences, dir.path()).unwrap();
+    assert!(report.is_file());
+
+    let other = dir.path().join("Transactions.txt");
+    fs::write(&other, "Another table's report").unwrap();
+    write_report(table, &TableDiffResult::default(), dir.path()).unwrap();
+    assert!(!report.exists());
+    assert_eq!(fs::read_to_string(&other).unwrap(), "Another table's report");
 }
 
 /// This diff algorithm is slightly different, it will walk _each_ table, cross-checking for the
