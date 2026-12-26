@@ -24,13 +24,11 @@ pub struct ExportArgs {
     /// The ERA file format to export: `era1` writes `.era1` files, `ere` writes `.ere` files.
     #[arg(long, value_enum, default_value_t = ExportFileType::Era1, verbatim_doc_comment)]
     file_type: ExportFileType,
-    /// Optional first block number to export from the db.
-    /// It is by default 0.
+    /// The first block to export. Defaults to the genesis block number.
     /// Blocks before Byzantium can only be exported if they have no receipts.
     #[arg(long, value_name = "first-block-number", verbatim_doc_comment)]
     first_block_number: Option<u64>,
-    /// Optional last block number to export from the db.
-    /// It is by default 8191.
+    /// The last block to export. Defaults to 8191 blocks after genesis.
     #[arg(long, value_name = "last-block-number", verbatim_doc_comment)]
     last_block_number: Option<u64>,
     /// The maximum number of blocks per file, it can help you to decrease the size of the files.
@@ -108,13 +106,14 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ExportEraC
                 .join(format!("{format}-export")),
         };
 
+        let genesis_block_number = self.env.chain.genesis().number.unwrap_or_default();
         let export_config = era::ExportConfig {
             network: self.env.chain.chain().to_string(),
-            first_block_number: self.export.first_block_number.unwrap_or(0),
+            first_block_number: self.export.first_block_number.unwrap_or(genesis_block_number),
             last_block_number: self
                 .export
                 .last_block_number
-                .unwrap_or(MAX_BLOCKS_PER_ERA1 as u64 - 1),
+                .unwrap_or(genesis_block_number.saturating_add(MAX_BLOCKS_PER_ERA1 as u64 - 1)),
             max_blocks_per_file: self
                 .export
                 .max_blocks_per_file
