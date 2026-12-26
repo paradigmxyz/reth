@@ -1,12 +1,14 @@
 use crate::download::manifest::{generate_manifest, SnapshotManifest};
 use clap::Parser;
 use eyre::{Result, WrapErr};
-use reth_db::{mdbx::DatabaseArguments, open_db_read_only, tables, Database};
+use reth_db::{
+    mdbx::DatabaseArguments, open_db_read_only, static_file::iter_static_files, tables, Database,
+};
 use reth_db_api::transaction::DbTx;
 use reth_primitives_traits::FastInstant as Instant;
 use reth_stages_types::StageId;
-use reth_static_file_types::DEFAULT_BLOCKS_PER_STATIC_FILE;
-use std::path::PathBuf;
+use reth_static_file_types::{StaticFileSegment, DEFAULT_BLOCKS_PER_STATIC_FILE};
+use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 /// Generate modular chunk archives and a snapshot manifest from a source datadir.
@@ -120,7 +122,7 @@ impl SnapshotManifestCommand {
 }
 
 /// Infers the snapshot block from the source datadir.
-fn infer_snapshot_block(source_datadir: &std::path::Path) -> Result<u64> {
+fn infer_snapshot_block(source_datadir: &Path) -> Result<u64> {
     if let Ok(block) = infer_snapshot_block_from_db(source_datadir) {
         return Ok(block);
     }
@@ -135,7 +137,7 @@ fn infer_snapshot_block(source_datadir: &std::path::Path) -> Result<u64> {
 }
 
 /// Reads the snapshot block from the source database Finish stage checkpoint.
-fn infer_snapshot_block_from_db(source_datadir: &std::path::Path) -> Result<u64> {
+fn infer_snapshot_block_from_db(source_datadir: &Path) -> Result<u64> {
     let candidates = [source_datadir.join("db"), source_datadir.to_path_buf()];
 
     for db_path in candidates {
@@ -159,18 +161,20 @@ fn infer_snapshot_block_from_db(source_datadir: &std::path::Path) -> Result<u64>
     );
 }
 
-/// Infers the snapshot block from the highest header static-file range.
-fn infer_snapshot_block_from_headers(source_datadir: &std::path::Path) -> Result<u64> {
-    let max_end = header_ranges(source_datadir)?
-        .into_iter()
-        .map(|(_, end)| end)
-        .max()
-        .ok_or_else(|| eyre::eyre!("No header static files found to infer --block"))?;
-    Ok(max_end)
+/// Infers the snapshot block from the highest block stored in a header static file.
+fn infer_snapshot_block_from_headers(source_datadir: &Path) -> Result<u64> {
+    let directory = static_files_dir(source_datadir);
+    // The static-file iterator can create a missing directory.
+    reth_fs_util::metadata(&directory)?;
+    iter_static_files(&directory)?
+        .get(StaticFileSegment::Headers)
+        .and_then(|entries| entries.last())
+        .map(|entry| entry.block_range.end())
+        .ok_or_else(|| eyre::eyre!("No header static files found to infer --block"))
 }
 
 /// Infers the static-file block span from header file ranges.
-fn infer_blocks_per_file(source_datadir: &std::path::Path) -> Result<u64> {
+fn infer_blocks_per_file(source_datadir: &Path) -> Result<u64> {
     let mut inferred = None;
     for (start, end) in header_ranges(source_datadir)? {
         let span = end.saturating_sub(start).saturating_add(1);
@@ -197,12 +201,9 @@ fn infer_blocks_per_file(source_datadir: &std::path::Path) -> Result<u64> {
 }
 
 /// Collects header static-file ranges from the source datadir.
-fn header_ranges(source_datadir: &std::path::Path) -> Result<Vec<(u64, u64)>> {
-    let static_files_dir = source_datadir.join("static_files");
-    let static_files_dir =
-        if static_files_dir.exists() { static_files_dir } else { source_datadir.to_path_buf() };
-
-    let entries = std::fs::read_dir(&static_files_dir).wrap_err_with(|| {
+fn header_ranges(source_datadir: &Path) -> Result<Vec<(u64, u64)>> {
+    let static_files_dir = static_files_dir(source_datadir);
+    let entries = reth_fs_util::read_dir(&static_files_dir).wrap_err_with(|| {
         format!("Failed to read static files directory: {}", static_files_dir.display())
     })?;
 
@@ -217,6 +218,16 @@ fn header_ranges(source_datadir: &std::path::Path) -> Result<Vec<(u64, u64)>> {
     }
 
     Ok(ranges)
+}
+
+/// Resolves a datadir or a directory containing the static files directly.
+fn static_files_dir(source_datadir: &Path) -> PathBuf {
+    let static_files_dir = source_datadir.join("static_files");
+    if static_files_dir.exists() {
+        static_files_dir
+    } else {
+        source_datadir.to_path_buf()
+    }
 }
 
 /// Parses the block range from a header static-file name.
@@ -234,6 +245,7 @@ fn parse_headers_range(file_name: &str) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::manifest::tests::write_test_static_files;
     use tempfile::tempdir;
 
     #[test]
@@ -258,13 +270,10 @@ mod tests {
     }
 
     #[test]
-    fn infer_snapshot_block_from_headers_uses_max_end() {
+    fn infer_snapshot_block_uses_the_available_header_tip() {
         let dir = tempdir().unwrap();
-        let sf = dir.path().join("static_files");
-        std::fs::create_dir_all(&sf).unwrap();
-        std::fs::write(sf.join("static_file_headers_0_499999"), []).unwrap();
-        std::fs::write(sf.join("static_file_headers_500000_999999"), []).unwrap();
+        write_test_static_files(dir.path(), StaticFileSegment::Headers, 24);
 
-        assert_eq!(infer_snapshot_block_from_headers(dir.path()).unwrap(), 999_999);
+        assert_eq!(infer_snapshot_block(dir.path()).unwrap(), 24);
     }
 }
