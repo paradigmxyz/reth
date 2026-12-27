@@ -413,7 +413,7 @@ where
             // shrink the buffer so that it doesn't grow indefinitely
             this.buffered_responses.shrink_to_fit();
 
-            if !new_request_submitted {
+            if !new_request_submitted && this.queued_bodies.len() < this.stream_batch_size {
                 break
             }
         }
@@ -611,6 +611,7 @@ mod tests {
         bodies::test_utils::zip_blocks,
         test_utils::{generate_bodies, TestBodiesClient},
     };
+    use alloy_consensus::Header;
     use alloy_primitives::{map::B256Map, B256};
     use assert_matches::assert_matches;
     use reth_consensus::test_utils::TestConsensus;
@@ -819,5 +820,34 @@ mod tests {
             downloader.next().await,
             Some(Ok(res)) => assert_eq!(res, zip_blocks(headers.iter().take(100), &mut bodies))
         );
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn yields_ready_batch_while_next_request_is_pending() {
+        let factory = create_test_provider_factory();
+        // The empty block is ready immediately, while the next block needs a network response.
+        let first = SealedHeader::<Header>::default();
+        let second = SealedHeader::seal_slow(Header {
+            number: 1,
+            parent_hash: first.hash(),
+            transactions_root: B256::ZERO,
+            ..Default::default()
+        });
+        insert_headers(&factory, &[first.clone(), second]);
+
+        let mut downloader = BodiesDownloaderBuilder::default()
+            .with_stream_batch_size(1)
+            .build::<reth_ethereum_primitives::Block, _, _>(
+            TestBodiesClient::default().with_should_delay(true),
+            Arc::new(TestConsensus::default()),
+            factory,
+        );
+        downloader.set_download_range(0..=1).unwrap();
+
+        assert_matches!(
+            futures::poll!(downloader.next()),
+            Poll::Ready(Some(Ok(batch))) => assert_eq!(batch, vec![BlockResponse::Empty(first)])
+        );
+        assert_eq!(downloader.in_progress_queue.len(), 1);
     }
 }
