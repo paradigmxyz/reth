@@ -211,7 +211,9 @@ where
 /// Handle incoming events
 fn handle_event(app: &mut DbListTUI<'_>, event: Event) -> eyre::Result<bool> {
     if app.mode == ViewMode::GoToPage {
-        if let Event::Key(key) = event {
+        if let Event::Key(key) = event &&
+            key.kind != event::KeyEventKind::Release
+        {
             match key.code {
                 KeyCode::Enter => {
                     let input = std::mem::take(&mut app.input);
@@ -352,6 +354,7 @@ fn ui(f: &mut Frame<'_>, app: &mut DbListTUI<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::backend::TestBackend;
 
     fn page(start: usize, len: usize, total: usize) -> Page {
@@ -429,5 +432,18 @@ mod tests {
             assert_eq!(footer.trim(), expected);
             app.next_page().unwrap();
         }
+    }
+
+    #[test]
+    fn go_to_page_ignores_key_releases() {
+        let fetch = |start, len| Ok(page(start, len, 100));
+        let mut app = DbListTUI::new(Box::new(fetch), page(0, 5, 100), 5, Some(100));
+        for code in [KeyCode::Char('G'), KeyCode::Char('1'), KeyCode::Char('2'), KeyCode::Enter] {
+            for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+                let key = KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+                assert!(!handle_event(&mut app, Event::Key(key)).unwrap());
+            }
+        }
+        assert_eq!(app.page.entries, page(60, 5, 100).entries);
     }
 }
