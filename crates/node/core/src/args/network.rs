@@ -351,7 +351,7 @@ pub struct NetworkArgs {
 
     /// Max number of seen transactions to remember per peer.
     ///
-    /// Default is 320 transaction hashes.
+    /// Default is 4096 transaction hashes.
     #[arg(long = "max-seen-tx-history", value_name = "COUNT", default_value_t = DefaultNetworkArgs::get_global().max_seen_tx_history, verbatim_doc_comment)]
     pub max_seen_tx_history: u32,
 
