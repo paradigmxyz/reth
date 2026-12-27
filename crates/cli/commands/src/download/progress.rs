@@ -688,7 +688,7 @@ impl<R: Read> Read for ProgressReader<R> {
     /// Reads bytes, checks cancellation, and updates the local progress bar.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancel_token.is_cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "download cancelled"));
+            return Err(io::Error::other("download cancelled"));
         }
         let bytes = self.reader.read(buf)?;
         if bytes > 0 &&
