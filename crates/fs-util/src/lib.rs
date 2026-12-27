@@ -358,6 +358,7 @@ where
 
     // fsync() directory
     if let Some(parent) = file_path.parent() {
+        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
         OpenOptions::new()
             .read(true)
             .open(parent)
@@ -367,4 +368,23 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_with_a_bare_filename() {
+        let path = PathBuf::from(format!("reth-fs-util-atomic-write-{}.cfg", std::process::id()));
+        File::options().write(true).create_new(true).open(path.with_extension("tmp")).unwrap();
+
+        let result = atomic_write_file(&path, |file| file.write_all(b"contents"));
+        let contents = read(&path);
+        remove_file_if_exists(path.with_extension("tmp")).unwrap();
+        remove_file_if_exists(&path).unwrap();
+
+        result.unwrap();
+        assert_eq!(contents.unwrap(), b"contents");
+    }
 }
