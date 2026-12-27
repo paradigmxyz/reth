@@ -1654,3 +1654,24 @@ async fn debug_trace_call_rejects_withdrawals() -> eyre::Result<()> {
     }
     Ok(())
 }
+
+/// `eth_getHeaderByNumber` returns null for the pending tag.
+///
+/// <https://github.com/ethereum/execution-apis/blob/074c220c6a19b89f5c75642c23a44e036c35a60c/src/eth/block.yaml#L176-L179>
+#[reth_concurrency::test]
+async fn test_get_header_by_number_pending() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider();
+
+    let latest: serde_json::Value =
+        provider.raw_request("eth_getHeaderByNumber".into(), ("latest",)).await?;
+    assert_eq!(latest["number"], "0x0");
+
+    let pending: serde_json::Value =
+        provider.raw_request("eth_getHeaderByNumber".into(), ("pending",)).await?;
+    assert!(pending.is_null(), "expected null, got {pending}");
+
+    Ok(())
+}
