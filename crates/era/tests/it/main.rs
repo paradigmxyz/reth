@@ -181,9 +181,9 @@ impl EraTestDownloader {
 
         // set up the client
         let mut client = EraClient::new(Client::new(), final_url, folder);
-        // Nimbus publishes no checksums for `.ere` files, so download them like `.era` files.
+        // Nimbus publishes no checksums for `.ere` files.
         if url.ends_with(".ere.nimbus.team/") {
-            client = client.with_era_type(EraFileType::Era);
+            client = client.with_checksum_verification(false);
         }
 
         // set up the file list, required before we can download files
