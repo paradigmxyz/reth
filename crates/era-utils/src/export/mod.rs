@@ -19,7 +19,9 @@ use reth_concurrency::sync::time::Instant;
 use reth_era::era1::types::execution::MAX_BLOCKS_PER_ERA1;
 use reth_fs_util as fs;
 use reth_primitives_traits::{Block, Receipt};
-use reth_storage_api::{BlockNumReader, BlockReader, HeaderProvider, ReceiptProvider};
+use reth_storage_api::{
+    errors::ProviderError, BlockNumReader, BlockReader, HeaderProvider, ReceiptProvider,
+};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -159,7 +161,7 @@ type BodyOf<P> = <<P as BlockReader>::Block as Block>::Body;
 /// Fetches block history from `provider` and writes it to ERA files in the `W` format, chunked by
 /// [`ExportConfig::max_blocks_per_file`].
 ///
-/// Returns the paths of the files that were created. A receipt mismatch with the block header
+/// Returns the paths of the files that were created. A missing header or a receipt mismatch
 /// returns an error before the affected chunk is written. Files from earlier chunks remain in
 /// the output directory.
 pub fn export<W, P>(provider: &P, config: &ExportConfig) -> Result<Vec<PathBuf>>
@@ -205,10 +207,6 @@ where
             &mut total_difficulty,
             &mut progress,
         )?;
-        if blocks.is_empty() {
-            continue;
-        }
-
         let file_path =
             W::write_file(&config.network, config.max_blocks_per_file, &blocks, &config.dir)?;
 
@@ -254,12 +252,11 @@ where
     P: BlockReader,
     P::Header: BlockHeader + Sealable,
 {
-    let start_block = *range.start();
-    let headers = provider.headers_range(range)?;
+    let mut headers = provider.headers_range(range.clone())?.into_iter();
     let mut blocks = Vec::with_capacity(headers.len());
 
-    for (i, header) in headers.into_iter().enumerate() {
-        let expected = start_block + i as u64;
+    for expected in range {
+        let header = headers.next().ok_or(ProviderError::HeaderNotFound(expected.into()))?;
         let actual = header.number();
         if expected != actual {
             return Err(eyre!("Expected block {expected}, got {actual}"));
@@ -356,7 +353,9 @@ impl ExportProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Era1, Ere};
     use alloy_consensus::Header;
+    use reth_db_common::init::init_genesis;
     use reth_primitives_traits::SealedHeader;
     use reth_provider::{
         test_utils::{create_test_provider_factory, insert_headers},
@@ -425,6 +424,31 @@ mod tests {
             provider.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(finish)).unwrap();
             let config = ExportConfig { last_block_number: requested, ..Default::default() };
             assert_eq!(determine_export_range(&provider, &config).unwrap(), expected);
+        }
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn export_rejects_a_short_header_range() {
+        let factory = create_test_provider_factory();
+        init_genesis(&factory).unwrap();
+        let provider = factory.provider_rw().unwrap().0;
+        // The Finish checkpoint covers block 1, but the header files only contain genesis.
+        provider.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1)).unwrap();
+
+        for write in [export::<Era1, _>, export::<Ere, _>] {
+            let dir = tempdir().unwrap();
+            let config = ExportConfig {
+                dir: dir.path().to_owned(),
+                last_block_number: 1,
+                ..Default::default()
+            };
+            let err = write(&provider, &config).unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<ProviderError>(),
+                Some(ProviderError::HeaderNotFound(block)) if *block == 1u64.into()
+            ));
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         }
     }
 }
