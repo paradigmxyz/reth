@@ -44,6 +44,7 @@ pub trait HttpClient {
            + Sync;
 }
 
+/// Needs a Tokio runtime with the time driver enabled, because a stalled host is timed out.
 impl HttpClient for Client {
     async fn get<U: IntoUrl + Send + Sync>(
         &self,
