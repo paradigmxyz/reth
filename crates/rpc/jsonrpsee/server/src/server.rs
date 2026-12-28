@@ -45,12 +45,12 @@ use crate::{
     utils::{
         accept_error_backoff, deserialize_notification, no_request_within, NotifyOnRequest,
         PermitBody, WriteTimeoutIo, DEFAULT_FIRST_REQUEST_TIMEOUT, DEFAULT_PING_INTERVAL,
-        DEFAULT_REQUEST_BODY_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
+        DEFAULT_REQUEST_BODY_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT, SHUTDOWN_GRACE_PERIOD,
     },
     HttpBody, HttpRequest, HttpResponse, LOG_TARGET,
 };
 
-use futures_util::future::{Either, FutureExt};
+use futures_util::future::FutureExt;
 use hyper::body::{Bytes, Incoming};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -170,8 +170,16 @@ where
         let (drop_on_completion, mut process_connection_awaiter) = mpsc::channel::<()>(1);
 
         loop {
-            match try_accept_conn(&listener, stopped).await {
-                AcceptConnection::Established { socket, remote_addr, stop } => {
+            // The stop signal is polled first: a listener that keeps returning without ever pending
+            // would starve it, and the server could no longer be stopped.
+            let accepted = reth_concurrency::_async::select! {
+                biased;
+                _ = &mut stopped => break,
+                accepted = listener.accept() => accepted,
+            };
+
+            match accepted {
+                Ok((socket, remote_addr)) => {
                     process_connection(ProcessConnection {
                         http_middleware: &self.http_middleware,
                         rpc_middleware: self.rpc_middleware.clone(),
@@ -184,16 +192,18 @@ where
                         socket,
                         drop_on_completion: drop_on_completion.clone(),
                     });
-                    stopped = stop;
                 }
-                AcceptConnection::Err((e, stop)) => {
+                Err(e) => {
                     tracing::debug!(target: LOG_TARGET, "Error while awaiting a new connection: {:?}", e);
-                    let Some(stop) = accept_error_backoff(&e, stop).await else { break };
-                    stopped = stop;
+                    if accept_error_backoff(&e, &mut stopped).await.is_none() {
+                        break
+                    }
                 }
-                AcceptConnection::Shutdown => break,
             }
         }
+
+        // Refuse new connections while the open ones drain.
+        drop(listener);
 
         // Drop the last Sender
         drop(drop_on_completion);
@@ -733,8 +743,6 @@ where
     }
 
     fn call(&mut self, request: HttpRequest<Body>) -> Self::Future {
-        let request = request.map(HttpBody::new);
-
         let conn_guard = &self.inner.conn_guard;
         let conn_id = self.inner.conn_id;
 
@@ -966,7 +974,9 @@ fn process_connection<RpcMiddleware, HttpMiddleware, Body>(
                 // NOTE: the connection should continue to be polled until shutdown can finish.
                 // Thus, both lines below are needed and not a nit.
                 conn.as_mut().graceful_shutdown();
-                conn.await
+                reth_concurrency::_async::time::timeout(SHUTDOWN_GRACE_PERIOD, conn)
+                    .await
+                    .unwrap_or_else(|e| Err(e.into()))
             }
             err = no_request_within(&request_received, first_request_timeout) => Err(err),
         };
@@ -978,33 +988,6 @@ fn process_connection<RpcMiddleware, HttpMiddleware, Body>(
     };
     // `#[instrument]` only spans this function, so the connection span is carried into the task.
     reth_concurrency::_async::spawn(serve.in_current_span());
-}
-
-enum AcceptConnection<S> {
-    Shutdown,
-    Established { socket: TcpStream, remote_addr: SocketAddr, stop: S },
-    Err((std::io::Error, S)),
-}
-
-async fn try_accept_conn<S>(listener: &TcpListener, stopped: S) -> AcceptConnection<S>
-where
-    S: Future + Unpin,
-{
-    let accept = listener.accept();
-    tokio::pin!(accept);
-
-    // `select` polls its first argument first and returns as soon as that one is ready, so the
-    // stop signal has to come first: with `accept` first, a listener that keeps returning without
-    // ever pending starves the stop signal and the server can no longer be stopped.
-    match futures_util::future::select(stopped, accept).await {
-        Either::Left(_) => AcceptConnection::Shutdown,
-        Either::Right((res, stop)) => match res {
-            Ok((socket, remote_addr)) => {
-                AcceptConnection::Established { socket, remote_addr, stop }
-            }
-            Err(e) => AcceptConnection::Err((e, stop)),
-        },
-    }
 }
 
 /// Parses `body` as a single JSON-RPC message (`is_single`) or a batch, dispatches it to
@@ -1236,11 +1219,14 @@ impl<'de> Visitor<'de> for BatchSeed<'_, 'de> {
 #[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
-    use futures_util::{future, stream};
+    use futures_util::stream;
     use http_body::{Body, Frame};
     use http_body_util::StreamBody;
     use hyper::{header::CONTENT_TYPE, Method, StatusCode, Version};
-    use std::convert::Infallible;
+    use std::{
+        convert::Infallible,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
     use test_case::test_case;
 
     const CALL: &str = r#"{"jsonrpc":"2.0","method":"m","params":[1],"id":1}"#;
@@ -1259,17 +1245,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn try_accept_conn_observes_stop_before_a_waiting_connection() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    async fn server_observes_stop_before_a_waiting_connection() {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let server = Builder::new()
+            .set_http_middleware(tower::ServiceBuilder::new().layer_fn(
+                move |service: TowerServiceNoHttp<Identity>| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    service
+                },
+            ))
+            .build("127.0.0.1:0")
+            .await
+            .unwrap();
 
-        let _client = TcpStream::connect(addr).await.unwrap();
+        let _client = TcpStream::connect(server.local_addr().unwrap()).await.unwrap();
         // Let the kernel put the connection in the backlog, so that `accept` would hand it over on
         // its first poll and only the polling order keeps it waiting.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let accepted = try_accept_conn(&listener, future::ready(())).await;
-        assert!(matches!(accepted, AcceptConnection::Shutdown));
+        let handle = server.start(Methods::new());
+        handle.stop().unwrap();
+        handle.stopped().await;
+        assert_eq!(accepted.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test(start_paused = true)]

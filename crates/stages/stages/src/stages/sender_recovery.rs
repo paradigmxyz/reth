@@ -10,8 +10,9 @@ use reth_db_api::{cursor::DbCursorRW, table::Value, tables, transaction::DbTxMut
 use reth_primitives_traits::FastInstant as Instant;
 use reth_primitives_traits::{GotExpected, NodePrimitives, SignedTransaction};
 use reth_provider::{
-    BlockReader, DBProvider, EitherWriter, HeaderProvider, ProviderError, PruneCheckpointReader,
-    PruneCheckpointWriter, StaticFileProviderFactory, StatsReader, StorageSettingsCache,
+    BlockReader, DBProvider, EitherWriter, EitherWriterDestination, HeaderProvider, ProviderError,
+    PruneCheckpointReader, PruneCheckpointWriter, StaticFileProviderFactory, StatsReader,
+    StorageSettingsCache,
 };
 use reth_prune_types::{PruneCheckpoint, PruneMode, PrunePurpose, PruneSegment};
 use reth_stages_api::{
@@ -52,6 +53,40 @@ impl SenderRecoveryStage {
     /// Create new instance of [`SenderRecoveryStage`].
     pub const fn new(config: SenderRecoveryConfig, prune_mode: Option<PruneMode>) -> Self {
         Self { commit_threshold: config.commit_threshold, prune_mode }
+    }
+
+    /// Returns the block a distance prune can skip to. A senders jar with rows only accepts its
+    /// next tx number, so a skip that lands in the tip's jar stops at the tip.
+    fn fast_forward_target<Provider>(
+        &self,
+        provider: &Provider,
+        target_prunable_block: BlockNumber,
+    ) -> Result<BlockNumber, StageError>
+    where
+        Provider: StaticFileProviderFactory + StorageSettingsCache,
+    {
+        // `PruneMode::Full` never appends, and database senders accept gaps.
+        if self.prune_mode.is_some_and(|mode| mode.is_full()) ||
+            !EitherWriterDestination::senders(provider).is_static_file()
+        {
+            return Ok(target_prunable_block)
+        }
+
+        let segment = StaticFileSegment::TransactionSenders;
+        let static_files = provider.static_file_provider();
+        if let Some(tip) = static_files.get_highest_static_file_block(segment) &&
+            target_prunable_block > tip &&
+            static_files.find_fixed_range(segment, tip).contains(target_prunable_block + 1) &&
+            static_files
+                .get_segment_provider_for_block(segment, tip, None)?
+                .user_header()
+                .tx_range()
+                .is_some()
+        {
+            return Ok(tip)
+        }
+
+        Ok(target_prunable_block)
     }
 }
 
@@ -101,22 +136,29 @@ where
             .flatten() &&
             target_prunable_block > input.checkpoint().block_number
         {
-            input.checkpoint = Some(StageCheckpoint::new(target_prunable_block));
+            let skip_to = self.fast_forward_target(provider, target_prunable_block)?;
+            if skip_to > input.checkpoint().block_number {
+                input.checkpoint = Some(StageCheckpoint::new(skip_to));
 
-            if provider.get_prune_checkpoint(PruneSegment::SenderRecovery)?.is_none() {
-                let target_prunable_tx_number = provider
-                    .block_body_indices(target_prunable_block)?
-                    .ok_or(ProviderError::BlockBodyIndicesNotFound(target_prunable_block))?
-                    .last_tx_num();
+                // A clamped skip leaves these rows in the jar, so they must not be marked as
+                // pruned.
+                if skip_to == target_prunable_block &&
+                    provider.get_prune_checkpoint(PruneSegment::SenderRecovery)?.is_none()
+                {
+                    let target_prunable_tx_number = provider
+                        .block_body_indices(target_prunable_block)?
+                        .ok_or(ProviderError::BlockBodyIndicesNotFound(target_prunable_block))?
+                        .last_tx_num();
 
-                provider.save_prune_checkpoint(
-                    PruneSegment::SenderRecovery,
-                    PruneCheckpoint {
-                        block_number: Some(target_prunable_block),
-                        tx_number: Some(target_prunable_tx_number),
-                        prune_mode,
-                    },
-                )?;
+                    provider.save_prune_checkpoint(
+                        PruneSegment::SenderRecovery,
+                        PruneCheckpoint {
+                            block_number: Some(target_prunable_block),
+                            tx_number: Some(target_prunable_tx_number),
+                            prune_mode,
+                        },
+                    )?;
+                }
             }
         }
 
@@ -496,14 +538,88 @@ mod tests {
     use reth_testing_utils::generators::{
         self, random_block, random_block_range, random_tx, BlockParams, BlockRangeParams,
     };
+    use std::ops::RangeInclusive;
 
     stage_test_suite_ext!(SenderRecoveryTestRunner, sender_recovery);
+
+    /// Inserts `blocks` with one tx in each block for which `has_tx` returns true.
+    fn insert_blocks_with_txs(
+        db: &TestStageDB,
+        blocks: RangeInclusive<BlockNumber>,
+        has_tx: impl Fn(BlockNumber) -> bool,
+    ) {
+        let mut rng = generators::rng();
+        let blocks = blocks
+            .map(|number| {
+                random_block(
+                    &mut rng,
+                    number,
+                    BlockParams {
+                        parent: Some(B256::ZERO),
+                        tx_count: Some(u8::from(has_tx(number))),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        db.insert_blocks(blocks.iter(), StorageKind::Static).expect("insert blocks");
+    }
+
+    /// Recovers senders up to `senders_tip` without pruning, then runs a `distance` prune from
+    /// `checkpoint` to `target`. Asserts the prune checkpoint block, that a skip leaves
+    /// `senders_tip + 1` without senders, and that every tx after the skip has its sender.
+    fn assert_prune_distance_run(
+        runner: &SenderRecoveryTestRunner,
+        senders_tip: BlockNumber,
+        checkpoint: BlockNumber,
+        distance: u64,
+        target: BlockNumber,
+        prune_checkpoint: Option<BlockNumber>,
+    ) {
+        let execute = |prune_mode, checkpoint, target| {
+            let provider = runner.db.factory.database_provider_rw().unwrap();
+            let input = ExecInput {
+                target: Some(target),
+                checkpoint: Some(StageCheckpoint::new(checkpoint)),
+            };
+            let output = SenderRecoveryStage { prune_mode, ..runner.stage() }
+                .execute(&provider, input)
+                .unwrap();
+            provider.commit().unwrap();
+            output
+        };
+
+        execute(None, 0, senders_tip);
+        let output = execute(Some(PruneMode::Distance(distance)), checkpoint, target);
+        assert_matches!(
+            output,
+            ExecOutput { checkpoint, done: true } if checkpoint.block_number == target
+        );
+
+        let provider = runner.db.factory.provider().unwrap();
+        let pruned = provider
+            .get_prune_checkpoint(PruneSegment::SenderRecovery)
+            .unwrap()
+            .and_then(|checkpoint| checkpoint.block_number);
+        assert_eq!(pruned, prune_checkpoint);
+        if prune_checkpoint.is_some() {
+            let skipped =
+                provider.block_body_indices(senders_tip + 1).unwrap().unwrap().first_tx_num();
+            assert_eq!(provider.transaction_sender(skipped).unwrap(), None);
+        }
+
+        let recovered_from = prune_checkpoint.unwrap_or(checkpoint);
+        let input = ExecInput {
+            target: Some(target),
+            checkpoint: Some(StageCheckpoint::new(recovered_from)),
+        };
+        runner.validate_execution(input, Some(output)).expect("senders recovered");
+    }
 
     /// Execute a block range with a single transaction
     #[reth_concurrency::test]
     async fn execute_single_transaction() {
         let (previous_stage, stage_progress) = (500, 100);
-        let mut rng = generators::rng();
 
         // Set up the runner
         let runner = SenderRecoveryTestRunner::default();
@@ -514,22 +630,9 @@ mod tests {
 
         // Insert blocks with a single transaction at block `stage_progress + 10`
         let non_empty_block_number = stage_progress + 10;
-        let blocks = (stage_progress..=input.target())
-            .map(|number| {
-                random_block(
-                    &mut rng,
-                    number,
-                    BlockParams {
-                        tx_count: Some((number == non_empty_block_number) as u8),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        runner
-            .db
-            .insert_blocks(blocks.iter(), StorageKind::Static)
-            .expect("failed to insert blocks");
+        insert_blocks_with_txs(&runner.db, stage_progress..=input.target(), |number| {
+            number == non_empty_block_number
+        });
 
         let rx = runner.execute(input);
 
@@ -614,7 +717,6 @@ mod tests {
     #[reth_concurrency::test]
     async fn execute_advances_static_file_for_trailing_empty_blocks() {
         let (stage_progress, target) = (0, 3);
-        let mut rng = generators::rng();
 
         let runner = SenderRecoveryTestRunner::default();
         runner.db.factory.set_storage_settings_cache(StorageSettings::v2());
@@ -624,22 +726,9 @@ mod tests {
         };
 
         let non_empty_block_number = stage_progress + 1;
-        let blocks = (stage_progress..=input.target())
-            .map(|number| {
-                random_block(
-                    &mut rng,
-                    number,
-                    BlockParams {
-                        tx_count: Some((number == non_empty_block_number) as u8),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        runner
-            .db
-            .insert_blocks(blocks.iter(), StorageKind::Static)
-            .expect("failed to insert blocks");
+        insert_blocks_with_txs(&runner.db, stage_progress..=input.target(), |number| {
+            number == non_empty_block_number
+        });
 
         let result = runner.execute(input).await.unwrap();
         assert_matches!(result, Ok(ExecOutput { checkpoint, done: true }) if checkpoint.block_number == target);
@@ -650,6 +739,72 @@ mod tests {
             .static_file_provider()
             .get_highest_static_file_block(StaticFileSegment::TransactionSenders);
         assert_eq!(Some(target), highest_block);
+    }
+
+    /// A distance prune that would skip inside the current senders jar recovers from the jar's
+    /// tip instead of failing with `UnexpectedStaticFileTxNumber`.
+    #[reth_concurrency::test]
+    async fn execute_prune_distance_fast_forward_within_existing_senders_segment() {
+        // Senders tip C, distance D, target T. All in the default 500k-block jar.
+        let (senders_tip, distance, target) = (50, 20, 100);
+        let runner = SenderRecoveryTestRunner::default();
+        runner.db.factory.set_storage_settings_cache(StorageSettings::v2());
+        insert_blocks_with_txs(&runner.db, 0..=target, |number| number > 0);
+
+        // T - D = 80 is inside the jar ending at C, so the skip stops at C and C + 1..=T - D are
+        // recovered, not marked pruned. A checkpoint below C makes the stage take the clamped skip.
+        assert_prune_distance_run(&runner, senders_tip, senders_tip - 1, distance, target, None);
+    }
+
+    /// A distance prune skips to its target when the tip jar has no tx rows, even if older jars
+    /// do, because an empty jar accepts any first tx number.
+    #[reth_concurrency::test]
+    async fn execute_prune_distance_skips_when_tip_jar_is_empty() {
+        // Jars of 50 blocks. Jar 0 has rows up to block 40, jar 1 ends empty at C = 55.
+        let (senders_tip, distance, target) = (55, 20, 90);
+        let runner = SenderRecoveryTestRunner {
+            db: TestStageDB::with_blocks_per_file(50),
+            ..Default::default()
+        };
+        runner.db.factory.set_storage_settings_cache(StorageSettings::v2());
+        insert_blocks_with_txs(&runner.db, 0..=target, |number| {
+            (1..=40).contains(&number) || number > senders_tip
+        });
+
+        // T - D = 70 is in the empty jar 1, so the stage skips 56..=70 and marks them pruned.
+        let prune_checkpoint = Some(target - distance);
+        assert_prune_distance_run(
+            &runner,
+            senders_tip,
+            senders_tip,
+            distance,
+            target,
+            prune_checkpoint,
+        );
+    }
+
+    /// A distance prune whose target is the last block of the tip's jar skips to it, because the
+    /// next block opens a new jar.
+    #[reth_concurrency::test]
+    async fn execute_prune_distance_skips_to_jar_boundary() {
+        // Jars of 50 blocks. C = 30 in jar 0, T - D = 49 is the last block of jar 0.
+        let (senders_tip, distance, target) = (30, 20, 69);
+        let runner = SenderRecoveryTestRunner {
+            db: TestStageDB::with_blocks_per_file(50),
+            ..Default::default()
+        };
+        runner.db.factory.set_storage_settings_cache(StorageSettings::v2());
+        insert_blocks_with_txs(&runner.db, 0..=target, |number| number > 0);
+
+        let prune_checkpoint = Some(target - distance);
+        assert_prune_distance_run(
+            &runner,
+            senders_tip,
+            senders_tip,
+            distance,
+            target,
+            prune_checkpoint,
+        );
     }
 
     /// Execute the stage twice with input range that exceeds the commit threshold
@@ -877,9 +1032,9 @@ mod tests {
 
                     let mut body_cursor =
                         provider.tx_ref().cursor_read::<tables::BlockBodyIndices>()?;
-                    body_cursor.seek_exact(start_block)?;
 
-                    while let Some((_, body)) = body_cursor.next()? {
+                    for entry in body_cursor.walk_range(start_block..=end_block)? {
+                        let (_, body) = entry?;
                         for tx_id in body.tx_num_range() {
                             let transaction: TransactionSigned = provider
                                 .transaction_by_id_unhashed(tx_id)?

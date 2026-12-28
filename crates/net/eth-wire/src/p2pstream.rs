@@ -2,7 +2,7 @@ use crate::{
     capability::SharedCapabilities,
     disconnect::CanDisconnect,
     errors::{P2PHandshakeError, P2PStreamError},
-    pinger::{Pinger, PingerEvent},
+    pinger::{PingState, Pinger, PingerEvent},
     protocol::ProtocolIngressLimits,
     DisconnectReason, HelloMessage, HelloMessageWithProtocols, ProtocolVersion,
 };
@@ -205,8 +205,14 @@ where
         // The devp2p spec requires ignoring any difference in the `p2p` protocol version for
         // forward compatibility, but this stream cannot mimic a peer below version 5.
         if their_hello.protocol_version < ProtocolVersion::V5 {
-            // send a disconnect message notifying the peer of the protocol version mismatch
-            self.send_disconnect(DisconnectReason::IncompatibleP2PProtocolVersion).await?;
+            // send a disconnect message notifying the peer of the protocol version mismatch, best
+            // effort: the peer may already have reset the connection, and the rejection must
+            // still be returned.
+            if let Err(err) =
+                self.send_disconnect(DisconnectReason::IncompatibleP2PProtocolVersion).await
+            {
+                trace!(%err, "failed to disconnect rejected peer");
+            }
             return Err(P2PStreamError::MismatchedProtocolVersion(GotExpected {
                 got: their_hello.protocol_version,
                 expected: hello.protocol_version,
@@ -219,8 +225,10 @@ where
 
         let shared_capability = match capability_res {
             Err(err) => {
-                // we don't share any capabilities, send a disconnect message
-                self.send_disconnect(DisconnectReason::UselessPeer).await?;
+                // we don't share any capabilities, send a disconnect message (best effort).
+                if let Err(err) = self.send_disconnect(DisconnectReason::UselessPeer).await {
+                    trace!(%err, "failed to disconnect rejected peer");
+                }
                 Err(err)
             }
             Ok(cap) => Ok(cap),
@@ -461,6 +469,11 @@ impl<S> P2PStream<S> {
     pub fn send_ping(&mut self) {
         self.outgoing_messages.push_back(Bytes::from_static(SNAPPY_PING_MESSAGE));
         self.needs_control_flush = true;
+    }
+
+    /// Returns whether the local keepalive timed out waiting for a pong.
+    pub const fn ping_timed_out(&self) -> bool {
+        matches!(self.pinger.state(), PingState::TimedOut)
     }
 }
 
@@ -1083,15 +1096,32 @@ fn compress_frame(
     Ok(Bytes::copy_from_slice(&scratch[..compressed_size + 1]))
 }
 
+/// Returns the largest `RLPx` frame body that carries a `p2p` message whose uncompressed payload
+/// is at most `max_payload_size`: the message id followed by the worst-case snappy encoding of the
+/// payload.
+///
+/// Returns [`usize::MAX`] if snappy cannot compress a payload of `max_payload_size` bytes, which
+/// leaves the limit to the `RLPx` frame header.
+pub fn max_frame_size_for_payload(max_payload_size: usize) -> usize {
+    match snap::raw::max_compress_len(max_payload_size) {
+        // Snappy reports inputs too large to compress with a zero length.
+        0 => usize::MAX,
+        len => len + 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        capability::SharedCapability, protocol::Protocol, test_utils::eth_hello, Capability,
-        EthVersion,
+        capability::SharedCapability,
+        protocol::Protocol,
+        test_utils::{eth_hello, reset::ResetAfterReply},
+        Capability, EthVersion,
     };
     use alloy_rlp::RlpEncodable;
     use futures::task::noop_waker_ref;
+    use rand::Rng;
     use reth_network_peers::PeerId;
     use test_case::test_case;
     use tokio::net::{TcpListener, TcpStream};
@@ -1740,6 +1770,33 @@ mod tests {
         assert!(sink.next().await.is_none());
     }
 
+    #[reth_concurrency::test]
+    async fn hello_rejection_survives_failed_disconnect() {
+        // The peer resets the connection after its hello, so the local disconnect fails.
+        let handshake = async |their_hello| {
+            UnauthedP2PStream::new(ResetAfterReply::new(their_hello))
+                .handshake(eth_hello().0)
+                .await
+                .unwrap_err()
+        };
+
+        assert!(matches!(
+            handshake(eth_hello_with_version(4)).await,
+            P2PStreamError::MismatchedProtocolVersion(GotExpected {
+                got: ProtocolVersion::V4,
+                expected: ProtocolVersion::V5
+            })
+        ));
+
+        let (mut no_shared_capability, _) = eth_hello();
+        no_shared_capability.protocols = vec![Protocol::new(Capability::new_static("zzz", 1), 1)];
+        assert!(matches!(
+            handshake(alloy_rlp::encode(P2PMessage::Hello(no_shared_capability.message())).into())
+                .await,
+            P2PStreamError::HandshakeError(P2PHandshakeError::NoSharedCapabilities)
+        ));
+    }
+
     #[test]
     fn snappy_ping_pong_consts_match_rlp_encoding() {
         assert_eq!(alloy_rlp::encode(P2PMessage::Ping).as_slice(), SNAPPY_PING_MESSAGE);
@@ -1760,5 +1817,17 @@ mod tests {
         let pong = P2PMessage::decode(&mut &snappy_pong[..]).unwrap();
         assert!(matches!(pong, P2PMessage::Pong));
         assert_eq!(alloy_rlp::encode(pong), &snappy_pong[..]);
+    }
+
+    #[test]
+    fn max_frame_size_for_payload_fits_incompressible_payload() {
+        let mut payload = vec![0u8; MAX_PAYLOAD_SIZE];
+        rand::rng().fill(&mut payload[..]);
+        let frame = compress_frame(&mut snap::raw::Encoder::new(), &mut Vec::new(), 0x10, &payload)
+            .unwrap();
+        assert!(frame.len() > MAX_PAYLOAD_SIZE);
+        assert!(frame.len() <= max_frame_size_for_payload(MAX_PAYLOAD_SIZE));
+
+        assert_eq!(max_frame_size_for_payload(usize::MAX), usize::MAX);
     }
 }

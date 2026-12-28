@@ -24,7 +24,7 @@ use std::{
 };
 use tracing::trace;
 
-// Blocks of a finished range download, or the header that proved its start number wrong.
+// Blocks of a finished range download, or the header that proved the requested branch invalid.
 type BlockRangeResult<B> =
     Result<Vec<SealedBlockWithAccessList<B>>, StartNumberMismatch<<B as Block>::Header>>;
 
@@ -54,7 +54,7 @@ pub enum DownloadAction {
 pub enum DownloadOutcome<B: Block> {
     /// Downloaded blocks with optional block access list data.
     Blocks(Vec<SealedBlockWithAccessList<B>>),
-    /// A range download ended because its start header is not at the requested block number.
+    /// A range download ended because a header it requested by hash is at the wrong block number.
     StartNumberMismatch(StartNumberMismatch<B::Header>),
     /// New download started.
     NewDownloadStarted {

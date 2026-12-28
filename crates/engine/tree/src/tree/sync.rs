@@ -17,9 +17,9 @@ use alloy_primitives::B256;
 use alloy_rpc_types_engine::ForkchoiceState;
 use reth_errors::{ProviderError, ProviderResult};
 use reth_evm::ConfigureEvm;
-use reth_network_p2p::full_block::SealedBlockWithAccessList;
+use reth_network_p2p::full_block::{SealedBlockWithAccessList, StartNumberMismatch};
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
-use reth_primitives_traits::{NodePrimitives, SealedHeader};
+use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     BalProvider, BlockHashReader, BlockReader, ChangeSetReader, DatabaseProviderFactory,
     HeaderProvider, PruneCheckpointReader, StageCheckpointReader, StateProviderFactory,
@@ -115,12 +115,14 @@ where
         // in-memory blocks, which can still hold a block that backfill replaced at this height.
         let provider = self.provider.database_provider_ro()?;
 
-        // Pipeline unwound, memorize the invalid block.
+        // Pipeline unwound, memorize the invalid block if one is known.
         let mut repair_target = None;
         let backfill_height = if let ControlFlow::Unwind { bad_block, target } = &ctrl {
-            warn!(target: "engine::tree", invalid_block=?bad_block, "Bad block detected in unwind");
-            // update the `invalid_headers` cache with the new invalid header
-            self.state.invalid_headers.insert(**bad_block);
+            if let Some(bad_block) = bad_block {
+                warn!(target: "engine::tree", invalid_block=?bad_block, "Bad block detected in unwind");
+                // update the `invalid_headers` cache with the new invalid header
+                self.state.invalid_headers.insert(**bad_block);
+            }
 
             // Stages below the unwind target are not unwound, and an import without state leaves
             // `Execution` and `MerkleExecute` behind `Finish`, so resume from the lowest.
@@ -621,9 +623,28 @@ where
         Ok(None)
     }
 
-    /// Rejects the buffered children of `parent` that do not validate against it, after a range
-    /// download found `parent` at a number they do not imply.
-    pub(super) fn on_start_number_mismatch(&mut self, parent: SealedHeader<N::BlockHeader>) {
+    /// Rejects the children of `parent` that do not validate against it, after a range download
+    /// found `parent` at a number they do not imply.
+    pub(super) fn on_start_number_mismatch(
+        &mut self,
+        mismatch: StartNumberMismatch<N::BlockHeader>,
+    ) {
+        let StartNumberMismatch { header: parent, descendants } = mismatch;
+        // Past the start header the child was downloaded, not buffered. Marking it and the
+        // headers above it invalid rejects the buffered block that requested the range.
+        if let Some((child, above)) = descendants.split_last() {
+            if self.consensus.validate_header_against_parent(child, &parent).is_err() {
+                let invalid = child.block_with_parent();
+                self.state.invalid_headers.insert(invalid);
+                // Insert lowest first so the start header, which the tip resolves to, is evicted
+                // last.
+                for header in above.iter().rev() {
+                    self.state.invalid_headers.insert_with_invalid_ancestor(header.hash(), invalid);
+                }
+            }
+            return
+        }
+
         let children = self
             .state
             .buffer

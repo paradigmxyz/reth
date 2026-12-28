@@ -6,6 +6,6 @@
 mod download;
 mod record;
 
-pub(crate) use download::DownloadContext;
+pub(crate) use download::{next_key, DownloadContext};
 pub use download::{DEFAULT_RESPONSE_BYTES, MAX_HASH};
 pub(crate) use record::SnapRecord;

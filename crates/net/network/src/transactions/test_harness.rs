@@ -483,10 +483,14 @@ mod tests {
         };
         let mut harness = TxFetchHarness::with_config(config, [PEER_A]).await;
 
+        // Fetched responses skip the broadcast size estimate, so they fill the limit exactly.
         harness.manager.import_transactions(
             PEER_A,
             PooledTransactions(txs[..2].to_vec()),
-            crate::transactions::TransactionSource::Broadcast,
+            crate::transactions::TransactionSource::Response {
+                version: EthVersion::Eth68,
+                client_version: Arc::from(""),
+            },
         );
         let info = &harness.manager.pending_pool_imports_info;
         assert_eq!(info.pending_pool_imports_bytes.load(Ordering::Relaxed), bytes);

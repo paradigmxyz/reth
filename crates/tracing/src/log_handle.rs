@@ -153,10 +153,11 @@ mod tests {
         }
     }
 
-    /// Emits `discv5` debug and warn events, both off by default, and a `reload_test` debug event.
+    /// Emits `hickory_resolver` debug and warn events, both off by default, and a `reload_test`
+    /// debug event.
     fn emit() {
-        tracing::debug!(target: "discv5::unit", "suppressed by default");
-        tracing::warn!(target: "discv5::unit", "suppressed by default");
+        tracing::debug!(target: "hickory_resolver::unit", "suppressed by default");
+        tracing::warn!(target: "hickory_resolver::unit", "suppressed by default");
         tracing::debug!(target: "reload_test", "kept");
     }
 
@@ -174,8 +175,8 @@ mod tests {
             ["reload_test"]
         );
         assert_eq!(
-            seen_through(filter_with_defaults("debug,discv5=debug").unwrap()),
-            ["discv5::unit", "discv5::unit", "reload_test"]
+            seen_through(filter_with_defaults("debug,hickory_resolver=debug").unwrap()),
+            ["hickory_resolver::unit", "hickory_resolver::unit", "reload_test"]
         );
         assert!(filter_with_defaults("reload_test=nonsense").is_err());
     }
@@ -196,7 +197,7 @@ mod tests {
         });
 
         // Under "error" nothing passes; the restored filter lets `reload_test` debug and the
-        // `discv5` warning through, exactly as it did before the first reload.
-        assert_eq!(*seen.lock().unwrap(), ["discv5::unit", "reload_test"]);
+        // `hickory_resolver` warning through, exactly as it did before the first reload.
+        assert_eq!(*seen.lock().unwrap(), ["hickory_resolver::unit", "reload_test"]);
     }
 }

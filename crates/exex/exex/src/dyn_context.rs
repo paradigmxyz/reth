@@ -24,10 +24,9 @@ pub struct ExExContextDyn<N: NodePrimitives = EthPrimitives> {
     ///
     /// # Important
     ///
-    /// The exex should emit a `FinishedHeight` whenever a processed block is safe to prune.
-    /// Additionally, the exex can preemptively emit a `FinishedHeight` event to specify what
-    /// blocks to receive notifications for, unless a revert it has not taken yet is pending, see
-    /// [`ExExEvent::FinishedHeight`].
+    /// The exex should emit a `FinishedHeight` whenever a processed block is safe to prune. It
+    /// doesn't choose which notifications the exex receives: set the notifications head with
+    /// [`ExExNotificationsStream::set_with_head`] for that, see [`ExExEvent::FinishedHeight`].
     pub events: mpsc::UnboundedSender<ExExEvent>,
     /// Channel to receive [`ExExNotification`](crate::ExExNotification)s.
     ///

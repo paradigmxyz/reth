@@ -78,18 +78,14 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
         version: EthVersion,
         buf: &mut &[u8],
     ) -> Result<StatusMessage, MessageError> {
-        let message_type = EthMessageID::decode(buf)?;
-
+        // Check the id first, so other messages are rejected without decoding their body.
+        let message_type = EthMessageID::decode(&mut &buf[..])?;
         if message_type != EthMessageID::Status {
             return Err(MessageError::ExpectedStatusMessage(message_type))
         }
-
-        let status = if version < EthVersion::Eth69 {
-            StatusMessage::Legacy(Status::decode(buf)?)
-        } else {
-            StatusMessage::Eth69(StatusEth69::decode(buf)?)
+        let EthMessage::Status(status) = Self::decode_message(version, buf)?.message else {
+            return Err(MessageError::ExpectedStatusMessage(message_type))
         };
-
         Ok(status)
     }
 
@@ -111,6 +107,9 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
         tx_memory_budget: usize,
     ) -> Result<Self, MessageError> {
         let message_type = EthMessageID::decode(buf)?;
+        if !message_type.is_supported_by(version) {
+            return Err(MessageError::Invalid(version, message_type))
+        }
 
         // For EIP-7642 (https://github.com/ethereum/EIPs/blob/master/EIPS/eip-7642.md):
         // pre-merge (legacy) status messages include total difficulty, whereas eth/69 omits it.
@@ -160,18 +159,8 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
                     }
                 })?)
             }
-            EthMessageID::GetNodeData => {
-                if version >= EthVersion::Eth67 {
-                    return Err(MessageError::Invalid(version, EthMessageID::GetNodeData))
-                }
-                EthMessage::GetNodeData(RequestPair::decode(buf)?)
-            }
-            EthMessageID::NodeData => {
-                if version >= EthVersion::Eth67 {
-                    return Err(MessageError::Invalid(version, EthMessageID::NodeData))
-                }
-                EthMessage::NodeData(RequestPair::decode(buf)?)
-            }
+            EthMessageID::GetNodeData => EthMessage::GetNodeData(RequestPair::decode(buf)?),
+            EthMessageID::NodeData => EthMessage::NodeData(RequestPair::decode(buf)?),
             EthMessageID::GetReceipts => {
                 if version >= EthVersion::Eth70 {
                     EthMessage::GetReceipts70(RequestPair::decode(buf)?)
@@ -198,21 +187,12 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
                 }
             }
             EthMessageID::BlockRangeUpdate => {
-                if version < EthVersion::Eth69 {
-                    return Err(MessageError::Invalid(version, EthMessageID::BlockRangeUpdate))
-                }
                 EthMessage::BlockRangeUpdate(BlockRangeUpdate::decode(buf)?)
             }
             EthMessageID::GetBlockAccessLists => {
-                if version < EthVersion::Eth71 {
-                    return Err(MessageError::Invalid(version, EthMessageID::GetBlockAccessLists))
-                }
                 EthMessage::GetBlockAccessLists(RequestPair::decode(buf)?)
             }
             EthMessageID::BlockAccessLists => {
-                if version < EthVersion::Eth71 {
-                    return Err(MessageError::Invalid(version, EthMessageID::BlockAccessLists))
-                }
                 EthMessage::BlockAccessLists(RequestPair::decode(buf)?)
             }
             EthMessageID::Cells => EthMessage::Cells(RequestPair::<Cells>::decode_cells(
@@ -236,6 +216,9 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
                 ))
             }
         };
+        if !buf.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength.into())
+        }
         Ok(Self { message_type, message })
     }
 }
@@ -307,10 +290,18 @@ impl<N: NetworkPrimitives> From<EthBroadcastMessage<N>> for ProtocolBroadcastMes
 /// The `eth/69` announces the historical block range served by the node. Removes total difficulty
 /// information. And removes the Bloom field from receipts transferred over the protocol.
 ///
-/// The `eth/70` (EIP-7975) keeps the eth/69 status format and introduces partial receipts.
-/// requests/responses.
+/// The `eth/70` ([EIP-7975](https://eips.ethereum.org/EIPS/eip-7975)) keeps the eth/69 status
+/// format and introduces partial receipt requests/responses.
 ///
-/// The `eth/71` draft extends eth/70 with block access list request/response messages.
+/// The `eth/71` ([EIP-8159](https://eips.ethereum.org/EIPS/eip-8159)) draft extends eth/70 with
+/// block access list request/response messages.
+///
+/// The `eth/72` ([EIP-8070](https://eips.ethereum.org/EIPS/eip-8070)) adds a `cell_mask` to
+/// `NewPooledTransactionHashes`, sends blob transactions in `PooledTransactions` without their
+/// blobs, and adds `GetCells` and `Cells` to fetch blob cells by mask.
+///
+/// The `eth/73` ([EIP-8408](https://eips.ethereum.org/EIPS/eip-8408)) adds indexed cell requests
+/// and responses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EthMessage<N: NetworkPrimitives = EthNetworkPrimitives> {
@@ -702,6 +693,32 @@ impl EthMessageID {
     pub const fn message_count(version: EthVersion) -> u8 {
         Self::max(version) + 1
     }
+
+    /// Returns true if the given version defines this message, so it can be decoded on it.
+    ///
+    /// Unknown ids are left to the caller.
+    pub fn is_supported_by(&self, version: EthVersion) -> bool {
+        match self {
+            Self::GetNodeData | Self::NodeData => version < EthVersion::Eth67,
+            Self::BlockRangeUpdate => version >= EthVersion::Eth69,
+            Self::GetBlockAccessLists | Self::BlockAccessLists => version >= EthVersion::Eth71,
+            Self::GetCells | Self::Cells => version >= EthVersion::Eth72,
+            Self::Status |
+            Self::NewBlockHashes |
+            Self::Transactions |
+            Self::GetBlockHeaders |
+            Self::BlockHeaders |
+            Self::GetBlockBodies |
+            Self::BlockBodies |
+            Self::NewBlock |
+            Self::NewPooledTransactionHashes |
+            Self::GetPooledTransactions |
+            Self::PooledTransactions |
+            Self::GetReceipts |
+            Self::Receipts |
+            Self::Other(_) => true,
+        }
+    }
 }
 
 impl Encodable for EthMessageID {
@@ -847,9 +864,6 @@ impl<T: Decodable> RequestPair<T> {
         buf: &mut &[u8],
         cell_mask: fn(&T) -> &CellMasks,
     ) -> Result<Self, MessageError> {
-        if version < EthVersion::Eth72 {
-            return Err(MessageError::Invalid(version, id))
-        }
         let pair = Self::decode(buf)?;
         if version == EthVersion::Eth72 && cell_mask(&pair.message).is_indexed() {
             return Err(MessageError::Invalid(version, id))
@@ -885,6 +899,7 @@ mod tests {
     use alloy_primitives::{hex, keccak256, Signature, B128, B256, U256};
     use alloy_rlp::{Decodable, Encodable, Error, Header};
     use reth_ethereum_primitives::{BlockBody, PooledTransactionVariant};
+    use test_case::test_case;
 
     fn encode<T: Encodable>(value: T) -> Vec<u8> {
         let mut buf = vec![];
@@ -958,6 +973,18 @@ mod tests {
             msg,
             Err(MessageError::Invalid(EthVersion::Eth70, EthMessageID::BlockAccessLists))
         ));
+    }
+
+    #[test_case(EthMessageID::NodeData, EthVersion::Eth66 => true)]
+    #[test_case(EthMessageID::NodeData, EthVersion::Eth67 => false)]
+    #[test_case(EthMessageID::BlockRangeUpdate, EthVersion::Eth68 => false)]
+    #[test_case(EthMessageID::BlockRangeUpdate, EthVersion::Eth69 => true)]
+    #[test_case(EthMessageID::BlockAccessLists, EthVersion::Eth70 => false)]
+    #[test_case(EthMessageID::BlockAccessLists, EthVersion::Eth71 => true)]
+    #[test_case(EthMessageID::Cells, EthVersion::Eth71 => false)]
+    #[test_case(EthMessageID::Cells, EthVersion::Eth72 => true)]
+    fn message_id_is_supported_by(id: EthMessageID, version: EthVersion) -> bool {
+        id.is_supported_by(version)
     }
 
     #[test]
@@ -1271,6 +1298,17 @@ mod tests {
         .unwrap();
 
         assert!(matches!(decoded, StatusMessage::Legacy(s) if s == status));
+
+        // A byte after the message is rejected.
+        let mut appended = encoded;
+        appended.push(0x80);
+        assert!(matches!(
+            ProtocolMessage::<EthNetworkPrimitives>::decode_status(
+                EthVersion::Eth68,
+                &mut appended.as_slice()
+            ),
+            Err(MessageError::RlpError(Error::UnexpectedLength))
+        ));
     }
 
     #[test]
@@ -1295,6 +1333,16 @@ mod tests {
             &mut &encoded[..],
         );
 
+        assert!(matches!(
+            result,
+            Err(MessageError::ExpectedStatusMessage(EthMessageID::GetBlockBodies))
+        ));
+
+        // The id alone is enough: the body is never decoded once the id is rejected.
+        let result = ProtocolMessage::<EthNetworkPrimitives>::decode_status(
+            EthVersion::Eth68,
+            &mut &encoded[..1],
+        );
         assert!(matches!(
             result,
             Err(MessageError::ExpectedStatusMessage(EthMessageID::GetBlockBodies))

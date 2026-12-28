@@ -3,6 +3,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use super::pubsub::{SharedFeed, PER_BLOCK_FEED_CAPACITY};
 use crate::{eth::helpers::types::EthRpcConverter, EthApiBuilder};
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumberOrTag;
@@ -10,6 +11,7 @@ use alloy_network::Ethereum;
 use alloy_primitives::{Bytes, U256};
 use alloy_rpc_client::RpcClient;
 use derive_more::Deref;
+use reth_chain_state::CanonStateNotification;
 use reth_chainspec::{ChainSpec, ChainSpecProvider};
 use reth_evm_ethereum::EthEvmConfig;
 use reth_network_api::noop::NoopNetwork;
@@ -257,6 +259,9 @@ pub struct EthApiInner<N: RpcNodeCore, Rpc: RpcConvert> {
 
     /// Blob sidecar converter
     blob_sidecar_converter: BlobSidecarConverter,
+
+    /// RPC listeners share one upstream canonical state subscription.
+    pub(super) canonical_state_feed: SharedFeed<CanonStateNotification<N::Primitives>>,
 }
 
 impl<N, Rpc> EthApiInner<N, Rpc>
@@ -321,6 +326,7 @@ where
             next_env_builder: Box::new(next_env),
             tx_batch_sender,
             blob_sidecar_converter: BlobSidecarConverter::new(),
+            canonical_state_feed: SharedFeed::new(PER_BLOCK_FEED_CAPACITY),
         }
     }
 }
@@ -554,7 +560,7 @@ mod tests {
         error::EthRpcErrorCode,
         simulate::{SimBlock, SimulatePayload},
         state::{AccountOverride, EvmOverrides, StateOverride},
-        BlockOverrides, Bundle, TransactionRequest,
+        AccessListResult, BlockOverrides, Bundle, TransactionRequest,
     };
     use alloy_rpc_types_mev::{
         BundleItem, EthCallBundle, Inclusion, MevSendBundle, ProtocolVersion, SimBundleOverrides,
@@ -594,8 +600,8 @@ mod tests {
         EthApiServer,
     };
     use reth_rpc_eth_types::{
-        receipt::EthReceiptConverter, EthConfig, EthStateCacheConfig, GasPriceOracleConfig,
-        RpcInvalidTransactionError,
+        receipt::EthReceiptConverter, simulate::EthSimulateError, EthConfig, EthStateCacheConfig,
+        GasPriceOracleConfig, RpcInvalidTransactionError,
     };
     use reth_rpc_server_types::constants::{
         gas_oracle::MAX_REWARD_PERCENTILE_COUNT, DEFAULT_MAX_CALL_MANY_CALLS,
@@ -792,6 +798,35 @@ mod tests {
         assert_eq!(transaction.block_number, Some(1));
         assert_eq!(transaction.transaction_index, Some(0));
         assert_eq!(transaction.inner.signer(), sender);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_transaction_by_sender_and_nonce_finds_tx_after_nonzero_genesis() {
+        let genesis = Genesis { number: Some(1_000), ..Default::default() };
+        let provider = MockEthProvider::default()
+            .with_chain_spec(ChainSpecBuilder::mainnet().genesis(genesis).build());
+        let tx = TransactionSigned::new_unhashed(
+            reth_ethereum_primitives::Transaction::Legacy(Default::default()),
+            Signature::test_signature(),
+        );
+        let sender = tx.recover_signer().unwrap();
+        provider.add_account(sender, ExtendedAccount::new(1, U256::ZERO));
+        let block = Block {
+            header: Header { number: 1_001, ..Default::default() },
+            body: BlockBody { transactions: vec![tx], ..Default::default() },
+        };
+        let block_hash = block.header.hash_slow();
+        provider.add_block(block_hash, block);
+
+        let api = build_test_eth_api(provider);
+        let transaction =
+            EthTransactions::get_transaction_by_sender_and_nonce(&api, sender, 0, false)
+                .await
+                .unwrap()
+                .expect("matching transaction should be returned");
+
+        assert_eq!(transaction.block_hash, Some(block_hash));
+        assert_eq!(transaction.block_number, Some(1_001));
     }
 
     #[reth_concurrency::test]
@@ -1852,8 +1887,6 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn create_access_list_permit_stays_with_blocking_task() {
-        use alloy_rpc_types_eth::AccessListResult;
-
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .max_blocking_threads(1)
             .enable_all()
@@ -2196,8 +2229,11 @@ mod tests {
         }
     }
 
-    #[reth_concurrency::test]
-    async fn create_access_list_gas_includes_generated_list() {
+    // These fixtures touch the same accounts and slots with and without the generated list.
+    async fn create_access_list_for_code(
+        code: &'static [u8],
+        gas_limit: u64,
+    ) -> Result<AccessListResult, EthApiError> {
         let provider = MockEthProvider::default()
             .with_chain_spec(ChainSpecBuilder::mainnet().berlin_activated().build());
         provider.add_block(
@@ -2212,17 +2248,13 @@ mod tests {
         let contract = Address::repeat_byte(0xaa);
         let state_override = StateOverride::from_iter([(
             contract,
-            AccountOverride {
-                // PUSH1 0; SLOAD; STOP.
-                code: Some(Bytes::from_static(&[0x60, 0x00, 0x54, 0x00])),
-                ..Default::default()
-            },
+            AccountOverride { code: Some(Bytes::from_static(code)), ..Default::default() },
         )]);
         let api = build_test_eth_api_with_gas_cap(provider, 30_000);
         let mut request = TransactionRequest::default()
             .with_from(sender)
             .with_to(contract)
-            .with_gas_limit(100_000);
+            .with_gas_limit(gas_limit);
         let at = BlockId::latest();
         let result = EthCall::create_access_list_at(
             &api,
@@ -2230,15 +2262,7 @@ mod tests {
             Some(at),
             Some(state_override.clone()),
         )
-        .await
-        .unwrap();
-
-        assert_eq!(result.error, None);
-        assert_eq!(result.access_list.0.len(), 1);
-        assert_eq!(result.access_list.0[0].address, contract);
-        assert_eq!(result.access_list.0[0].storage_keys, vec![B256::ZERO]);
-        // Intrinsic gas + address/key access-list charges + PUSH1 + warm SLOAD.
-        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 3 + 100));
+        .await?;
 
         request.set_access_list(result.access_list.clone());
         let repeated =
@@ -2246,6 +2270,74 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(repeated, result);
+        Ok(result)
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_gas_includes_generated_list() {
+        // PUSH1 0; SLOAD; STOP.
+        let result = create_access_list_for_code(&[0x60, 0x00, 0x54, 0x00], 100_000).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(result.access_list.0.len(), 1);
+        assert_eq!(result.access_list.0[0].address, Address::repeat_byte(0xaa));
+        assert_eq!(result.access_list.0[0].storage_keys, vec![B256::ZERO]);
+        // Intrinsic gas + address/key access-list charges + PUSH1 + warm SLOAD.
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 3 + 100));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_revert_includes_generated_list() {
+        // PUSH1 0; SLOAD; PUSH1 0; PUSH1 0; REVERT.
+        let code = &[0x60, 0x00, 0x54, 0x60, 0x00, 0x60, 0x00, 0xfd];
+        let result = create_access_list_for_code(code, 100_000).await.unwrap();
+        assert_eq!(result.error.as_deref(), Some("execution reverted"));
+        assert_eq!(result.access_list.0.len(), 1);
+        assert_eq!(result.access_list.0[0].address, Address::repeat_byte(0xaa));
+        assert_eq!(result.access_list.0[0].storage_keys, vec![B256::ZERO]);
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 9 + 100));
+
+        // One gas short of the listed revert, discovery still reverts but replay runs out of gas.
+        let halted = create_access_list_for_code(code, 25_408).await.unwrap();
+        assert_eq!(halted.access_list, result.access_list);
+        assert_eq!(halted.gas_used, U256::from(25_408));
+        assert_eq!(
+            halted.error,
+            Some(RpcInvalidTransactionError::BasicOutOfGas(25_408).to_string())
+        );
+
+        // The first pass can revert even when the list makes the intrinsic cost unaffordable.
+        let err = create_access_list_for_code(code, 24_000).await.unwrap_err();
+        assert!(matches!(
+            err,
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow)
+        ));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_recovers_from_out_of_gas() {
+        // PUSH1 0xff; BALANCE; PUSH1 0; STOP. Cold execution needs 23,606 gas.
+        let code = &[0x60, 0xff, 0x31, 0x60, 0x00, 0x00];
+        let result = create_access_list_for_code(code, 23_604).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(result.access_list.0.len(), 1);
+        assert_eq!(result.access_list.0[0].address, Address::with_last_byte(0xff));
+        assert!(result.access_list.0[0].storage_keys.is_empty());
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 6 + 100));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_preserves_gas_cap_on_revert() {
+        // Four cold SLOADs followed by REVERT cost 29,418 gas. With the list the intrinsic
+        // cost alone is 31,000, above the RPC cap of 30,000 but below the requested 100,000.
+        let code = &[
+            0x60, 0x00, 0x54, 0x60, 0x01, 0x54, 0x60, 0x02, 0x54, 0x60, 0x03, 0x54, 0x60, 0x00,
+            0x60, 0x00, 0xfd,
+        ];
+        let err = create_access_list_for_code(code, 100_000).await.unwrap_err();
+        assert!(matches!(
+            err,
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow)
+        ));
     }
 
     #[reth_concurrency::test]
@@ -2927,5 +3019,67 @@ mod tests {
                 .unwrap();
             assert_eq!(traces.trace[0].error.as_deref(), limited.then_some("Out of gas"));
         }
+    }
+
+    /// `eth_simulateV1` holds one permit from decoding through the blocking task that runs the
+    /// simulation, so a queued request cannot decode while that task still runs.
+    #[reth_concurrency::test]
+    async fn simulate_permit_stays_with_blocking_task() {
+        let provider = MockEthProvider::default();
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        let api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .proof_permits(1)
+        .max_simulate_blocks(1)
+        .build();
+        let payload = SimulatePayload {
+            block_state_calls: vec![SimBlock::default()
+                .call(TransactionRequest::default().with_to(Address::repeat_byte(0x42)))],
+            ..Default::default()
+        };
+        let payload = serde_json::from_value(serde_json::to_value(payload).unwrap()).unwrap();
+        // Decoding rejects this payload, so it finishes as soon as it holds the permit.
+        let too_many_blocks =
+            serde_json::from_value(serde_json::json!({ "blockStateCalls": [{}, {}] })).unwrap();
+
+        // Both requests queue behind a held permit, so the first one decodes first.
+        let held = api.tracing_task_guard().clone().acquire_owned().await.unwrap();
+        let mut request = Box::pin(EthApiServer::simulate_v1(&api, payload, None));
+        let mut queued = Box::pin(EthApiServer::simulate_v1(&api, too_many_blocks, None));
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+        drop(held);
+
+        // The blocking task resolves the simulation's state itself, so the paused lookup shows
+        // that it started and stalls it there.
+        let (started, resume) = provider.pause_next_state_lookup();
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
+            reth_concurrency::_async::select! {
+                _ = &mut request => panic!("request finished before its blocking task paused"),
+                _ = started => {}
+            }
+        })
+        .await
+        .unwrap();
+        drop(request);
+        assert!(futures::poll!(&mut queued).is_pending());
+
+        resume.send(()).unwrap();
+        // Decodes once the simulation has exited and released its permit.
+        let err = reth_concurrency::_async::time::timeout(Duration::from_secs(5), queued)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err,
+            jsonrpsee::types::ErrorObjectOwned::from(EthApiError::other(
+                EthSimulateError::TooManyBlocks
+            ))
+        );
     }
 }

@@ -95,6 +95,13 @@ pub trait ExecutableTxTuple: Send + 'static {
 
     /// Decomposes into the raw transaction iterator and converter.
     fn into_parts(self) -> (Self::IntoIter, Self::Convert);
+
+    /// Estimated cost of converting all transactions, in units of one typical transaction.
+    ///
+    /// The engine converts sequentially below a cost threshold; `None` uses the transaction count.
+    fn conversion_cost(&self) -> Option<usize> {
+        None
+    }
 }
 
 impl<RawTx, Tx, Err, I, F> ExecutableTxTuple for (I, F)
@@ -117,6 +124,37 @@ where
 
     fn into_parts(self) -> (I, F) {
         self
+    }
+}
+
+/// An [`ExecutableTxTuple`] with a known [`ExecutableTxTuple::conversion_cost`], for chains whose
+/// transactions are not all as cheap to recover as a typical one.
+#[derive(Debug)]
+pub struct WithConversionCost<T> {
+    inner: T,
+    cost: usize,
+}
+
+impl<T> WithConversionCost<T> {
+    /// Wraps `inner` with the given conversion cost.
+    pub const fn new(inner: T, cost: usize) -> Self {
+        Self { inner, cost }
+    }
+}
+
+impl<T: ExecutableTxTuple> ExecutableTxTuple for WithConversionCost<T> {
+    type RawTx = T::RawTx;
+    type Tx = T::Tx;
+    type Error = T::Error;
+    type IntoIter = T::IntoIter;
+    type Convert = T::Convert;
+
+    fn into_parts(self) -> (Self::IntoIter, Self::Convert) {
+        self.inner.into_parts()
+    }
+
+    fn conversion_cost(&self) -> Option<usize> {
+        Some(self.cost)
     }
 }
 
@@ -201,6 +239,13 @@ impl<A: ExecutableTxTuple, B: ExecutableTxTuple> ExecutableTxTuple for Either<A,
                 let (iter, convert) = b.into_parts();
                 (EitherIter(Either::Right(iter)), Either::Right(convert))
             }
+        }
+    }
+
+    fn conversion_cost(&self) -> Option<usize> {
+        match self {
+            Self::Left(a) => a.conversion_cost(),
+            Self::Right(b) => b.conversion_cost(),
         }
     }
 }

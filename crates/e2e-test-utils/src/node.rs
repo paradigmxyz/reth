@@ -1514,8 +1514,10 @@ where
         .await?;
         ensure!(shut_down, "the node did not shut down within {WAIT_TIMEOUT:?}");
 
-        close_database(database, &data_dir, release_timeout).await?;
-        Ok(StoppedNode { data_dir, relaunch, remove_data_dir: true })
+        // Removes the datadir on drop, also if the database fails to close.
+        let stopped = StoppedNode { data_dir, relaunch, remove_data_dir: true };
+        close_database(database, &stopped.data_dir, release_timeout).await?;
+        Ok(stopped)
     }
 
     /// Stops the node with [`Self::stop`] and starts it again with [`StoppedNode::start`],

@@ -279,9 +279,18 @@ pub trait EthState: LoadState + SpawnBlocking {
         Self: EthApiSpec,
     {
         async move {
+            // The storage root below builds the same trie overlay as `eth_getProof`, so it
+            // shares the proof permits.
+            let permit = self
+                .acquire_owned_tracing()
+                .await
+                .map_err(RethError::other)
+                .map_err(EthApiError::Internal)?;
+
             self.ensure_within_proof_window(block_id)?;
 
             self.spawn_blocking_io_with_state(block_id, move |_, state| {
+                let _permit = permit;
                 let account = state.basic_account(&address).map_err(Self::Error::from_eth_err)?;
                 let Some(account) = account else { return Ok(None) };
 

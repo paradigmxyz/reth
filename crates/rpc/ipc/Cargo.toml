@@ -25,7 +25,6 @@ jsonrpsee = { workspace = true, features = ["server"] }
 tracing.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
-futures-util.workspace = true
 interprocess = { workspace = true, features = ["tokio"] }
 
 [dev-dependencies]

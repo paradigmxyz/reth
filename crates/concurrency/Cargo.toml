@@ -23,6 +23,7 @@ rayon = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true, features = ["arc_lock"] }
 
 # fuzz
+alloy-primitives = { workspace = true, optional = true, features = ["map-fixed-hash"] }
 indexmap = { workspace = true, optional = true }
 either = { workspace = true, optional = true }
 shuttle = { workspace = true, optional = true }
@@ -52,10 +53,12 @@ std = [
     "dep:crossbeam-channel",
     "dep:rayon",
     "dep:parking_lot",
+    "alloy-primitives?/std",
     "either?/std",
     "futures-util?/std",
 ]
 fuzz = [
+    "dep:alloy-primitives",
     "dep:indexmap",
     "std",
     "dep:either",

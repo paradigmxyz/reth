@@ -540,6 +540,9 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
     /// Note: This should only be called when tracing an entire block vs individual transactions.
     /// When tracing transactions on top of an already committed block state, those transitions are
     /// already applied.
+    ///
+    /// The block may hold no senders, as for a caller-supplied block in `debug_traceBlock`, so
+    /// overrides should read `block.sealed_block()`.
     fn apply_pre_execution_changes(
         &self,
         block: &RecoveredBlock<ProviderBlock<Self::Provider>>,

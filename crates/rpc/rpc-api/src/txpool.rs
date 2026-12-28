@@ -17,8 +17,11 @@ pub trait TxPoolApi<T: RpcObject> {
     /// block(s), as well as the ones that are being scheduled for future execution only.
     ///
     /// See [here](https://geth.ethereum.org/docs/rpc/ns-txpool#txpool_inspect) for more details
-    #[method(name = "inspect")]
-    async fn txpool_inspect(&self) -> RpcResult<TxpoolInspect>;
+    ///
+    /// Summarizing and serializing the whole pool scales with its size, so the call runs on the
+    /// blocking pool instead of an async worker.
+    #[method(name = "inspect", blocking)]
+    fn txpool_inspect(&self) -> RpcResult<TxpoolInspect>;
 
     /// Retrieves the transactions contained within the txpool, returning pending as well as queued
     /// transactions of this address, grouped by nonce.
@@ -31,6 +34,9 @@ pub trait TxPoolApi<T: RpcObject> {
     /// block(s), as well as the ones that are being scheduled for future execution only.
     ///
     /// See [here](https://geth.ethereum.org/docs/rpc/ns-txpool#txpool_content) for more details
-    #[method(name = "content")]
-    async fn txpool_content(&self) -> RpcResult<TxpoolContent<T>>;
+    ///
+    /// Converting and serializing the whole pool scales with its size, so the call runs on the
+    /// blocking pool instead of an async worker.
+    #[method(name = "content", blocking)]
+    fn txpool_content(&self) -> RpcResult<TxpoolContent<T>>;
 }

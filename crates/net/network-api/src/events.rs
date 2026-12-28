@@ -329,6 +329,7 @@ impl<N: NetworkPrimitives> PeerRequest<N> {
     #[inline]
     pub fn is_supported_by_eth_version(&self, version: EthVersion) -> bool {
         match self {
+            Self::GetNodeData { .. } => version < EthVersion::Eth67,
             // The reply is decoded by the negotiated version, so each receipts request can only be
             // answered on the versions that produce its response type.
             Self::GetReceipts { .. } => version < EthVersion::Eth69,
@@ -343,7 +344,10 @@ impl<N: NetworkPrimitives> PeerRequest<N> {
                         EthVersion::Eth72
                     }
             }
-            _ => true,
+            Self::GetBlockHeaders { .. } |
+            Self::GetBlockBodies { .. } |
+            Self::GetPooledTransactions { .. } |
+            Self::GetSnap { .. } => true,
         }
     }
 
@@ -489,6 +493,18 @@ mod tests {
         };
         assert!(!req.is_supported_by_eth_version(EthVersion::Eth72));
         assert!(req.is_supported_by_eth_version(EthVersion::Eth73));
+    }
+
+    #[reth_concurrency::test]
+    fn test_get_node_data_version_support() {
+        let (tx, _rx) = oneshot::channel();
+        let req = PeerRequest::<EthNetworkPrimitives>::GetNodeData {
+            request: GetNodeData(vec![]),
+            response: tx,
+        };
+
+        assert!(req.is_supported_by_eth_version(EthVersion::Eth66));
+        assert!(!req.is_supported_by_eth_version(EthVersion::Eth67));
     }
 
     #[reth_concurrency::test]

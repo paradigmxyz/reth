@@ -105,7 +105,6 @@ pub struct ConnectionsConfig {
     /// Maximum allowed inbound connections.
     pub max_inbound: usize,
     /// Maximum allowed concurrent outbound dials.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub max_concurrent_outbound_dials: usize,
 }
 
@@ -177,7 +176,7 @@ pub struct PeersConfig {
     /// How long to temporarily ban ips on incoming connection attempts.
     ///
     /// This acts as an IP based rate limit.
-    #[cfg_attr(feature = "serde", serde(default, with = "compact::required"))]
+    #[cfg_attr(feature = "serde", serde(with = "compact::required"))]
     pub incoming_ip_throttle_duration: Duration,
     /// IP address filter for restricting network connections to specific IP ranges.
     ///

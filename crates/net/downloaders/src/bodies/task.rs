@@ -28,7 +28,7 @@ pub const BODIES_TASK_BUFFER_SIZE: usize = 4;
 pub struct TaskDownloader<B: Block> {
     #[pin]
     from_downloader: ReceiverStream<BodyDownloaderResult<B>>,
-    to_downloader: UnboundedSender<RangeInclusive<BlockNumber>>,
+    to_downloader: UnboundedSender<DownloaderUpdate<B>>,
 }
 
 impl<B: Block + 'static> TaskDownloader<B> {
@@ -57,8 +57,15 @@ impl<B: Block + 'static> BodyDownloader for TaskDownloader<B> {
     type Block = B;
 
     fn set_download_range(&mut self, range: RangeInclusive<BlockNumber>) -> DownloadResult<()> {
-        let _ = self.to_downloader.send(range);
+        let _ = self.to_downloader.send(DownloaderUpdate::Range(range));
         Ok(())
+    }
+
+    fn reset(&mut self) {
+        // Drop any batches already sent or still in flight for the unwound chain.
+        let (tx, rx) = mpsc::channel(BODIES_TASK_BUFFER_SIZE);
+        self.from_downloader = ReceiverStream::new(rx);
+        let _ = self.to_downloader.send(DownloaderUpdate::Reset(tx));
     }
 }
 
@@ -72,7 +79,7 @@ impl<B: Block + 'static> Stream for TaskDownloader<B> {
 
 /// A [`BodyDownloader`] that runs on its own task
 struct SpawnedDownloader<T: BodyDownloader> {
-    updates: UnboundedReceiverStream<RangeInclusive<BlockNumber>>,
+    updates: UnboundedReceiverStream<DownloaderUpdate<T::Block>>,
     bodies_tx: PollSender<BodyDownloaderResult<T::Block>>,
     downloader: T,
 }
@@ -85,47 +92,40 @@ impl<T: BodyDownloader> Future for SpawnedDownloader<T> {
 
         loop {
             while let Poll::Ready(update) = this.updates.poll_next_unpin(cx) {
-                if let Some(range) = update {
-                    if let Err(err) = this.downloader.set_download_range(range) {
-                        tracing::error!(target: "downloaders::bodies", %err, "Failed to set bodies download range");
-
-                        // Clone the sender ensure its availability. See [PollSender::clone].
-                        let mut bodies_tx = this.bodies_tx.clone();
-
-                        let forward_error_result = ready!(bodies_tx.poll_reserve(cx))
-                            .and_then(|_| bodies_tx.send_item(Err(err)));
-                        if forward_error_result.is_err() {
-                            // channel closed, this means [TaskDownloader] was dropped,
-                            // so we can also exit
-                            return Poll::Ready(())
+                match update {
+                    Some(DownloaderUpdate::Range(range)) => {
+                        if let Err(err) = this.downloader.set_download_range(range) {
+                            tracing::error!(target: "downloaders::bodies", %err, "Failed to set bodies download range");
+                            if ready!(this.bodies_tx.poll_reserve(cx)).is_ok() {
+                                let _ = this.bodies_tx.send_item(Err(err));
+                            }
                         }
                     }
-                } else {
-                    // channel closed, this means [TaskDownloader] was dropped, so we can also
-                    // exit
-                    return Poll::Ready(())
+                    Some(DownloaderUpdate::Reset(tx)) => {
+                        this.downloader.reset();
+                        this.bodies_tx = PollSender::new(tx);
+                    }
+                    None => return Poll::Ready(()),
                 }
             }
 
-            match ready!(this.bodies_tx.poll_reserve(cx)) {
-                Ok(()) => match ready!(this.downloader.poll_next_unpin(cx)) {
-                    Some(bodies) => {
-                        if this.bodies_tx.send_item(bodies).is_err() {
-                            // channel closed, this means [TaskDownloader] was dropped, so we can
-                            // also exit
-                            return Poll::Ready(())
-                        }
-                    }
-                    None => return Poll::Pending,
-                },
-                Err(_) => {
-                    // channel closed, this means [TaskDownloader] was dropped, so we can also
-                    // exit
-                    return Poll::Ready(())
-                }
+            // An unwind replaces the results channel. Only closing the updates channel ends
+            // the task.
+            if ready!(this.bodies_tx.poll_reserve(cx)).is_err() {
+                return Poll::Pending
             }
+            let Some(bodies) = ready!(this.downloader.poll_next_unpin(cx)) else {
+                return Poll::Pending
+            };
+            let _ = this.bodies_tx.send_item(bodies);
         }
     }
+}
+
+#[derive(Debug)]
+enum DownloaderUpdate<B: Block> {
+    Range(RangeInclusive<BlockNumber>),
+    Reset(mpsc::Sender<BodyDownloaderResult<B>>),
 }
 
 #[cfg(test)]
@@ -136,10 +136,11 @@ mod tests {
         test_utils::{generate_bodies, TestBodiesClient},
     };
     use assert_matches::assert_matches;
+    use reth_concurrency::_async::time::timeout;
     use reth_consensus::test_utils::TestConsensus;
     use reth_network_p2p::error::DownloadError;
     use reth_provider::test_utils::{create_test_provider_factory, insert_headers};
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     #[reth_concurrency::test(flavor = "multi_thread")]
     async fn download_one_by_one_on_task() {
@@ -188,5 +189,38 @@ mod tests {
 
         downloader.set_download_range(1..=0).expect("failed to set download range");
         assert_matches!(downloader.next().await, Some(Err(DownloadError::InvalidBodyRange { .. })));
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn reset_discards_prefetched_bodies() {
+        let factory = create_test_provider_factory();
+        let next_block = BODIES_TASK_BUFFER_SIZE as u64;
+        let (headers, mut bodies) = generate_bodies(0..=next_block);
+        insert_headers(&factory, &headers);
+        let runtime = Runtime::test();
+        let mut downloader = BodiesDownloaderBuilder::default()
+            .with_stream_batch_size(1)
+            .build::<reth_ethereum_primitives::Block, _, _>(
+                TestBodiesClient::default().with_bodies(bodies.clone()),
+                Arc::new(TestConsensus::default()),
+                factory,
+            )
+            .into_task_with(&runtime);
+
+        downloader.set_download_range(0..=next_block - 1).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while downloader.from_downloader.as_ref().len() < BODIES_TASK_BUFFER_SIZE {
+                tokio::task::yield_now().await;
+            }
+            downloader.reset();
+            downloader.set_download_range(next_block..=next_block).unwrap();
+            let batch = downloader.next().await.unwrap().unwrap();
+            assert_eq!(
+                batch,
+                zip_blocks(headers.iter().skip(BODIES_TASK_BUFFER_SIZE), &mut bodies)
+            );
+        })
+        .await
+        .expect("downloader stalled with a full results channel");
     }
 }

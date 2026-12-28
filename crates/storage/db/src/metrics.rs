@@ -1,10 +1,15 @@
 use crate::Tables;
 use metrics::Histogram;
 use reth_metrics::{metrics::Counter, Metrics};
-use reth_primitives_traits::FastInstant as Instant;
 use rustc_hash::FxHashMap;
 use std::{array, sync::Arc, time::Duration};
 use strum::{EnumCount, EnumIter, IntoEnumIterator};
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+pub(crate) use reth_primitives_traits::FastInstant as Instant;
+
+#[cfg(all(feature = "fuzz", dst))]
+pub(crate) use reth_concurrency::sync::time::Instant;
 
 const LARGE_VALUE_THRESHOLD_BYTES: usize = 4096;
 

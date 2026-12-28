@@ -33,13 +33,11 @@ pub struct PrunerBuilder {
 impl PrunerBuilder {
     /// Creates a new [`PrunerBuilder`] from the given [`PruneConfig`].
     pub fn new(pruner_config: PruneConfig) -> Self {
-        let min_distance = pruner_config.minimum_pruning_distance;
+        let min_distance = pruner_config.minimum_pruning_distance_override();
         let mut builder = Self::default()
             .block_interval(pruner_config.block_interval)
             .segments(pruner_config.segments);
-        if min_distance != reth_prune_types::MINIMUM_UNWIND_SAFE_DISTANCE {
-            builder.minimum_pruning_distance = Some(min_distance);
-        }
+        builder.minimum_pruning_distance = min_distance;
         builder
     }
 

@@ -64,7 +64,11 @@ tokio = { workspace = true, features = ["sync"], optional = true }
 reth-ethereum-engine-primitives = { workspace = true, optional = true }
 evm2 = { workspace = true, optional = true }
 
+[target.'cfg(not(dst))'.dependencies]
 rocksdb.workspace = true
+
+[target.'cfg(dst)'.dependencies]
+rocksdb-dst.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

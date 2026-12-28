@@ -41,8 +41,8 @@ pub use crate::{
     ethstream::{EthStream, EthStreamInner, UnauthedEthStream},
     hello::{HelloMessage, HelloMessageBuilder, HelloMessageWithProtocols},
     p2pstream::{
-        DisconnectP2P, P2PMessage, P2PMessageID, P2PStream, UnauthedP2PStream, HANDSHAKE_TIMEOUT,
-        MAX_PAYLOAD_SIZE, MAX_RESERVED_MESSAGE_ID,
+        max_frame_size_for_payload, DisconnectP2P, P2PMessage, P2PMessageID, P2PStream,
+        UnauthedP2PStream, HANDSHAKE_TIMEOUT, MAX_PAYLOAD_SIZE, MAX_RESERVED_MESSAGE_ID,
     },
     Capability, ProtocolVersion,
 };

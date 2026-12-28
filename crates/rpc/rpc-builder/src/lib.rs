@@ -2088,56 +2088,6 @@ impl TransportRpcModules {
         self.merge_configured(new_method)
     }
 
-    /// Replace the given [`Methods`] in the configured http methods.
-    ///
-    /// Fails if any of the methods in other is present already or if the method being removed is
-    /// not present
-    ///
-    /// Returns [Ok(false)] if no http transport is configured.
-    pub fn replace_http(&mut self, other: impl Into<Methods>) -> Result<bool, RegisterMethodError> {
-        let other = other.into();
-        self.remove_http_methods(other.method_names());
-        self.merge_http(other)
-    }
-
-    /// Replace the given [Methods] in the configured ipc methods.
-    ///
-    /// Fails if any of the methods in other is present already or if the method being removed is
-    /// not present
-    ///
-    /// Returns [Ok(false)] if no ipc transport is configured.
-    pub fn replace_ipc(&mut self, other: impl Into<Methods>) -> Result<bool, RegisterMethodError> {
-        let other = other.into();
-        self.remove_ipc_methods(other.method_names());
-        self.merge_ipc(other)
-    }
-
-    /// Replace the given [Methods] in the configured ws methods.
-    ///
-    /// Fails if any of the methods in other is present already or if the method being removed is
-    /// not present
-    ///
-    /// Returns [Ok(false)] if no ws transport is configured.
-    pub fn replace_ws(&mut self, other: impl Into<Methods>) -> Result<bool, RegisterMethodError> {
-        let other = other.into();
-        self.remove_ws_methods(other.method_names());
-        self.merge_ws(other)
-    }
-
-    /// Replaces the method with the given name from all configured transports.
-    ///
-    /// Returns `true` if the method was found and replaced, `false` otherwise
-    pub fn replace_configured(
-        &mut self,
-        other: impl Into<Methods>,
-    ) -> Result<bool, RegisterMethodError> {
-        let other = other.into();
-        self.replace_http(other.clone())?;
-        self.replace_ws(other.clone())?;
-        self.replace_ipc(other)?;
-        Ok(true)
-    }
-
     /// Adds or replaces given [`Methods`] in http module.
     ///
     /// Returns `true` if the methods were replaced or added, `false` otherwise.
@@ -2276,19 +2226,23 @@ impl RpcServerHandle {
         let shared_server =
             self.http_local_addr.is_some() && self.http_local_addr == self.ws_local_addr;
 
-        if let Some(handle) = self.http {
-            handle.stop()?
+        // Signal every server even if one has already stopped, so none is left running.
+        let mut result = Ok(());
+        for handle in
+            [self.http, self.ws.filter(|_| !shared_server), self.ipc].into_iter().flatten()
+        {
+            if let Err(err) = handle.stop() {
+                result = Err(err);
+            }
         }
+        result
+    }
 
-        if let Some(handle) = self.ws.filter(|_| !shared_server) {
-            handle.stop()?
+    /// Waits until the servers have stopped and their connections have finished.
+    pub async fn stopped(self) {
+        for handle in [self.http, self.ws, self.ipc].into_iter().flatten() {
+            handle.stopped().await;
         }
-
-        if let Some(handle) = self.ipc {
-            handle.stop()?
-        }
-
-        Ok(())
     }
 
     /// Returns the endpoint of the launched IPC server, if any
@@ -2686,59 +2640,59 @@ mod tests {
     }
 
     #[test]
-    fn test_replace_http_method() {
+    fn test_add_or_replace_http_method() {
         let mut modules =
             TransportRpcModules { http: Some(create_test_module()), ..Default::default() };
 
         let mut other_module = RpcModule::new(());
         other_module.register_method("something", |_, _| "fails").unwrap();
 
-        assert!(modules.replace_http(other_module.clone()).unwrap());
+        assert!(modules.add_or_replace_http(other_module.clone()).unwrap());
 
         assert!(modules.http.as_ref().unwrap().method("something").is_some());
 
         other_module.register_method("anything", |_, _| "fails").unwrap();
-        assert!(modules.replace_http(other_module.clone()).unwrap());
+        assert!(modules.add_or_replace_http(other_module.clone()).unwrap());
 
         assert!(modules.http.as_ref().unwrap().method("anything").is_some());
     }
     #[test]
-    fn test_replace_ipc_method() {
+    fn test_add_or_replace_ipc_method() {
         let mut modules =
             TransportRpcModules { ipc: Some(create_test_module()), ..Default::default() };
 
         let mut other_module = RpcModule::new(());
         other_module.register_method("something", |_, _| "fails").unwrap();
 
-        assert!(modules.replace_ipc(other_module.clone()).unwrap());
+        assert!(modules.add_or_replace_ipc(other_module.clone()).unwrap());
 
         assert!(modules.ipc.as_ref().unwrap().method("something").is_some());
 
         other_module.register_method("anything", |_, _| "fails").unwrap();
-        assert!(modules.replace_ipc(other_module.clone()).unwrap());
+        assert!(modules.add_or_replace_ipc(other_module.clone()).unwrap());
 
         assert!(modules.ipc.as_ref().unwrap().method("anything").is_some());
     }
     #[test]
-    fn test_replace_ws_method() {
+    fn test_add_or_replace_ws_method() {
         let mut modules =
             TransportRpcModules { ws: Some(create_test_module()), ..Default::default() };
 
         let mut other_module = RpcModule::new(());
         other_module.register_method("something", |_, _| "fails").unwrap();
 
-        assert!(modules.replace_ws(other_module.clone()).unwrap());
+        assert!(modules.add_or_replace_ws(other_module.clone()).unwrap());
 
         assert!(modules.ws.as_ref().unwrap().method("something").is_some());
 
         other_module.register_method("anything", |_, _| "fails").unwrap();
-        assert!(modules.replace_ws(other_module.clone()).unwrap());
+        assert!(modules.add_or_replace_ws(other_module.clone()).unwrap());
 
         assert!(modules.ws.as_ref().unwrap().method("anything").is_some());
     }
 
     #[test]
-    fn test_replace_configured() {
+    fn test_add_or_replace_configured() {
         let mut modules = TransportRpcModules {
             http: Some(create_test_module()),
             ws: Some(create_test_module()),
@@ -2748,7 +2702,7 @@ mod tests {
         let mut other_module = RpcModule::new(());
         other_module.register_method("something", |_, _| "fails").unwrap();
 
-        assert!(modules.replace_configured(other_module).unwrap());
+        modules.add_or_replace_configured(other_module).unwrap();
 
         // Verify that the other_method was added
         assert!(modules.http.as_ref().unwrap().method("something").is_some());
@@ -2869,5 +2823,29 @@ mod tests {
             }
             assert!(matches!(cloned.stop(), Err(AlreadyStoppedError)));
         }
+    }
+
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_stop_after_one_server_stopped() {
+        let modules = TransportRpcModules::default()
+            .with_http(create_test_module())
+            .with_ws(create_test_module());
+        // Distinct ports, so HTTP and WS run as separate servers.
+        let free_addr =
+            || std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+        let handle = RpcServerConfig::http(Default::default())
+            .with_http_address(free_addr())
+            .with_ws(Default::default())
+            .with_ws_address(free_addr())
+            .start(&modules)
+            .await
+            .unwrap();
+        let http = handle.http.clone().unwrap();
+        http.stop().unwrap();
+        http.stopped().await;
+
+        assert!(matches!(handle.clone().stop(), Err(AlreadyStoppedError)));
+        tokio::time::timeout(Duration::from_secs(5), handle.stopped()).await.unwrap();
     }
 }

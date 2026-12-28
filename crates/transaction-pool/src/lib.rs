@@ -36,6 +36,7 @@
 //!         ├─→ Queues unknown hashes for fetching
 //!         ├─→ Sends GetPooledTransactions request
 //!         ├─→ Receives PooledTransactions response
+//!         ├─→ eth/72 blob transactions: fetches and checks their cells (GetCells)
 //!         └─→ Queues fetched transactions for import
 //!             ↓
 //! pool.add_external_transactions() [Origin: External]
@@ -304,7 +305,7 @@ pub use crate::{
 };
 use crate::{identifier::TransactionId, pool::PoolInner};
 use alloy_eips::{
-    eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
+    eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{
         BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
         BlobTransactionSidecarVariant,
@@ -863,6 +864,10 @@ where
         self.validator().max_tx_input_bytes()
     }
 
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        self.validator().kzg_settings()
+    }
+
     fn add_sample_cells(
         &self,
         hash: TxHash,
@@ -891,6 +896,18 @@ where
         self.pool.on_canonical_state_change(update);
     }
 
+    fn on_canonical_state_change_with_blocks(
+        &self,
+        update: CanonicalStateUpdate<'_, Self::Block>,
+        blocks: &ChainBlocks<'_, Self::Block>,
+    ) {
+        // Match the order of ChainBlocks::transaction_hashes_vec without rereading transactions.
+        let inclusion_hashes = blocks
+            .iter()
+            .flat_map(|(_, block)| std::iter::repeat_n(block.hash(), block.transaction_count()));
+        self.pool.on_canonical_state_change_with_inclusion_hashes(update, inclusion_hashes);
+    }
+
     fn update_accounts(&self, accounts: Vec<ChangedAccount>) {
         self.pool.update_accounts(accounts);
     }
@@ -905,6 +922,10 @@ where
 
     fn cleanup_blobs(&self) {
         self.pool.cleanup_blobs()
+    }
+
+    fn prune_sender_ids(&self) {
+        self.pool.prune_sender_ids()
     }
 }
 

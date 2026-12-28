@@ -607,6 +607,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> DownloadCo
             downloads,
             target_dir,
             static_files_dir.as_deref(),
+            self.resumable,
             self.download_concurrency.max(1),
             cancel_token,
             self.retry_backoff,
@@ -2401,8 +2402,11 @@ mod tests {
         let archive_config = "[prune.segments]\n";
         fs::write(&config_path, archive_config)?;
 
-        restore_snapshot(&source, &target, SNAPSHOT_TIP, &["--minimal"]).await?;
+        restore_snapshot(&source, &target, SNAPSHOT_TIP, &["--minimal", "--resumable=false"])
+            .await?;
 
+        // `--resumable=false` streams the archives, so it does not create the download cache.
+        assert!(!target.path().join(".download-cache").exists());
         assert_eq!(fs::read_to_string(config_path)?, archive_config);
         let db = snapshot_db(&target)?;
         let tx = db.tx()?;
@@ -2425,5 +2429,23 @@ mod tests {
     pub(super) fn set_layout(tx: &impl DbTxMut, settings: impl serde::Serialize) {
         let bytes = serde_json::to_vec(&settings).unwrap();
         tx.put::<tables::Metadata>(keys::STORAGE_SETTINGS.to_owned(), bytes).unwrap();
+    }
+
+    #[reth_concurrency::test]
+    async fn restore_ranges_from_repackaged_transactions() -> Result<()> {
+        let source = source_with_transactions()?;
+        let retained = tempdir()?;
+        restore_snapshot(&source, &retained, 24, &["--with-txs-since=13", "--db.growth-step=4MB"])
+            .await?;
+        for flag in ["--with-txs-since=21", "--with-txs-distance=1"] {
+            let target = tempdir()?;
+            restore_snapshot(&retained, &target, 24, &[flag]).await?;
+            let files = target.path().join("static_files");
+            assert!(!files.join("static_file_transactions_10_19").exists(), "{flag}");
+            assert!(files.join("static_file_transactions_20_29").exists(), "{flag}");
+            let checkpoint = bodies_checkpoint(&target)?.unwrap();
+            assert_eq!((checkpoint.block_number, checkpoint.tx_number), (Some(19), Some(19)));
+        }
+        Ok(())
     }
 }

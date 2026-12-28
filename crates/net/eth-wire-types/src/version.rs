@@ -48,10 +48,10 @@ pub enum EthVersion {
 }
 
 impl EthVersion {
-    /// The latest known eth version
+    /// The latest eth version advertised by default. eth/72 is opt-in.
     pub const LATEST: Self = Self::Eth71;
 
-    /// All known eth versions
+    /// The eth versions advertised by default, newest first. eth/72 is opt-in.
     pub const ALL_VERSIONS: &'static [Self] =
         &[Self::Eth71, Self::Eth70, Self::Eth69, Self::Eth68, Self::Eth67, Self::Eth66];
 

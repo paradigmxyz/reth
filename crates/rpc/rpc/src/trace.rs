@@ -102,6 +102,7 @@ where
         &self,
         trace_request: TraceCallRequest<RpcTxReq<Eth::NetworkTypes>>,
     ) -> Result<TraceResults, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         let at = trace_request.block_id.unwrap_or_default();
         let config = TracingInspectorConfig::from_parity_config(&trace_request.trace_types);
         let overrides =
@@ -109,6 +110,7 @@ where
         let this = self.clone();
         self.eth_api()
             .spawn_with_call_at(trace_request.call, at, overrides, move |db, evm_env, tx_env| {
+                let _permit = permit;
                 let inspector = this.eth_api().tracing_inspector(config);
                 let (inspector, res) =
                     this.eth_api().inspect(&mut *db, evm_env, &tx_env, inspector)?;
@@ -129,6 +131,7 @@ where
         trace_types: HashSet<TraceType>,
         block_id: Option<BlockId>,
     ) -> Result<TraceResults, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         let tx = self
             .eth_api()
             .recover_raw_pooled_transaction(&tx)?
@@ -155,6 +158,7 @@ where
                 config,
                 at,
                 move |inspector, res, mut db| {
+                    let _permit = permit;
                     inspector
                         .into_parity_builder()
                         .into_trace_results_with_state(&res, &trace_types, &mut db)
@@ -174,6 +178,7 @@ where
         block_id: Option<BlockId>,
         overrides: EvmOverrides,
     ) -> Result<Vec<TraceResults>, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         let mut budget = CallManyBudget::new(calls.len(), self.eth_api().call_gas_limit())?;
         let at = block_id.unwrap_or_default();
         let (evm_env, at) = self.eth_api().evm_env_at(at).await?;
@@ -181,6 +186,7 @@ where
         // execute all transactions on top of each other and record the traces
         self.eth_api()
             .spawn_with_state_at_block(at, move |eth_api, mut db| {
+                let _permit = permit;
                 let mut evm_env = evm_env;
                 // The calls share one trace byte budget, since they share one response.
                 let trace_budget = RequestTraceBudget::new(eth_api.trace_limits());
@@ -238,9 +244,11 @@ where
         hash: B256,
         trace_types: HashSet<TraceType>,
     ) -> Result<Option<TraceResultsWithTransactionHash>, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         let config = TracingInspectorConfig::from_parity_config(&trace_types);
         self.eth_api()
             .spawn_trace_transaction_in_block(hash, config, move |_, inspector, res, mut db| {
+                let _permit = permit;
                 let trace_res = inspector
                     .into_parity_builder()
                     .into_trace_results_with_state(&res, &trace_types, &mut db)
@@ -261,11 +269,13 @@ where
         hash: B256,
         indices: Vec<usize>,
     ) -> Result<Option<LocalizedTransactionTrace>, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         self.eth_api()
             .spawn_trace_transaction_in_block(
                 hash,
                 TracingInspectorConfig::default_parity(),
                 move |tx_info, inspector, _, _| {
+                    let _permit = permit;
                     Ok(inspector
                         .into_parity_builder()
                         .into_localized_transaction_traces_iter(tx_info)
@@ -305,11 +315,13 @@ where
         &self,
         hash: B256,
     ) -> Result<Option<Vec<LocalizedTransactionTrace>>, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         self.eth_api()
             .spawn_trace_transaction_in_block(
                 hash,
                 TracingInspectorConfig::default_parity(),
                 move |tx_info, inspector, _, _| {
+                    let _permit = permit;
                     let traces =
                         inspector.into_parity_builder().into_localized_transaction_traces(tx_info);
                     Ok(traces)
@@ -324,11 +336,13 @@ where
         &self,
         tx_hash: B256,
     ) -> Result<Option<TransactionOpcodeGas>, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         self.eth_api()
             .spawn_trace_transaction_in_block_with_inspector(
                 tx_hash,
                 OpcodeGasInspector::default(),
                 move |_tx_info, inspector, _res, _| {
+                    let _permit = permit;
                     let trace = TransactionOpcodeGas {
                         transaction_hash: tx_hash,
                         opcode_gas: inspector.opcode_gas_iter().collect(),
@@ -573,6 +587,7 @@ where
         &self,
         block_id: BlockId,
     ) -> Result<Option<Vec<LocalizedTransactionTrace>>, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         let Some(block) = self.eth_api().recovered_block(block_id).await? else {
             return Err(EthApiError::HeaderNotFound(block_id).into());
         };
@@ -583,7 +598,8 @@ where
                 block_id,
                 Some(block.clone()),
                 TracingInspectorConfig::default_parity(),
-                |tx_info, ctx| {
+                move |tx_info, ctx| {
+                    let _permit = &permit;
                     let traces = ctx
                         .take_inspector()
                         .into_parity_builder()
@@ -614,6 +630,7 @@ where
         block_id: BlockId,
         trace_types: HashSet<TraceType>,
     ) -> Result<Option<Vec<TraceResultsWithTransactionHash>>, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         let Some(block) = self.eth_api().recovered_block(block_id).await? else {
             return Err(EthApiError::HeaderNotFound(block_id).into());
         };
@@ -624,6 +641,7 @@ where
                 Some(block),
                 TracingInspectorConfig::from_parity_config(&trace_types),
                 move |tx_info, ctx| {
+                    let _permit = &permit;
                     let full_trace = ctx
                         .inspector
                         .into_parity_builder()
@@ -648,6 +666,7 @@ where
         &self,
         block_id: BlockId,
     ) -> Result<Option<BlockOpcodeGas>, Eth::Error> {
+        let permit = self.acquire_trace_permit().await;
         let Some(block) = self.eth_api().recovered_block(block_id).await? else {
             return Err(EthApiError::HeaderNotFound(block_id).into());
         };
@@ -659,6 +678,7 @@ where
                 Some(block.clone()),
                 OpcodeGasInspector::default,
                 move |tx_info, ctx| {
+                    let _permit = &permit;
                     let trace = TransactionOpcodeGas {
                         transaction_hash: tx_info.hash.expect("tx hash is set"),
                         opcode_gas: ctx.inspector.opcode_gas_iter().collect(),
@@ -762,7 +782,6 @@ where
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<TraceResults> {
-        let _permit = self.acquire_trace_permit().await;
         let request =
             TraceCallRequest { call, trace_types, block_id, state_overrides, block_overrides };
         Self::trace_call(self, request).await.map_err(Into::into)
@@ -776,7 +795,6 @@ where
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<Vec<TraceResults>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::trace_call_many(
             self,
             calls.0,
@@ -794,7 +812,6 @@ where
         trace_types: HashSet<TraceType>,
         block_id: Option<BlockId>,
     ) -> RpcResult<TraceResults> {
-        let _permit = self.acquire_trace_permit().await;
         Self::trace_raw_transaction(self, data, trace_types, block_id).await.map_err(Into::into)
     }
 
@@ -804,7 +821,6 @@ where
         block_id: BlockId,
         trace_types: HashSet<TraceType>,
     ) -> RpcResult<Option<Vec<TraceResultsWithTransactionHash>>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::replay_block_transactions(self, block_id, trace_types).await.map_err(Into::into)
     }
 
@@ -814,7 +830,6 @@ where
         transaction: B256,
         trace_types: HashSet<TraceType>,
     ) -> RpcResult<Option<TraceResultsWithTransactionHash>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::replay_transaction(self, transaction, trace_types).await.map_err(Into::into)
     }
 
@@ -823,7 +838,6 @@ where
         &self,
         block_id: BlockId,
     ) -> RpcResult<Option<Vec<LocalizedTransactionTrace>>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::trace_block(self, block_id).await.map_err(Into::into)
     }
 
@@ -843,7 +857,6 @@ where
         hash: B256,
         indices: Vec<TraceAddressIndex>,
     ) -> RpcResult<Option<LocalizedTransactionTrace>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::trace_get(self, hash, indices.into_iter().map(Into::into).collect())
             .await
             .map_err(Into::into)
@@ -854,7 +867,6 @@ where
         &self,
         hash: B256,
     ) -> RpcResult<Option<Vec<LocalizedTransactionTrace>>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::trace_transaction(self, hash).await.map_err(Into::into)
     }
 
@@ -863,13 +875,11 @@ where
         &self,
         tx_hash: B256,
     ) -> RpcResult<Option<TransactionOpcodeGas>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::trace_transaction_opcode_gas(self, tx_hash).await.map_err(Into::into)
     }
 
     /// Handler for `trace_blockOpcodeGas`
     async fn trace_block_opcode_gas(&self, block_id: BlockId) -> RpcResult<Option<BlockOpcodeGas>> {
-        let _permit = self.acquire_trace_permit().await;
         Self::trace_block_opcode_gas(self, block_id).await.map_err(Into::into)
     }
 }
@@ -948,6 +958,7 @@ mod tests {
     use reth_rpc_eth_types::{cache::cache_new_blocks_task, GasCap};
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::testing_pool;
+    use std::time::Duration;
 
     #[reth_concurrency::test]
     async fn trace_call_many_defaults_to_latest() {
@@ -1789,5 +1800,53 @@ mod tests {
         );
         trace(gas_limit).await.unwrap();
         trace(0).await.unwrap();
+    }
+
+    /// `trace_call` moves its tracing permit into the blocking task that executes the call, so
+    /// dropping the request does not free the permit while that task still runs.
+    #[reth_concurrency::test]
+    async fn trace_call_permit_stays_with_blocking_task() {
+        let provider = MockEthProvider::default();
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let guard = BlockingTaskGuard::new(1);
+        let api = TraceApi::new(eth_api, guard.clone(), EthConfig::default());
+
+        // The blocking task resolves the call's state itself, so the paused lookup shows that it
+        // started and stalls it there.
+        let (started, resume) = provider.pause_next_state_lookup();
+        let mut request = Box::pin(TraceApiServer::trace_call(
+            &api,
+            TransactionRequest::default().to(Address::with_last_byte(0x42)),
+            HashSet::from_iter([TraceType::Trace]),
+            None,
+            None,
+            None,
+        ));
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
+            reth_concurrency::_async::select! {
+                _ = &mut request => panic!("request finished before its blocking task paused"),
+                _ = started => {}
+            }
+        })
+        .await
+        .unwrap();
+        drop(request);
+        assert!(guard.clone().acquire_owned().now_or_never().is_none());
+
+        resume.send(()).unwrap();
+        // Completes once the call has exited and released its permit.
+        let permit =
+            reth_concurrency::_async::time::timeout(Duration::from_secs(5), guard.acquire_owned())
+                .await
+                .unwrap();
+        drop(permit.unwrap());
     }
 }

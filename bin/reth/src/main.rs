@@ -18,6 +18,10 @@ use reth_node_ethereum::{snap::EthereumBackfill, EthereumNode};
 use tracing::info;
 
 fn main() {
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        unsafe { std::env::set_var("RUST_MIN_STACK", "8388608") };
+    }
+
     reth_concurrency::Runtime::new().run(run);
 }
 

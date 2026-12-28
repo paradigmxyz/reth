@@ -42,6 +42,7 @@ use reth_rpc_eth_types::{
 use reth_storage_api::{BlockIdReader, ProviderTx, StateProvider};
 use reth_tasks::cancel::is_cancelled;
 use std::fmt;
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, trace};
 
 /// Result type for `eth_simulateV1` RPC method.
@@ -68,11 +69,30 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     /// `eth_simulateV1` executes an arbitrary number of transactions on top of the requested state.
     /// The transactions are packed into individual blocks. Overrides can be provided.
     ///
+    /// Holds a tracing permit until the simulation ends, so a caller that already holds one must
+    /// use [`simulate_v1_with_permit`](Self::simulate_v1_with_permit) instead.
+    ///
     /// See also: <https://github.com/ethereum/go-ethereum/pull/27720>
     fn simulate_v1(
         &self,
         payload: SimulatePayload<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>>,
         block: Option<BlockId>,
+    ) -> impl Future<Output = SimulatedBlocksResult<Self::NetworkTypes, Self::Error>> + Send {
+        async move {
+            let permit =
+                self.acquire_owned_tracing().await.map_err(|_| EthApiError::InternalEthError)?;
+            self.simulate_v1_with_permit(payload, block, permit).await
+        }
+    }
+
+    /// Like [`simulate_v1`](Self::simulate_v1), with a tracing permit the caller already holds.
+    ///
+    /// The permit moves into the blocking task and is released when the simulation finishes.
+    fn simulate_v1_with_permit(
+        &self,
+        payload: SimulatePayload<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>>,
+        block: Option<BlockId>,
+        tracing_permit: OwnedSemaphorePermit,
     ) -> impl Future<Output = SimulatedBlocksResult<Self::NetworkTypes, Self::Error>> + Send {
         async move {
             if payload.block_state_calls.len() > self.max_simulate_blocks() as usize {
@@ -92,6 +112,8 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 return Err(EthApiError::InvalidParams(String::from("calls are empty.")).into())
             }
 
+            // Both permits move into the blocking task, so a dropped request does not release
+            // them while the simulation still runs.
             let permit = self
                 .acquire_owned_blocking_io()
                 .await
@@ -109,6 +131,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
             self.spawn_with_state_at_block(state_at, move |this, db| {
                 let _permit = permit;
+                let _tracing_permit = tracing_permit;
                 let state_provider = db.db.into_inner().into_inner().0;
                 let mut db = CacheDB::new(evm2::evm::Db::new(StateProviderDatabase::new(
                     (&state_provider).into_evm_state_provider(),
@@ -525,28 +548,18 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 // would only add access list cost.
                 let inspector = AccessListInspector::new(initial)
                     .with_excluded_from_tx(tx_env.inner(), chain_id);
-                let (inspector, result) = evm
+                let (inspector, _) = evm
                     .transact_with_inspector(&tx_env, inspector)
                     .map_err(Self::Error::from_evm_err)?;
                 let access_list = inspector.into_access_list();
-                let gas_used = result.result.tx_gas_used();
-                if let Err(err) =
-                    Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result.result)
-                {
-                    return Ok(AccessListResult {
-                        access_list,
-                        gas_used: U256::from(gas_used),
-                        error: Some(err.to_string()),
-                    });
-                }
 
                 if is_cancelled() {
                     return Err(EthApiError::InternalEthError.into())
                 }
 
+                // The generated list can change gas used on revert or turn an out-of-gas
+                // failure into success. Report both gas and error from the execution with it.
                 tx_env.inner_mut().set_access_list(access_list.clone());
-
-                // Transact again to get the exact gas used with the returned access list.
                 let result = evm.transact_result(&tx_env).map_err(Self::Error::from_evm_err)?;
                 let gas_used = result.tx_gas_used();
                 let error = Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result)
@@ -899,6 +912,9 @@ pub trait Call:
     /// the block's receipts and state. The executor does not apply the block's pre-execution
     /// changes: callers apply them to `db` first or position `db` with the block's BAL, see
     /// [`attach_bal_before_tx`].
+    ///
+    /// The block may hold no senders, as for a caller-supplied block in `debug_traceBlock`, so
+    /// overrides should read `block.sealed_block()`.
     fn block_executor<'a>(
         &'a self,
         block: &'a RecoveredBlock<BlockTy<Self::Primitives>>,

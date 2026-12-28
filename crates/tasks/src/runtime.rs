@@ -8,7 +8,7 @@
 
 use crate::{
     metrics::{IncCounterOnDrop, TaskExecutorMetrics},
-    shutdown::{GracefulShutdown, GracefulShutdownGuard, Shutdown},
+    shutdown::{signal, GracefulShutdown, GracefulShutdownGuard, Shutdown, Signal},
     wait_for_shutdown_progress,
     worker_map::WorkerMap,
     PanickedTaskError, TaskEvent, TaskManager,
@@ -23,7 +23,7 @@ use reth_concurrency::{
         task::JoinHandle,
     },
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         parking_lot, thread,
         time::{Duration, Instant},
         Mutex,
@@ -304,6 +304,12 @@ struct RuntimeInner {
     handle: Handle,
     /// Receiver of the shutdown signal.
     on_shutdown: Shutdown,
+    /// Fires when the command is asked to stop, before the shutdown signal.
+    on_shutdown_request: Shutdown,
+    /// Sender of [`RuntimeInner::on_shutdown_request`], taken when it fires.
+    shutdown_request: Mutex<Option<Signal>>,
+    /// Whether [`Runtime::on_shutdown_request`] was called, so the command acts on the request.
+    shutdown_request_awaited: AtomicBool,
     /// Sender half for sending task events to the [`TaskManager`].
     task_events_tx: UnboundedSender<TaskEvent>,
     /// Task executor metrics.
@@ -529,6 +535,24 @@ impl Runtime {
     /// Returns the receiver of the shutdown signal.
     pub fn on_shutdown_signal(&self) -> &Shutdown {
         &self.0.on_shutdown
+    }
+
+    /// Returns a future that resolves once [`Runtime::request_shutdown`] is called.
+    ///
+    /// The request comes before the shutdown signal, so the command can stop components that
+    /// depend on spawned tasks while those tasks still run.
+    pub fn on_shutdown_request(&self) -> Shutdown {
+        self.0.shutdown_request_awaited.store(true, Ordering::Relaxed);
+        self.0.on_shutdown_request.clone()
+    }
+
+    /// Asks the command to stop, ahead of the shutdown signal, and returns whether it listens for
+    /// the request through [`Runtime::on_shutdown_request`].
+    pub fn request_shutdown(&self) -> bool {
+        if let Some(request) = self.0.shutdown_request.lock().unwrap().take() {
+            request.fire();
+        }
+        self.0.shutdown_request_awaited.load(Ordering::Relaxed)
     }
 
     /// Spawns a future on the tokio runtime depending on the [`TaskKind`].
@@ -1204,10 +1228,14 @@ impl RuntimeBuilder {
 
         let tokio_runtime = Mutex::new(owned_runtime);
         let task_manager_handle = Mutex::new(Some(task_manager_handle));
+        let (shutdown_request, on_shutdown_request) = signal();
         let inner = RuntimeInner {
             tokio_runtime,
             handle,
             on_shutdown,
+            on_shutdown_request,
+            shutdown_request: Mutex::new(Some(shutdown_request)),
+            shutdown_request_awaited: AtomicBool::new(false),
             task_events_tx,
             metrics: Default::default(),
             graceful_tasks,

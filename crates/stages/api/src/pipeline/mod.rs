@@ -326,7 +326,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 }
                 ControlFlow::Continue { block_number } => self.progress.update(block_number),
                 ControlFlow::Unwind { target, bad_block } => {
-                    self.unwind(target, Some(bad_block.block.number))?;
+                    self.unwind(target, bad_block.as_ref().map(|block| block.block.number))?;
                     return Ok(ControlFlow::Unwind { target, bad_block })
                 }
             }
@@ -737,7 +737,8 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 .max(self.provider_factory.static_file_provider().genesis_block_number());
 
             self.last_detached_head_unwind_target = self.provider_factory.block_hash(unwind_to)?;
-            Ok(Some(ControlFlow::Unwind { target: unwind_to, bad_block: local_head }))
+            // A head that does not attach shows a fork, not an invalid local head.
+            Ok(Some(ControlFlow::Unwind { target: unwind_to, bad_block: None }))
         } else if let StageError::Block { block, error } = err {
             match error {
                 BlockErrorKind::Validation(validation_error) => {
@@ -780,7 +781,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             // otherwise, we restart the execution loop from the beginning.
             Ok(Some(ControlFlow::Unwind {
                 target: prev_checkpoint.unwrap_or_default().block_number,
-                bad_block: block,
+                bad_block: Some(block),
             }))
         } else if let StageError::MissingStaticFileData { block, segment } = err {
             error!(
@@ -793,7 +794,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
             Ok(Some(ControlFlow::Unwind {
                 target: block.block.number.saturating_sub(1),
-                bad_block: block,
+                bad_block: Some(block),
             }))
         } else if err.is_fatal() {
             error!(target: "sync::pipeline", stage = %stage_id, "Stage encountered a fatal error: {err}");
@@ -1455,10 +1456,7 @@ mod tests {
 
             let flow = pipeline.on_stage_error(StageId::Headers, None, error).unwrap();
 
-            assert_eq!(
-                flow,
-                Some(ControlFlow::Unwind { target: genesis, bad_block: block(genesis + 1) })
-            );
+            assert_eq!(flow, Some(ControlFlow::Unwind { target: genesis, bad_block: None }));
         }
     }
 

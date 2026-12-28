@@ -21,9 +21,7 @@ use reth_consensus::{Consensus, ConsensusError, HeaderValidator};
 use reth_db_common::init::{insert_genesis_hashes, insert_genesis_history, insert_genesis_state};
 use reth_ethereum_consensus::{validate_block_post_execution, EthBeaconConsensus};
 use reth_ethereum_primitives::Block;
-use reth_evm::{
-    database::StateProviderDatabase, execute::BlockExecutor, BlockExecutorFor, ConfigureEvm,
-};
+use reth_evm::{database::StateProviderDatabase, execute::BlockExecutor, ConfigureEvm};
 use reth_evm_ethereum::EthEvmConfig;
 use reth_primitives_traits::{
     GotExpected, ParallelBridgeBuffered, RecoveredBlock, SealedBlock, SealedHeader,
@@ -127,8 +125,9 @@ pub struct BlockTestOptions {
     /// `--engine.disable-bal-parallel-execution`. Block import always runs the sequential
     /// executor, so this only changes the reported reason.
     pub bal_sequential: bool,
-    /// Whether blocks execute without the access list the fixture delivers, as a block received
-    /// without its list does.
+    /// Whether the access list the fixture delivers is ignored, as for a block received without
+    /// its list. Blocks always execute without the list, so this skips its checks and changes
+    /// the reported reason.
     pub bal_withhold: bool,
 }
 
@@ -305,13 +304,15 @@ fn run_case(
             // header commits to one.
             let delivered =
                 fixture_block.access_list().filter(|_| block.block_access_list_hash.is_some());
-            let access_list = delivered
+            // Block import checks the list but executes without it. An attached list takes read
+            // precedence over committed state, so a system call after the withdrawals would read
+            // balances from before them.
+            let matched = delivered
                 .filter(|_| !options.bal_withhold)
                 .map(|access_list| check_delivered_access_list(block, access_list))
                 .transpose()
                 .map_err(|err| Error::block_failed(block_number, err))?
-                .flatten();
-            let attached = access_list.is_some();
+                .unwrap_or(false);
 
             let state_provider = provider.latest();
             let state_db = StateProviderDatabase((&state_provider).into_evm_state_provider());
@@ -321,15 +322,7 @@ fn run_case(
             if block.block_access_list_hash.is_some() {
                 executor.enable_block_access_list_builder();
             }
-            if let Some(access_list) = access_list {
-                let access_list =
-                    <BlockExecutorFor<'_, EthEvmConfig> as BlockExecutor>::convert_block_access_list(
-                        &access_list.into(),
-                    )
-                    .map_err(|err| Error::block_failed(block_number, err))?;
-                executor.set_block_access_list(Arc::new(access_list));
-            }
-            report_execution_path(block, delivered.is_some(), attached, options);
+            report_execution_path(block, delivered.is_some(), matched, options);
             executor
                 .apply_pre_execution_changes()
                 .map_err(|err| Error::block_execution_failed(block_number, err))?;
@@ -459,21 +452,21 @@ fn rejection(case: &BlockchainTest, block_number: u64, error: String) -> Rejecti
 
 /// Checks the access list delivered beside a block the way reth's sync checks one downloaded with
 /// it. A list whose RLP, in the order delivered, does not hash to the header's commitment, or that
-/// does not decode, is dropped (`Ok(None)`) and the block is judged on its header alone. A matching
-/// list is committed to by the header, so it must also fit the block's gas limit.
+/// does not decode, is dropped (`Ok(false)`) and the block is judged on its header alone. A
+/// matching list is committed to by the header, so it must also fit the block's gas limit before
+/// returning `Ok(true)`.
 fn check_delivered_access_list(
     block: &RecoveredBlock<Block>,
     access_list: &serde_json::Value,
-) -> Result<Option<Bal>, ConsensusError> {
+) -> Result<bool, ConsensusError> {
     if let Some(expected) = block.block_access_list_hash &&
         let Ok(access_list) = serde_json::from_value::<BlockAccessList>(access_list.clone()) &&
         RawBal::new(alloy_rlp::encode(&access_list).into()).ensure_hash(expected).is_ok()
     {
-        let access_list = Bal::from(access_list);
-        access_list.validate_gas_limit(block.gas_limit)?;
-        return Ok(Some(access_list))
+        Bal::from(access_list).validate_gas_limit(block.gas_limit)?;
+        return Ok(true)
     }
-    Ok(None)
+    Ok(false)
 }
 
 /// Reports which executor runs the block on the engine's execution-path tracing target. Block
@@ -482,10 +475,10 @@ fn check_delivered_access_list(
 fn report_execution_path(
     block: &RecoveredBlock<Block>,
     delivered: bool,
-    attached: bool,
+    matched: bool,
     options: BlockTestOptions,
 ) {
-    let reason = execution_path_reason(delivered, attached, options);
+    let reason = execution_path_reason(delivered, matched, options);
     debug!(
         target: "engine::tree::bal_execution_path",
         block = block.number,
@@ -501,14 +494,14 @@ fn report_execution_path(
 /// before `disabled`.
 const fn execution_path_reason(
     delivered: bool,
-    attached: bool,
+    matched: bool,
     options: BlockTestOptions,
 ) -> &'static str {
     if !delivered {
         "no-access-list"
     } else if options.bal_withhold {
         "withheld"
-    } else if !attached {
+    } else if !matched {
         "bad-access-list"
     } else if options.bal_sequential {
         "disabled"
@@ -680,6 +673,7 @@ fn create_test_provider_factory(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::Bloom;
     use serde_json::json;
 
     /// A block with the given gas limit whose header commits to `access_list`.
@@ -711,15 +705,15 @@ mod tests {
     #[test]
     fn delivered_access_list_is_dropped_unless_it_matches() {
         let block = block_committing_to(&access_list("0x1"), 30_000_000);
-        assert!(check_delivered_access_list(&block, &access_list("0x1")).unwrap().is_some());
-        assert!(check_delivered_access_list(&block, &access_list("0x2")).unwrap().is_none());
+        assert!(check_delivered_access_list(&block, &access_list("0x1")).unwrap());
+        assert!(!check_delivered_access_list(&block, &access_list("0x2")).unwrap());
         let undecodable = json!({"address": "0x01"});
-        assert!(check_delivered_access_list(&block, &undecodable).unwrap().is_none());
+        assert!(!check_delivered_access_list(&block, &undecodable).unwrap());
 
         // A matching list is committed to by the header, so it still fails the gas limit.
         let block = block_committing_to(&access_list("0x1"), 1);
         assert!(check_delivered_access_list(&block, &access_list("0x1")).is_err());
-        assert!(check_delivered_access_list(&block, &access_list("0x2")).unwrap().is_none());
+        assert!(!check_delivered_access_list(&block, &access_list("0x2")).unwrap());
     }
 
     /// The list is hashed in the order delivered, so the same entries in another order are dropped.
@@ -738,8 +732,8 @@ mod tests {
         let first = account("0x0000000000000000000000000000000000000001");
         let second = account("0x0000000000000000000000000000000000000002");
         let block = block_committing_to(&json!([first, second]), 30_000_000);
-        assert!(check_delivered_access_list(&block, &json!([first, second])).unwrap().is_some());
-        assert!(check_delivered_access_list(&block, &json!([second, first])).unwrap().is_none());
+        assert!(check_delivered_access_list(&block, &json!([first, second])).unwrap());
+        assert!(!check_delivered_access_list(&block, &json!([second, first])).unwrap());
     }
 
     #[test]
@@ -756,5 +750,222 @@ mod tests {
         assert_eq!(execution_path_reason(true, false, default), "bad-access-list");
         assert_eq!(execution_path_reason(true, true, disabled), "disabled");
         assert_eq!(execution_path_reason(true, true, default), "block-import");
+    }
+
+    /// A block where a transaction and a withdrawal both pay the EIP-7002 contract, whose system
+    /// call then increments a slot at the withdrawal's block access index. The other request
+    /// contracts only return. Filled with the execution specs.
+    fn system_call_case() -> BlockchainTest {
+        let request_contract =
+            |code: &str| json!({"balance": "0x0", "nonce": "0x0", "code": code, "storage": {}});
+        let untouched = |address: &str| {
+            json!({
+                "address": address,
+                "nonceChanges": [],
+                "balanceChanges": [],
+                "codeChanges": [],
+                "storageChanges": [],
+                "storageReads": []
+            })
+        };
+        serde_json::from_value::<BlockchainTest>(json!({
+            "network": "Amsterdam",
+            "genesisBlockHeader": {
+                "parentHash": B256::ZERO,
+                "uncleHash": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                "coinbase": "0x0000000000000000000000000000000000000000",
+                "stateRoot": "0x65329208c647a84c5118e6b45cc656ad61a93ab9d12656b13709ee129cce9353",
+                "transactionsTrie": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                "receiptTrie": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                "bloom": Bloom::ZERO,
+                "difficulty": "0x0",
+                "number": "0x0",
+                "gasLimit": "0x01c9c380",
+                "gasUsed": "0x0",
+                "timestamp": "0x0",
+                "extraData": "0x00",
+                "mixHash": B256::ZERO,
+                "nonce": "0x0000000000000000",
+                "baseFeePerGas": "0x07",
+                "withdrawalsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                "blobGasUsed": "0x0",
+                "excessBlobGas": "0x0",
+                "parentBeaconBlockRoot": B256::ZERO,
+                "requestsHash": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "blockAccessListHash": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                "slotNumber": "0x0",
+                "hash": "0xb343b406aef752a8da4840d2f3d8990c7416796e47fd07195bf6e6a0e2d8c9f4"
+            },
+            "pre": {
+                "0xaf1435509aa6ab5afa7f8939d2c006373ea0253d": {
+                    "balance": "0x0de0b6b3a7640000",
+                    "nonce": "0x0",
+                    "code": "0x",
+                    "storage": {}
+                },
+                "0x00000961ef480eb55e80d19ad83579a64c007002": request_contract("0x5f546001015f555f5ff3"),
+                "0x0000bbddc7ce488642fb579f8b00f3a590007251": request_contract("0x5f5ff3"),
+                "0x0000bff46984e3725691fa540a8c7589300d8282": request_contract("0x5f5ff3"),
+                "0x000064d678505ad48f8ccb093bc65613800e8282": request_contract("0x5f5ff3")
+            },
+            "blocks": [{
+                "rlp": concat!(
+                    "0xf90309f9027ca0b343b406aef752a8da4840d2f3d8990c7416796e47fd07195bf6e6a0e2d8c9f4",
+                    "a01dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347942adc25665018",
+                    "aa1fe0e6bc666dac8fc2697ff9baa000673698dfa6e4729417c577029f18ce7cffb4c5332dfd8ec6",
+                    "5e3ab07a3d5eb1a0b2ba4072bca66ebe5e5696ada807fcdeee58d80737acf42d80013c115178df81",
+                    "a06173b6e1b2b2607b1b912827c32882efa12efef693a21f73c276ef0aecf62657b9010000000000",
+                    "04000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "00000000000000000000000000000000000000000000000000000000000000080000000000000000",
+                    "00000000000000000000000000000000000000002000000002000000000000000000000000000010",
+                    "00000000000000000000000000000000000001000000000000000000010000080000000000000000",
+                    "00000000000000000000000000000000000000000000200000000000000000020000000000080000",
+                    "00000000000000000000000000000000000000400000000000000000000000000000000000000000",
+                    "00000000000000000000000080018401c9c38083017e800c80a00000000000000000000000000000",
+                    "00000000000000000000000000000000000088000000000000000007a0005cfdc1ef1519c1a74d32",
+                    "c2be97c44dfb94cfa68acddbfe9b22e524cd1da4538080a000000000000000000000000000000000",
+                    "00000000000000000000000000000000a0e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b93",
+                    "4ca495991b7852b855a0384b9a3725c3add3d9905957a3a613bb17adeda3d9f0f4f1020c56f5702f",
+                    "bfb380f86db86b02f8680180808502540be400830f42409400000961ef480eb55e80d19ad83579a6",
+                    "4c0070020180c001a0d46ee2269d9f5f5daafa1b82d815b21e3876d02b9128048cb7d70cb8e7123c",
+                    "04a021042584ab20a0ffa76588a410b0dcd0047de05285ff6410329f172dc7f446bbc0d9d8808094",
+                    "00000961ef480eb55e80d19ad83579a64c00700201",
+                ),
+                "blockAccessList": [
+                    {
+                        "address": "0x00000961ef480eb55e80d19ad83579a64c007002",
+                        "nonceChanges": [],
+                        "balanceChanges": [
+                            {"blockAccessIndex": "0x1", "postBalance": "0x1"},
+                            {"blockAccessIndex": "0x2", "postBalance": "0x3b9aca01"}
+                        ],
+                        "codeChanges": [],
+                        "storageChanges": [{
+                            "slot": "0x0",
+                            "slotChanges": [
+                                {"blockAccessIndex": "0x1", "postValue": "0x1"},
+                                {"blockAccessIndex": "0x2", "postValue": "0x2"}
+                            ]
+                        }],
+                        "storageReads": []
+                    },
+                    untouched("0x000064d678505ad48f8ccb093bc65613800e8282"),
+                    untouched("0x0000bbddc7ce488642fb579f8b00f3a590007251"),
+                    untouched("0x0000bff46984e3725691fa540a8c7589300d8282"),
+                    untouched("0x0000f90827f1c53a10cb7a02335b175320002935"),
+                    untouched("0x000f3df6d732807ef1319fb7b8bb8522d0beac02"),
+                    untouched("0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba"),
+                    {
+                        "address": "0xaf1435509aa6ab5afa7f8939d2c006373ea0253d",
+                        "nonceChanges": [{"blockAccessIndex": "0x1", "postNonce": "0x1"}],
+                        "balanceChanges": [
+                            {"blockAccessIndex": "0x1", "postBalance": "0x0de0b6b3a755fe4d"}
+                        ],
+                        "codeChanges": [],
+                        "storageChanges": [],
+                        "storageReads": []
+                    }
+                ]
+            }],
+            "lastblockhash": "0x88410ca2db99755e166cca6f810cc21eab23a6712cf405d97085282f56a84304"
+        }))
+        .unwrap()
+    }
+
+    /// Delivers `access_list` with the case's block, commits the header to it and expects the
+    /// block to be rejected. Returns the hash of the list the block builds and of `access_list`.
+    fn deliver_instead(case: &mut BlockchainTest, access_list: serde_json::Value) -> (B256, B256) {
+        let fixture_block = &mut case.blocks[0];
+        let mut block = Block::decode(&mut fixture_block.rlp.as_ref()).unwrap();
+        let built = block.header.block_access_list_hash.unwrap();
+        let delivered =
+            Bal::from(serde_json::from_value::<BlockAccessList>(access_list.clone()).unwrap())
+                .compute_hash();
+        block.header.block_access_list_hash = Some(delivered);
+        fixture_block.rlp = alloy_rlp::encode(&block).into();
+        fixture_block.block_access_list = Some(access_list);
+        fixture_block.expect_exception = Some("BlockException.INVALID_BLOCK_ACCESS_LIST".into());
+        (built, delivered)
+    }
+
+    /// Runs `check_delivered_access_list` on the case's block and its delivered list.
+    fn check_delivered(case: &BlockchainTest) -> Result<bool, ConsensusError> {
+        let block = SealedBlock::<Block>::decode(&mut case.blocks[0].rlp.as_ref())
+            .unwrap()
+            .try_recover()
+            .unwrap();
+        check_delivered_access_list(&block, case.blocks[0].access_list().unwrap())
+    }
+
+    fn rejection_errors(case: &BlockchainTest, options: BlockTestOptions) -> Vec<String> {
+        let mut rejections = Vec::new();
+        run_case("test", case, options, &mut B256::default(), &mut rejections).unwrap();
+        rejections.into_iter().map(|rejection| rejection.error).collect()
+    }
+
+    #[test]
+    fn delivered_access_list_does_not_change_execution() {
+        let case = system_call_case();
+        // The delivered list must match the header, or the block runs without it either way.
+        assert!(check_delivered(&case).unwrap());
+
+        for options in [
+            BlockTestOptions::default(),
+            BlockTestOptions { bal_withhold: true, ..Default::default() },
+        ] {
+            let mut last_block_hash = B256::ZERO;
+            run_case("test", &case, options, &mut last_block_hash, &mut Vec::new()).unwrap();
+            assert_eq!(last_block_hash, case.lastblockhash);
+        }
+    }
+
+    /// A matching list that leaves out accounts the block reads is never read from, so the block
+    /// fails on the hash of the list it builds, as when the list is withheld.
+    #[test]
+    fn incomplete_access_list_is_not_read() {
+        let mut case = system_call_case();
+        let mut access_list = case.blocks[0].block_access_list.clone().unwrap();
+        // The EIP-4788 call before the transactions reads its contract, and the transaction pays
+        // the coinbase.
+        access_list.as_array_mut().unwrap().retain(|account| {
+            !matches!(
+                account["address"].as_str(),
+                Some(
+                    "0x000f3df6d732807ef1319fb7b8bb8522d0beac02" |
+                        "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba"
+                )
+            )
+        });
+        let (built, delivered) = deliver_instead(&mut case, access_list);
+        assert!(check_delivered(&case).unwrap());
+        let mismatch =
+            format!("block access list hash mismatch: got {built}, expected {delivered}");
+
+        for options in [
+            BlockTestOptions::default(),
+            BlockTestOptions { bal_withhold: true, ..Default::default() },
+        ] {
+            assert_eq!(rejection_errors(&case, options), [mismatch.as_str()]);
+        }
+    }
+
+    /// A matching list must fit the block's gas limit, but a withheld one is never checked.
+    #[test]
+    fn matching_access_list_over_the_gas_limit_is_rejected_unless_withheld() {
+        let mut case = system_call_case();
+        let mut access_list = case.blocks[0].block_access_list.clone().unwrap();
+        // With the 8 accounts and 1 changed slot, one item more than 30M gas allows.
+        access_list[0]["storageReads"] = (1..=14_992u64).map(|slot| format!("{slot:#x}")).collect();
+        let (built, delivered) = deliver_instead(&mut case, access_list);
+
+        assert_eq!(
+            rejection_errors(&case, BlockTestOptions::default()),
+            ["block access list item cost exceeds gas limit: items=15001, max_items=15000, \
+                 gas_limit=30000000"]
+        );
+        assert_eq!(
+            rejection_errors(&case, BlockTestOptions { bal_withhold: true, ..Default::default() }),
+            [format!("block access list hash mismatch: got {built}, expected {delivered}")]
+        );
     }
 }

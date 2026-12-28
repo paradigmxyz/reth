@@ -2,7 +2,7 @@
 //!
 //! The default backend uses native threads, Crossbeam channels, and Rayon. With
 //! both `fuzz` and `--cfg dst`, run callers inside `Runtime::run`: stackful Shuttle tasks execute
-//! on one OS thread in fixed round-robin order. Only primitives from this crate may
+//! on one OS thread in round-robin order by default. Only primitives from this crate may
 //! block simulated tasks; native blocking or OS I/O is outside the simulation.
 
 #[cfg(not(feature = "std"))]
@@ -115,6 +115,32 @@ mod tests {
         any::Any,
         panic::{catch_unwind, AssertUnwindSafe},
     };
+
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn seeded_runtime_replays_thread_interleavings() {
+        let run = |seed| {
+            Runtime::with_seed(seed).run(|| {
+                let order = Mutex::new(Vec::new());
+                thread::scope(|scope| {
+                    for id in 0..4 {
+                        let order = &order;
+                        scope.spawn(move || {
+                            for _ in 0..8 {
+                                order.lock().unwrap().push(id);
+                                thread::yield_now();
+                            }
+                        });
+                    }
+                });
+                order.into_inner().unwrap()
+            })
+        };
+
+        let first = run(0);
+        assert_eq!(first, run(0));
+        assert_ne!(first, run(1));
+    }
 
     #[test]
     fn lazy_lock_initializes_once_for_racing_threads() {
@@ -236,6 +262,49 @@ mod tests {
         let selected: LazyLock<usize, _> = standard;
         let round_trip: std::sync::LazyLock<usize, _> = selected;
         assert_eq!(*std::sync::LazyLock::force(&round_trip), 42);
+    }
+
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn crash_after_steps_counts_dispatches() {
+        const OFFSET: &str = "RETH_TEST_CRASH_OFFSET";
+        if let Ok(offset) = std::env::var(OFFSET) {
+            Runtime::new().run(move || {
+                // Let the clock driver park so only this task can be dispatched.
+                time::sleep(time::Duration::from_millis(1));
+                std::thread_local! {
+                    static PROGRESS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+                }
+                Runtime::crash_after_steps(offset.parse().unwrap(), || {
+                    std::process::exit(PROGRESS.get())
+                });
+                for step in 1..=5 {
+                    PROGRESS.set(step);
+                    thread::yield_now();
+                }
+                panic!("crash callback did not run");
+            });
+            return;
+        }
+
+        for steps in [0, 3] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sync::tests::crash_after_steps_counts_dispatches"])
+                .env(OFFSET, steps.to_string())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(steps + 1));
+        }
+    }
+
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    #[should_panic(expected = "a crash is already scheduled")]
+    fn cannot_arm_two_crashes() {
+        Runtime::new().run(|| {
+            Runtime::crash_after_steps(1, || unreachable!());
+            Runtime::crash_after_steps(2, || unreachable!());
+        });
     }
 
     struct DropCounter(Arc<atomic::AtomicUsize>);

@@ -5,16 +5,48 @@ use super::deterministic;
 
 /// Runs a workload using the backend selected by the `fuzz` feature and `dst` cfg.
 ///
-/// Runtime construction exposes no scheduler configuration. Simulation runs one
-/// fixed round-robin execution. On exit, async tasks are cancelled and synchronous threads
+/// Simulation runs one execution, using round-robin scheduling by default.
+/// On exit, async tasks are cancelled and synchronous threads
 /// are drained before stopping the virtual clock.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Runtime;
+pub struct Runtime {
+    #[cfg(all(feature = "fuzz", dst))]
+    seed: Option<u64>,
+}
 
 impl Runtime {
     /// Creates an execution entry point.
     pub const fn new() -> Self {
-        Self
+        Self {
+            #[cfg(all(feature = "fuzz", dst))]
+            seed: None,
+        }
+    }
+
+    /// Schedules simulated threads and async tasks using a seeded random scheduler.
+    ///
+    /// Each run starts from the same seed so a deterministic workload can replay its
+    /// interleaving. Shuttle's `SHUTTLE_RANDOM_SEED` environment variable overrides `seed`.
+    #[cfg(all(feature = "fuzz", dst))]
+    pub const fn with_seed(seed: u64) -> Self {
+        Self { seed: Some(seed) }
+    }
+
+    /// Arms a one-shot crash in the current simulation, shared by all threads and async tasks.
+    ///
+    /// The scheduler allows `steps` more task dispatches, then calls `terminate` before the
+    /// next dispatch. Zero fires at the next scheduling point, not inside this call. The caller
+    /// can park to let background work proceed. If execution ends first, the callback is discarded.
+    ///
+    /// The callback runs inside the scheduler and must terminate the worker process without
+    /// unwinding or using simulated primitives.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a simulation or if a crash is already armed.
+    #[cfg(all(feature = "fuzz", dst))]
+    pub fn crash_after_steps(steps: u64, terminate: fn() -> !) {
+        deterministic::arm_crash(steps, terminate);
     }
 
     /// Runs `work` and returns its result after simulation teardown completes.
@@ -48,7 +80,7 @@ impl Runtime {
         }
         #[cfg(all(feature = "fuzz", dst))]
         {
-            deterministic::run(work)
+            deterministic::run(self.seed, work)
         }
     }
 

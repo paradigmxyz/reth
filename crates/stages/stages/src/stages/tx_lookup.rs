@@ -11,9 +11,10 @@ use reth_db_api::{
 use reth_etl::Collector;
 use reth_primitives_traits::{NodePrimitives, SignedTransaction};
 use reth_provider::{
-    BlockBodyIndicesProvider, DBProvider, EitherWriter, PruneCheckpointReader,
-    PruneCheckpointWriter, RocksDBProviderFactory, StaticFileProviderFactory, StatsReader,
-    StorageSettingsCache, TransactionsProvider, TransactionsProviderExt,
+    BlockBodyIndicesProvider, BlockWriter, DBProvider, EitherWriter, PruneCheckpointReader,
+    PruneCheckpointWriter, RocksDBProviderFactory, StageCheckpointReader,
+    StaticFileProviderFactory, StatsReader, StorageSettingsCache, TransactionsProvider,
+    TransactionsProviderExt,
 };
 use reth_prune_types::{PruneCheckpoint, PruneMode, PrunePurpose, PruneSegment};
 use reth_stages_api::{
@@ -60,8 +61,10 @@ impl TransactionLookupStage {
 impl<Provider> Stage<Provider> for TransactionLookupStage
 where
     Provider: DBProvider<Tx: DbTxMut>
+        + BlockWriter
         + PruneCheckpointWriter
         + PruneCheckpointReader
+        + StageCheckpointReader
         + StatsReader
         + StaticFileProviderFactory<Primitives: NodePrimitives<SignedTx: Value + SignedTransaction>>
         + TransactionsProviderExt
@@ -92,25 +95,35 @@ where
             .flatten() &&
             target_prunable_block > input.checkpoint().block_number
         {
-            input.checkpoint = Some(StageCheckpoint::new(target_prunable_block));
-
-            // Save prune checkpoint only if we don't have one already.
-            // Otherwise, pruner may skip the unpruned range of blocks.
-            if provider.get_prune_checkpoint(PruneSegment::TransactionLookup)?.is_none() {
-                let target_prunable_tx_number = provider
-                    .block_body_indices(target_prunable_block)?
-                    .ok_or(ProviderError::BlockBodyIndicesNotFound(target_prunable_block))?
-                    .last_tx_num();
-
+            // Manual runs can override the stage checkpoint or stop short of the last
+            // transaction. In either case, leave any remaining lookups to the pruner.
+            if provider
+                .get_prune_checkpoint(PruneSegment::TransactionLookup)?
+                .and_then(|checkpoint| checkpoint.block_number)
+                .is_none_or(|block| block < target_prunable_block) &&
+                provider
+                    .get_stage_checkpoint(StageId::TransactionLookup)?
+                    .is_none_or(|checkpoint| checkpoint.block_number <= target_prunable_block) &&
+                let Some(indices) = provider.block_body_indices(target_prunable_block)? &&
+                provider
+                    .block_by_transaction_id(provider.next_tx_num_after_block(input.target())?)?
+                    .is_none()
+            {
+                // All existing lookups have expired. Clearing avoids hashing transactions
+                // the stage skipped and issuing RocksDB deletes for keys that never existed.
+                provider.clear_transaction_lookup()?;
                 provider.save_prune_checkpoint(
                     PruneSegment::TransactionLookup,
                     PruneCheckpoint {
                         block_number: Some(target_prunable_block),
-                        tx_number: Some(target_prunable_tx_number),
+                        // An empty prefix must not mark transaction zero as pruned.
+                        tx_number: indices.next_tx_num().checked_sub(1),
                         prune_mode,
                     },
                 )?;
             }
+
+            input.checkpoint = Some(StageCheckpoint::new(target_prunable_block));
         }
         if input.target_reached() {
             return Ok(ExecOutput::done(input.checkpoint()));
@@ -282,8 +295,12 @@ mod tests {
     use reth_primitives_traits::SealedBlock;
     use reth_provider::{
         providers::StaticFileWriter, BlockBodyIndicesProvider, DatabaseProviderFactory,
+        StageCheckpointWriter,
     };
-    use reth_stages_api::StageUnitCheckpoint;
+    use reth_prune_types::PruneModes;
+    use reth_stages_api::{Pipeline, StageUnitCheckpoint};
+    use reth_static_file::StaticFileProducer;
+    use reth_storage_api::StorageSettings;
     use reth_testing_utils::generators::{
         self, random_block, random_block_range, BlockParams, BlockRangeParams,
     };
@@ -423,6 +440,114 @@ mod tests {
 
         // Validate the stage execution
         assert!(runner.validate_execution(input, result.ok()).is_ok(), "execution validation");
+    }
+
+    #[reth_concurrency::test]
+    async fn prunes_previously_indexed_transactions() {
+        let blocks = random_block_range(
+            &mut generators::rng(),
+            1..=7,
+            BlockRangeParams { tx_count: 1..2, ..Default::default() },
+        );
+        let first_hash = *blocks[0].body().transactions[0].tx_hash();
+
+        for settings in [StorageSettings::v1(), StorageSettings::v2()] {
+            for mode in [PruneMode::Before(5), PruneMode::Distance(3)] {
+                let runner =
+                    TransactionLookupTestRunner { prune_mode: Some(mode), ..Default::default() };
+                let factory = &runner.db.factory;
+                factory.set_storage_settings_cache(settings);
+                runner.db.insert_blocks(&blocks, StorageKind::Static).unwrap();
+                let modes = PruneModes { transaction_lookup: Some(mode), ..Default::default() };
+                // Check progress before a separate prune stage could mask a skipped range.
+                let mut pipeline = Pipeline::builder()
+                    .add_stage(runner.stage())
+                    .build(factory.clone(), StaticFileProducer::new(factory.clone(), modes));
+
+                pipeline.set_max_block(2);
+                pipeline.run().await.unwrap();
+                assert_eq!(factory.transaction_id(first_hash).unwrap(), Some(0));
+
+                // Both modes now prune through block 4, past the previous lookup checkpoint.
+                pipeline.set_max_block(7);
+                pipeline.run().await.unwrap();
+                assert_eq!(
+                    factory.get_prune_checkpoint(PruneSegment::TransactionLookup).unwrap(),
+                    Some(PruneCheckpoint {
+                        block_number: Some(4),
+                        tx_number: Some(3),
+                        prune_mode: mode,
+                    })
+                );
+                for (id, block) in blocks.iter().enumerate() {
+                    let hash = *block.body().transactions[0].tx_hash();
+                    assert_eq!(
+                        factory.transaction_id(hash).unwrap(),
+                        (id >= 4).then_some(id as u64)
+                    );
+                }
+            }
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn partial_run_preserves_later_lookups() {
+        let blocks = random_block_range(
+            &mut generators::rng(),
+            1..=8,
+            BlockRangeParams { tx_count: 1..2, ..Default::default() },
+        );
+        let later_hash = *blocks[7].body().transactions[0].tx_hash();
+        for settings in [StorageSettings::v1(), StorageSettings::v2()] {
+            let runner = TransactionLookupTestRunner {
+                prune_mode: Some(PruneMode::Before(5)),
+                ..Default::default()
+            };
+            let factory = &runner.db.factory;
+            factory.set_storage_settings_cache(settings);
+            runner.db.insert_blocks(&blocks, StorageKind::Static).unwrap();
+            runner.db.insert_tx_hash_numbers([(later_hash, 7)]).unwrap();
+
+            // A manual run can stop short of the tip or override the durable checkpoint.
+            for target in [7, 8] {
+                if target == 8 {
+                    runner
+                        .db
+                        .commit_with_provider(|provider| {
+                            provider.save_stage_checkpoint(
+                                StageId::TransactionLookup,
+                                StageCheckpoint::new(8),
+                            )
+                        })
+                        .unwrap();
+                }
+                let input =
+                    ExecInput { checkpoint: Some(StageCheckpoint::new(2)), target: Some(target) };
+                runner.execute(input).await.unwrap().unwrap();
+                assert_eq!(factory.transaction_id(later_hash).unwrap(), Some(7));
+                assert_eq!(
+                    factory.get_prune_checkpoint(PruneSegment::TransactionLookup).unwrap(),
+                    None
+                );
+            }
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn empty_prefix_does_not_mark_first_transaction_pruned() {
+        let blocks = random_block_range(
+            &mut generators::rng(),
+            1..=4,
+            BlockRangeParams { tx_count: 0..1, ..Default::default() },
+        );
+        let mode = PruneMode::Full;
+        let runner = TransactionLookupTestRunner { prune_mode: Some(mode), ..Default::default() };
+        runner.db.insert_blocks(&blocks, StorageKind::Static).unwrap();
+        runner.execute(ExecInput { checkpoint: None, target: Some(4) }).await.unwrap().unwrap();
+        assert_eq!(
+            runner.db.factory.get_prune_checkpoint(PruneSegment::TransactionLookup).unwrap(),
+            Some(PruneCheckpoint { block_number: Some(4), tx_number: None, prune_mode: mode })
+        );
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -601,7 +726,6 @@ mod tests {
     mod rocksdb_tests {
         use super::*;
         use reth_provider::RocksDBProviderFactory;
-        use reth_storage_api::StorageSettings;
 
         /// Test that when `transaction_hash_numbers_in_rocksdb` is enabled, the stage
         /// writes transaction hash mappings to `RocksDB` instead of MDBX.
