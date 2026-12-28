@@ -29,8 +29,9 @@ use tracing::{debug, info};
 /// Bounds how long a pivot can lag unnoticed while ranges download.
 pub const DEFAULT_RANGES_PER_CHECK: usize = 64;
 
-// Passes run again at once after a peer lacked the pivot state, before the run waits. The fetcher
-// prefers another peer for each, but only among idle ones.
+// Passes run again at once after no connected peer returned the pivot state, before the run waits.
+// Overloaded peers return none either, so another round can still succeed. If a silent peer is
+// connected too, each round first waits for its timeout.
 const UNAVAILABLE_RETRIES: usize = 2;
 
 /// Drives snap synchronization until its downloaded state is ready for the trie rebuild.
@@ -131,9 +132,9 @@ where
 {
     /// Runs until the downloaded state is handed to the merkle stage, or the run stops.
     ///
-    /// A pass that a peer lacking the state ended runs again at once, a few times between commits.
-    /// After that, or while headers are missing, the run waits for the context to report progress
-    /// instead of failing.
+    /// A pass that ended because no connected peer had the state runs again at once, a few times
+    /// between commits. After that, or while headers are missing, the run waits for the context to
+    /// report progress instead of failing.
     pub async fn run(&mut self) -> Result<SnapBootstrapOutcome, SnapSyncError> {
         // Waits recur every few seconds, so only the first for a reason logs at info until a pass
         // makes progress.
@@ -368,7 +369,7 @@ where
             return Ok(Step::Wait)
         };
         drop(provider);
-        // A peer lacking side-chain lists says nothing of the others, so another is asked later.
+        // No connected peer has the next side-chain list, but one may connect later.
         let Some(lists) = self.catch_up.orphaned_lists(reorg.orphaned()).await? else {
             if !self.policy.awaits_orphaned_lists(ancestor.number, head) {
                 info!(target: "sync::snap", ?pivot, ?ancestor, head, "Orphaned block access lists stayed unavailable, restarting");
@@ -414,7 +415,7 @@ where
                     self.metrics.applied_block.set(progress.applied().number as f64);
                 }
                 CatchUpStep::Unavailable { peer_id, .. } => {
-                    debug!(target: "sync::snap", ?peer_id, pivot, "Peer does not serve the pivot's block access lists");
+                    debug!(target: "sync::snap", ?peer_id, pivot, "No connected peer served the pivot's block access lists");
                     return Ok(Some(Step::Unavailable))
                 }
             }
@@ -478,7 +479,7 @@ where
             let range = match step {
                 Some(AccountRangeStep::Verified(range)) => range,
                 Some(AccountRangeStep::Unavailable { origin, peer_id }) => {
-                    debug!(target: "sync::snap", ?peer_id, %origin, "Peer does not serve the pivot state");
+                    debug!(target: "sync::snap", ?peer_id, %origin, "No connected peer served the pivot state");
                     return Ok(Step::Unavailable)
                 }
                 None => return self.hand_off(write).await,
@@ -540,30 +541,25 @@ where
             StorageRangeStep::Complete => Ok(None),
             StorageRangeStep::Committed(_) => Ok(Some(Step::Stop)),
             StorageRangeStep::Unavailable { peer_id } => {
-                debug!(target: "sync::snap", ?peer_id, "Peer does not serve the pivot's storage");
+                debug!(target: "sync::snap", ?peer_id, "No connected peer served the pivot's storage");
                 Ok(Some(Step::Unavailable))
             }
         }
     }
 
-    // Commits code responses until `range`'s code is stored. `Some` ends early, stopping between
-    // responses once `ended` fires.
+    // Commits code responses until `range`'s code is stored, several in flight. `Some` ends early,
+    // after the response that follows `ended` firing.
     async fn download_code(
         bytecode: &mut BytecodeDownload<C, F>,
         range: &VerifiedRange,
         ended: &CancellationToken,
     ) -> Result<Option<Step>, SnapSyncError> {
-        loop {
-            match bytecode.next(range).await? {
-                BytecodeStep::Complete => return Ok(None),
-                BytecodeStep::Committed { .. } => {}
-                BytecodeStep::Unavailable { peer_id, .. } => {
-                    debug!(target: "sync::snap", ?peer_id, "Peer does not serve the pivot's code");
-                    return Ok(Some(Step::Unavailable))
-                }
-            }
-            if ended.is_cancelled() {
-                return Ok(Some(Step::Stop))
+        match bytecode.download(range, ended).await? {
+            BytecodeStep::Complete => Ok(None),
+            BytecodeStep::Committed { .. } => Ok(Some(Step::Stop)),
+            BytecodeStep::Unavailable { peer_id } => {
+                debug!(target: "sync::snap", ?peer_id, "No connected peer served the pivot's code");
+                Ok(Some(Step::Unavailable))
             }
         }
     }
@@ -686,7 +682,7 @@ enum Step {
     Continue,
     // Peers or headers are missing until the node progresses.
     Wait,
-    // A peer lacked the pivot state, so the pass runs again before waiting.
+    // No connected peer had the pivot state, so the pass runs again before waiting.
     Unavailable,
     // The attempt's state can no longer be carried forward.
     Restart,
@@ -1091,8 +1087,8 @@ mod tests {
         repairs.insert_account(key(2));
         provider.schedule_snap_repairs(write, repairs).unwrap();
         provider.commit().unwrap();
-        // One download fetches the repair and then the ranges, numbering all requests. The first
-        // peer lacks the repaired account, so the next one is asked without waiting.
+        // One download fetches the repair and then the ranges, numbering all requests. No peer has
+        // the repaired account at first, so it is requested again without waiting.
         let responses = [
             unserved_range(1),
             account_range(2, &accounts, 1..2, &[key(2)]),
@@ -1610,12 +1606,12 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn a_peer_lacking_the_pivot_state_is_passed_over_without_waiting() {
+    async fn pivot_state_no_peer_has_is_requested_again_without_waiting() {
         let code = Bytes::from_static(&[1; 4]);
         let accounts = contract_with_code(&[], &code);
         let factory = hashed_factory();
         insert_chain(&factory, 3, state_root(&accounts));
-        // An empty account range, then empty code, each from a peer lacking the pivot state.
+        // No peer has the account range at first, nor the code after that.
         let responses = [
             unserved_range(1),
             account_range(2, &accounts, 0..1, &[]),
@@ -1675,7 +1671,8 @@ mod tests {
 
     #[reth_concurrency::test]
     async fn committed_storage_or_code_renews_the_retries() {
-        let slots = vec![(key(1), U256::from(11)), (key(2), U256::from(12))];
+        let [first, second] = [B256::repeat_byte(0x11), B256::repeat_byte(0x22)];
+        let slots = vec![(first, U256::from(11)), (second, U256::from(12))];
         let mut with_storage = vec![(key(1), account(1))];
         with_storage[0].1.storage_root = storage_root_of(&slots);
         let codes = [Bytes::from_static(&[1; 4]), Bytes::from_static(&[2; 4])];
@@ -1686,9 +1683,9 @@ mod tests {
         // Half of the storage or code commits after two empty ranges, then a third empty reply
         // ends the pass.
         let storage = [
-            storage_ranges(1, &[&slots[..1]], &slots, &[B256::ZERO, key(1)]),
+            storage_ranges(1, &[&slots[..1]], &slots, &[B256::ZERO, first]),
             storage_ranges(2, &[], &[], &[]),
-            storage_ranges(3, &[&slots[1..]], &slots, &[key(2)]),
+            storage_ranges(3, &[&slots[1..]], &slots, &[second]),
         ];
         let code = [byte_codes(1, &codes[..1]), byte_codes(2, &[]), byte_codes(3, &codes[1..])];
         for (accounts, [half, empty, rest]) in [(with_storage, storage), (with_code, code)] {
@@ -1995,7 +1992,7 @@ mod tests {
             &factory,
             [
                 account_range(1, &accounts, 0..1, &[key(1)]),
-                // A peer lacking the slot is passed over without waiting.
+                // No peer has the slot at first, so it is requested again without waiting.
                 storage_ranges(1, &[], &[], &[]),
                 account_range(2, &accounts, 0..1, &[key(1)]),
                 storage_ranges(2, &[&slots[1..]], &slots, &[key(2)]),

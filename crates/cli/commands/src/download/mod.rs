@@ -607,6 +607,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> DownloadCo
             downloads,
             target_dir,
             static_files_dir.as_deref(),
+            self.resumable,
             self.download_concurrency.max(1),
             cancel_token,
             self.retry_backoff,
@@ -2401,8 +2402,11 @@ mod tests {
         let archive_config = "[prune.segments]\n";
         fs::write(&config_path, archive_config)?;
 
-        restore_snapshot(&source, &target, SNAPSHOT_TIP, &["--minimal"]).await?;
+        restore_snapshot(&source, &target, SNAPSHOT_TIP, &["--minimal", "--resumable=false"])
+            .await?;
 
+        // `--resumable=false` streams the archives, so it does not create the download cache.
+        assert!(!target.path().join(".download-cache").exists());
         assert_eq!(fs::read_to_string(config_path)?, archive_config);
         let db = snapshot_db(&target)?;
         let tx = db.tx()?;

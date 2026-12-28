@@ -1925,12 +1925,17 @@ mod tests {
         reference_nodes: &[ProofTrieNode],
         targets: &[ProofV2Target],
     ) -> Vec<ProofTrieNode> {
-        let mut projected = targets
+        // A node is only projected for the targets below it, which are adjacent once sorted.
+        let mut targets = targets.to_vec();
+        targets.sort_unstable_by_key(|target| target.key_nibbles);
+        let mut projected = reference_nodes
             .iter()
-            .flat_map(|target| {
-                reference_nodes
+            .flat_map(|node| {
+                let start = targets.partition_point(|target| target.key_nibbles < node.path);
+                targets[start..]
                     .iter()
-                    .filter_map(move |node| project_reference_proof_node(node, target))
+                    .take_while(|target| target.key_nibbles.starts_with(&node.path))
+                    .filter_map(move |target| project_reference_proof_node(node, target))
             })
             .collect::<Vec<_>>();
         // A retained extension also reveals its child branch and persistence masks, even when

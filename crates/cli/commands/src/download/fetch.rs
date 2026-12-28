@@ -125,6 +125,18 @@ pub(crate) struct ArchiveFetcher {
     expected_size: Option<u64>,
 }
 
+/// Fails when the server-reported archive size differs from the manifest-declared size.
+pub(super) fn check_total_size(expected_size: Option<u64>, total_size: u64) -> Result<()> {
+    if let Some(expected) = expected_size &&
+        expected != total_size
+    {
+        eyre::bail!(
+            "Archive size mismatch: manifest declares {expected} bytes, server reported {total_size}"
+        )
+    }
+    Ok(())
+}
+
 impl ArchiveFetcher {
     /// Creates a fetcher for one archive URL under the given target directory.
     ///
@@ -165,7 +177,7 @@ impl ArchiveFetcher {
     ) -> Result<DownloadedArchive> {
         if let Some(path) = archive_file_url_path(&self.url)? {
             let size = fs::metadata(&path)?.len();
-            self.check_total_size(size)?;
+            check_total_size(self.expected_size, size)?;
             if !self.quiet() {
                 info!(target: "reth::cli",
                     file = %path.display(),
@@ -237,7 +249,7 @@ impl ArchiveFetcher {
             _ => (false, client.head(&self.url).send()?.error_for_status()?.content_length()),
         };
         if let Some(size) = reported_size {
-            self.check_total_size(size)?;
+            check_total_size(self.expected_size, size)?;
         }
 
         Ok(RemoteArchiveProbe {
@@ -247,18 +259,6 @@ impl ArchiveFetcher {
                 .ok_or_else(|| eyre::eyre!("Server did not return file size"))?,
             supports_ranges,
         })
-    }
-
-    /// Fails when the server-reported archive size differs from the manifest-declared size.
-    fn check_total_size(&self, total_size: u64) -> Result<()> {
-        if let Some(expected) = self.expected_size &&
-            expected != total_size
-        {
-            eyre::bail!(
-                "Archive size mismatch: manifest declares {expected} bytes, server reported {total_size}"
-            )
-        }
-        Ok(())
     }
 
     /// Downloads the archive as a single resumable stream using one request at a time.
@@ -339,7 +339,7 @@ impl ArchiveFetcher {
                 response.content_length()
             };
             if let Some(size) = size {
-                self.check_total_size(size)?;
+                check_total_size(self.expected_size, size)?;
             }
 
             // Appending a range that starts elsewhere would silently corrupt the `.part` file.

@@ -1,6 +1,9 @@
 //! A client implementation that can interact with the network and download data.
 
-use crate::{fetch::DownloadRequest, flattened_response::FlattenedResponse};
+use crate::{
+    fetch::{DownloadRequest, SnapRequest},
+    flattened_response::FlattenedResponse,
+};
 use alloy_primitives::B256;
 use futures::{future, future::Either};
 use reth_eth_wire::{BlockAccessLists, EthNetworkPrimitives, NetworkPrimitives};
@@ -60,6 +63,7 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 ///         State->>Fetcher: Delegate Response
 ///         Fetcher-->>Client: Send Response via channel
 ///         opt Bad Response
+///             Client->>Fetcher: Prefer other peers
 ///             Client->>Peers: Penalize Peer
 ///         end
 ///         Peers->>Peers: Apply Reputation Change
@@ -77,10 +81,15 @@ pub struct FetchClient<N: NetworkPrimitives = EthNetworkPrimitives> {
     pub(crate) peers_handle: PeersHandle,
     /// Number of active peer sessions the node's currently handling.
     pub(crate) num_active_peers: Arc<AtomicUsize>,
+    /// Sender half of the channel for peers that sent an invalid response.
+    pub(crate) bad_messages_tx: UnboundedSender<PeerId>,
 }
 
 impl<N: NetworkPrimitives> DownloadClient for FetchClient<N> {
+    /// Also makes the fetcher prefer other peers, starting with the next request sent by the
+    /// caller.
     fn report_bad_message(&self, peer_id: PeerId) {
+        let _ = self.bad_messages_tx.send(peer_id);
         self.peers_handle.reputation_change(peer_id, ReputationChangeKind::BadMessage);
     }
 
@@ -90,14 +99,15 @@ impl<N: NetworkPrimitives> DownloadClient for FetchClient<N> {
 }
 
 impl<N: NetworkPrimitives> FetchClient<N> {
-    /// Sends a `snap/2` request to an available peer.
+    /// Sends a `snap/2` request to available peers until one has the data.
     fn send_snap_request(
         &self,
         request: SnapProtocolMessage,
         priority: Priority,
     ) -> FetchClientFuture<PeerRequestResult<SnapResponse>> {
         let (response, rx) = oneshot::channel();
-        if self.request_tx.send(DownloadRequest::GetSnap { request, response, priority }).is_ok() {
+        let request = SnapRequest::new(request, response, priority);
+        if self.request_tx.send(DownloadRequest::GetSnap(request)).is_ok() {
             Either::Left(FlattenedResponse::from(rx))
         } else {
             Either::Right(future::err(RequestError::ChannelClosed))

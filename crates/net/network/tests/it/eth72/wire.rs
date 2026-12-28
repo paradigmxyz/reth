@@ -128,6 +128,8 @@ async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: E
         cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
     };
     let mut added = node_pool.new_transactions_listener();
+    // Loading the settings takes seconds, which shouldn't count toward the timeout below.
+    node_pool.kzg_settings().get();
     eth_stream.send(EthMessage::NewPooledTransactionHashes72(announcement)).await.unwrap();
 
     // 3) raw peer -> node: the node fetches the body, an eth/72 body without blobs, first

@@ -422,23 +422,10 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
         Fut: Future<Output = R> + Send,
         Fun: (Fn(Params<'static>, Arc<Context>) -> Fut) + Clone + Send + Sync + 'static,
     {
-        let ctx = self.ctx.clone();
-        let size_hint = Arc::new(ResponseSizeHint::new());
-        self.methods.verify_and_insert(
-            method_name,
-            MethodCallback::Async(Arc::new(move |id, params, _, max_response_size| {
-                let ctx = ctx.clone();
-                let callback = callback.clone();
-                let size_hint = size_hint.clone();
-                let params = params.into_owned();
-
-                let future = async move {
-                    let rp = callback(params, ctx).await.into_response();
-                    MethodResponse::sized_response(id, rp, max_response_size, &size_hint)
-                };
-                future.boxed()
-            })),
-        )
+        self.register_async_method_inner(method_name, move |params, ctx| {
+            let params = params.into_owned();
+            Ok((callback.clone(), move |callback: &Fun| callback(params, ctx)))
+        })
     }
 
     /// Similar to [`RpcModule::register_async_method`], but the callback only borrows the params:
@@ -475,13 +462,34 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
         Call: FnOnce() -> Fut + Send + 'static,
         Fun: Fn(Params<'_>, Arc<Context>) -> Result<Call, ErrorObjectOwned> + Send + Sync + 'static,
     {
+        self.register_async_method_inner(method_name, move |params, ctx| {
+            let call = callback(params, ctx)?;
+            Ok(((), move |_: &()| call()))
+        })
+    }
+
+    fn register_async_method_inner<Prepare, Guard, Call, Fut>(
+        &mut self,
+        method_name: &'static str,
+        prepare: Prepare,
+    ) -> Result<&mut MethodCallback, RegisterMethodError>
+    where
+        Prepare: Fn(Params<'_>, Arc<Context>) -> Result<(Guard, Call), ErrorObjectOwned>
+            + Send
+            + Sync
+            + 'static,
+        Guard: Send + 'static,
+        Call: FnOnce(&Guard) -> Fut + Send + 'static,
+        Fut: Future + Send,
+        Fut::Output: IntoResponse + 'static,
+    {
         let ctx = self.ctx.clone();
         let size_hint = Arc::new(ResponseSizeHint::new());
         self.methods.verify_and_insert(
             method_name,
             MethodCallback::Async(Arc::new(move |id, params, _, max_response_size| {
-                let call = match callback(params, ctx.clone()) {
-                    Ok(call) => call,
+                let (guard, call) = match prepare(params, ctx.clone()) {
+                    Ok(prepared) => prepared,
                     Err(err) => {
                         let rp = ResponsePayload::<()>::error(err);
                         let rp =
@@ -494,7 +502,8 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
                 // The call's future is created inside the boxed future, so it is built in place
                 // instead of being moved into the box.
                 let future = async move {
-                    let rp = call().await.into_response();
+                    // The response serializer may still need the callback's captures.
+                    let rp = call(&guard).await.into_response();
                     MethodResponse::sized_response(id, rp, max_response_size, &size_hint)
                 };
                 future.boxed()
@@ -715,27 +724,17 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
             self.methods.verify_and_insert(
                 subscribe_method_name,
                 MethodCallback::Subscription(Arc::new(move |id, params, method_sink, conn| {
-                    let uniq_sub = SubscriptionKey {
-                        conn_id: conn.conn_id,
-                        sub_id: conn.id_provider.next_id(),
-                    };
-
-                    // response to the subscription call.
-                    let (tx, rx) = oneshot::channel();
+                    let (sink, response) = PendingSubscriptionSink::new(
+                        id.into_owned(),
+                        notif_method_name,
+                        subscribers.clone(),
+                        method_sink.clone(),
+                        conn,
+                    );
                     let (accepted_tx, accepted_rx) = oneshot::channel();
 
-                    let sub_id = uniq_sub.sub_id.clone();
+                    let sub_id = sink.subscription_id();
                     let method = notif_method_name;
-
-                    let sink = PendingSubscriptionSink {
-                        inner: method_sink.clone(),
-                        method: notif_method_name,
-                        subscribers: subscribers.clone(),
-                        uniq_sub,
-                        id: id.clone().into_owned(),
-                        subscribe: tx,
-                        permit: conn.subscription_permit,
-                    };
 
                     // The subscription callback is a future from the subscription
                     // definition and not the as same when the subscription call has been
@@ -771,20 +770,14 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
                         }
                     });
 
-                    let id = id.clone().into_owned();
-
                     Box::pin(async move {
-                        match rx.await {
-                            Ok(rp) => {
-                                // If the subscription was accepted then send a message
-                                // to subscription task otherwise rely on the drop impl.
-                                if rp.is_success() {
-                                    let _ = accepted_tx.send(());
-                                }
-                                rp
-                            }
-                            Err(_) => MethodResponse::error(id, ErrorCode::InternalError),
+                        let rp = response.await;
+                        // If the subscription was accepted then send a message
+                        // to subscription task otherwise rely on the drop impl.
+                        if rp.is_success() {
+                            let _ = accepted_tx.send(());
                         }
+                        rp
                     })
                 })),
             )?
@@ -856,34 +849,17 @@ impl<Context: Send + Sync + 'static> RpcModule<Context> {
             self.methods.verify_and_insert(
                 subscribe_method_name,
                 MethodCallback::Subscription(Arc::new(move |id, params, method_sink, conn| {
-                    let uniq_sub = SubscriptionKey {
-                        conn_id: conn.conn_id,
-                        sub_id: conn.id_provider.next_id(),
-                    };
-
-                    // response to the subscription call.
-                    let (tx, rx) = oneshot::channel();
-
-                    let sink = PendingSubscriptionSink {
-                        inner: method_sink.clone(),
-                        method: notif_method_name,
-                        subscribers: subscribers.clone(),
-                        uniq_sub,
-                        id: id.clone().into_owned(),
-                        subscribe: tx,
-                        permit: conn.subscription_permit,
-                    };
+                    let (sink, response) = PendingSubscriptionSink::new(
+                        id.into_owned(),
+                        notif_method_name,
+                        subscribers.clone(),
+                        method_sink,
+                        conn,
+                    );
 
                     callback(params, sink, ctx.clone());
 
-                    let id = id.clone().into_owned();
-
-                    Box::pin(async move {
-                        match rx.await {
-                            Ok(rp) => rp,
-                            Err(_) => MethodResponse::error(id, ErrorCode::InternalError),
-                        }
-                    })
+                    Box::pin(response)
                 })),
             )?
         };
@@ -984,7 +960,8 @@ const MAX_CONCURRENT_BLOCKING_CALLS: usize = 16;
 #[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use serde::{Serialize, Serializer};
+    use std::{sync::Weak, time::Duration};
     use tokio::{sync::RwLock, time::timeout};
 
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1073,6 +1050,40 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error"}}"#
             );
         }
+    }
+
+    #[tokio::test]
+    async fn async_call_keeps_callback_alive_until_completion() {
+        #[derive(Clone)]
+        struct Resource(Weak<()>);
+
+        impl Serialize for Resource {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_bool(self.0.upgrade().is_some())
+            }
+        }
+
+        let mut module = RpcModule::new(());
+        let resource = Arc::new(());
+        let weak = Arc::downgrade(&resource);
+        let MethodCallback::Async(call) = module
+            .register_async_method("check", move |_, _| {
+                let resource = Arc::downgrade(&resource);
+                async move {
+                    assert!(resource.upgrade().is_some());
+                    Some(Resource(resource))
+                }
+            })
+            .unwrap()
+        else {
+            panic!("expected an async method");
+        };
+
+        let response = call(Id::Number(1), Params::new(None), ConnectionId::IN_PROCESS, usize::MAX);
+        // Only the in-flight call should keep the captured resource alive.
+        drop(module);
+        assert_eq!(response.await.into_json(), r#"{"jsonrpc":"2.0","id":1,"result":true}"#);
+        assert!(weak.upgrade().is_none());
     }
 
     /// Returns a module whose `block` method sends its param once the handler starts, then blocks
