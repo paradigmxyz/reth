@@ -1017,8 +1017,8 @@ impl PeersManager {
     /// Called for a peer whose TCP port the node did not prove itself, such as a peer that another
     /// discv4 node referred.
     ///
-    /// The TCP port may be forged, so a known peer keeps its address and only takes the `fork_id`
-    /// if one is provided. An unknown peer is added.
+    /// The TCP port may be forged, so keep any known dial address. An inbound-only peer
+    /// has just the source port of its connection until discovery supplies a dial address.
     pub(crate) fn add_referred_peer(
         &mut self,
         peer_id: PeerId,
@@ -1026,12 +1026,12 @@ impl PeersManager {
         fork_id: Option<ForkId>,
     ) {
         match self.peers.get_mut(&peer_id) {
-            Some(peer) => {
+            Some(peer) if !(peer.state.is_incoming() && peer.remove_after_disconnect) => {
                 if let Some(fork_id) = fork_id {
                     peer.fork_id = Some(Box::new(fork_id));
                 }
             }
-            None => self.add_peer(peer_id, addr, fork_id),
+            _ => self.add_peer(peer_id, addr, fork_id),
         }
     }
 
@@ -4227,6 +4227,15 @@ mod tests {
         peers.add_referred_peer(known, forged, Some(fork_id));
         assert_eq!(peers.peers[&known].addr, real);
         assert_eq!(peers.peers[&known].fork_id.as_deref(), Some(&fork_id));
+
+        // A referral supplies the first dial address for an inbound-only peer.
+        let inbound = PeerId::random();
+        peers.on_incoming_pending_session(forged.tcp().ip()).unwrap();
+        peers.on_incoming_session_established(inbound, forged.tcp());
+        peers.add_referred_peer(inbound, real, None);
+        peers.add_referred_peer(inbound, forged, None);
+        peers.on_active_session_gracefully_closed(inbound);
+        assert_eq!(peers.peers[&inbound].addr, real);
 
         // A proven endpoint that may not add a peer still updates a known one.
         let moved = PeerAddr::from_tcp(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 30304));
