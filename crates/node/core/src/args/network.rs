@@ -612,13 +612,12 @@ impl NetworkArgs {
                 })
             })
             .unwrap_or_else(|| chain_spec.bootnodes().unwrap_or_else(mainnet_nodes));
-        let peers_file = self.peers_file.clone().unwrap_or(default_peers_file);
 
         // Configure peer connections
         let ip_filter = self.ip_filter();
         let peers_config = config
             .peers_config_with_basic_nodes_from_file(
-                self.persistent_peers_file(peers_file).as_deref(),
+                self.persistent_peers_file(default_peers_file).as_deref(),
             )
             .with_max_inbound_opt(self.resolved_max_inbound_peers())
             .with_max_outbound_opt(self.resolved_max_outbound_peers())
@@ -660,9 +659,9 @@ impl NetworkArgs {
             .network_id(self.network_id)
     }
 
-    /// If `no_persist_peers` is false then this returns the path to the persistent peers file path.
-    pub fn persistent_peers_file(&self, peers_file: PathBuf) -> Option<PathBuf> {
-        self.no_persist_peers.not().then_some(peers_file)
+    /// Returns the configured peers file or the default path, unless persistence is disabled.
+    pub fn persistent_peers_file(&self, default_peers_file: PathBuf) -> Option<PathBuf> {
+        self.no_persist_peers.not().then(|| self.peers_file.clone().unwrap_or(default_peers_file))
     }
 
     /// Configures the [`DiscoveryArgs`].
@@ -1713,6 +1712,7 @@ mod tests {
         let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
 
         let peers_file = std::env::temp_dir().join(format!("reth_peers_test_{}.json", unique));
+        let default_peers_file = peers_file.with_extension("default.json");
         fs::write(&peers_file, format!("[\"{}\"]", enode)).expect("write peers file");
 
         // Build NetworkArgs with peers_file set and no_persist_peers=false
@@ -1728,7 +1728,7 @@ mod tests {
             &Config::default(),
             MAINNET.clone(),
             secret_key,
-            peers_file.clone(),
+            default_peers_file.clone(),
             Runtime::test(),
         );
 
@@ -1740,6 +1740,8 @@ mod tests {
 
         // Cleanup
         let _ = fs::remove_file(&peers_file);
+
+        assert_eq!(args.persistent_peers_file(default_peers_file), Some(peers_file));
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
