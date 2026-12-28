@@ -515,32 +515,18 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                         checkpoint = unwind_output.checkpoint;
                         provider_rw.save_stage_checkpoint(stage_id, checkpoint)?;
 
-                        // update finalized and safe block if needed
-                        let last_saved_finalized_block_number =
-                            provider_rw.last_finalized_block_number()?;
-
-                        // If None, that means the finalized block is not written so we should
-                        // always save in that case
-                        if last_saved_finalized_block_number.is_none() ||
-                            Some(checkpoint.block_number) < last_saved_finalized_block_number
-                        {
-                            provider_rw.save_finalized_block_number(BlockNumber::from(
-                                checkpoint.block_number,
-                            ))?;
+                        // Initialize missing heights and lower only those ahead of this step.
+                        let block = checkpoint.block_number;
+                        if provider_rw.last_finalized_block_number()?.is_none_or(|n| n > block) {
+                            provider_rw.save_finalized_block_number(block)?;
                         }
-
-                        let last_saved_safe_block_number = provider_rw.last_safe_block_number()?;
-
-                        if last_saved_safe_block_number.is_none() ||
-                            Some(checkpoint.block_number) < last_saved_safe_block_number
-                        {
-                            provider_rw.save_safe_block_number(BlockNumber::from(
-                                checkpoint.block_number,
-                            ))?;
+                        if provider_rw.last_safe_block_number()?.is_none_or(|n| n > block) {
+                            provider_rw.save_safe_block_number(block)?;
                         }
 
                         provider_rw.commit()?;
 
+                        // Report committed progress even if the post-commit hook fails.
                         info!(
                             target: "sync::pipeline",
                             stage = %stage_id,
@@ -1626,37 +1612,29 @@ mod tests {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(reth_provider::StorageSettings::v2());
         let provider = factory.database_provider_rw().unwrap();
-        let checkpoint = StageCheckpoint::new(10);
-        provider.save_stage_checkpoint(StageId::Execution, checkpoint).unwrap();
+        let id = StageId::Execution;
+        let start = StageCheckpoint::new(10);
+        provider.save_stage_checkpoint(id, start).unwrap();
         // Force a decode error between saving the checkpoint and committing it.
-        provider
-            .tx_ref()
-            .put::<RawTable<ChainState>>(
-                ChainStateKey::LastSafeBlock.into(),
-                RawValue::from_vec(vec![0xff]),
-            )
-            .unwrap();
+        let key = ChainStateKey::LastSafeBlock.into();
+        provider.tx_ref().put::<RawTable<ChainState>>(key, RawValue::from_vec(vec![0xff])).unwrap();
         provider.commit().unwrap();
 
+        let checkpoint = StageCheckpoint::new(2);
         let (tx, metrics) = mpsc::unbounded_channel();
+        let producer = StaticFileProducer::new(factory.clone(), PruneModes::default());
         let mut pipeline = Pipeline::builder()
-            .add_stage(
-                TestStage::new(StageId::Execution)
-                    .add_unwind(Ok(UnwindOutput { checkpoint: StageCheckpoint::new(2) })),
-            )
+            .add_stage(TestStage::new(id).add_unwind(Ok(UnwindOutput { checkpoint })))
             .with_metrics_tx(tx)
-            .build(
-                factory.clone(),
-                StaticFileProducer::new(factory.clone(), PruneModes::default()),
-            );
+            .build(factory.clone(), producer);
         let mut events = pipeline.events();
 
         assert_matches!(
-            pipeline.unwind(2, None),
+            pipeline.unwind(checkpoint.block_number, None),
             Err(PipelineError::Provider(ProviderError::Database(DatabaseError::Decode)))
         );
         drop(pipeline);
-        assert_eq!(factory.get_stage_checkpoint(StageId::Execution).unwrap(), Some(checkpoint));
+        assert_eq!(factory.get_stage_checkpoint(id).unwrap(), Some(start));
         assert!(!events.any(|event| matches!(event, PipelineEvent::Unwound { .. })).await);
         assert!(metrics.is_empty());
     }
