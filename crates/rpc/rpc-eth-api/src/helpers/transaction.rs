@@ -28,6 +28,7 @@ use reth_network_api::NetworkInfo;
 use reth_primitives_traits::{
     BlockBody, Recovered, RecoveredBlock, SignedTransaction, TxTy, WithEncoded,
 };
+use reth_prune_types::PruneSegment;
 use reth_rpc_convert::{transaction::RpcConvert, RpcTxReq, TransactionConversionError};
 use reth_rpc_eth_types::{
     block::convert_transaction_receipt,
@@ -37,7 +38,7 @@ use reth_rpc_eth_types::{
 };
 use reth_storage_api::{
     BlockNumReader, BlockReaderIdExt, ProviderBlock, ProviderReceipt, ProviderTx,
-    TransactionsProvider,
+    PruneCheckpointReader, TransactionsProvider,
 };
 use reth_transaction_pool::{
     AddedTransactionOutcome, PoolPooledTx, PoolTransaction, PoolTx, TransactionOrigin,
@@ -281,6 +282,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
     ///
     /// Returns None if the transaction does not exist or is pending
     /// Note: The tx receipt is not available for pending transactions.
+    ///
+    /// Returns [`EthApiError::PrunedHistoryUnavailable`] if the receipt has been pruned.
     fn transaction_receipt(
         &self,
         hash: B256,
@@ -358,16 +361,34 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
 
             // Take the receipt from the block's receipts, which `build_transaction_receipt` needs
             // for gas accounting anyway. They are missing if pruned.
-            let Some(all_receipts) = self
+            let all_receipts = self
                 .cache()
                 .get_receipts(meta.block_hash)
                 .await
-                .map_err(Self::Error::from_eth_err)?
-            else {
-                return Ok(None);
-            };
-            let Some(receipt) = all_receipts.get(meta.index as usize).cloned() else {
-                return Ok(None);
+                .map_err(Self::Error::from_eth_err)?;
+            let Some((receipt, all_receipts)) = all_receipts.and_then(|all_receipts| {
+                Some((all_receipts.get(meta.index as usize).cloned()?, all_receipts))
+            }) else {
+                // A mined transaction below the receipts prune checkpoint has pruned history
+                let block_number = meta.block_number;
+                return self
+                    .spawn_blocking_io(move |this| {
+                        let pruned = this
+                            .provider()
+                            .get_prune_checkpoint(PruneSegment::Receipts)
+                            .map_err(Self::Error::from_eth_err)?
+                            .and_then(|checkpoint| checkpoint.block_number);
+                        match pruned {
+                            Some(pruned) if block_number <= pruned => Err(
+                                Self::Error::from_eth_err(EthApiError::PrunedHistoryUnavailable {
+                                    requested: block_number,
+                                    earliest_available: pruned + 1,
+                                }),
+                            ),
+                            _ => Ok(None),
+                        }
+                    })
+                    .await;
             };
 
             Ok(Some((tx, meta, receipt, Some(all_receipts), None)))

@@ -586,9 +586,11 @@ mod tests {
             create_test_provider_factory_with_chain_spec, ExtendedAccount, MockEthProvider,
             NoopProvider,
         },
-        BlockWriter, ExecutionOutcome, PruneCheckpointReader, StageCheckpointReader,
-        StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
+        BlockWriter, ExecutionOutcome, PruneCheckpointReader, PruneCheckpointWriter,
+        StageCheckpointReader, StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment,
+        StaticFileWriter,
     };
+    use reth_prune_types::{PruneCheckpoint, PruneMode, PruneModes, PruneSegment};
     use reth_rpc_api::MevSimApiServer;
     use reth_rpc_convert::{EthTxEnvError, TryIntoTxEnv};
     use reth_rpc_eth_api::{
@@ -2854,6 +2856,88 @@ mod tests {
             .unwrap()
             .is_some());
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn transaction_receipt_reports_pruned_receipts() {
+        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(Genesis::default()).build());
+        let mut rng = generators::rng();
+        // Receipts pruning keeps v1 receipts in the database.
+        let factory =
+            create_test_provider_factory_with_chain_spec(chain_spec).with_prune_modes(PruneModes {
+                receipts: Some(PruneMode::Before(2)),
+                ..Default::default()
+            });
+        let mut parent = init_genesis_with_settings(&factory, StorageSettings::v1()).unwrap();
+        let blocks = (1..=2)
+            .map(|number| {
+                let block = random_block(
+                    &mut rng,
+                    number,
+                    BlockParams {
+                        parent: Some(parent),
+                        tx_count: Some(3),
+                        ommers_count: Some(0),
+                        ..Default::default()
+                    },
+                );
+                parent = block.hash();
+                block.try_recover().unwrap()
+            })
+            .collect::<Vec<_>>();
+        let receipts = blocks
+            .iter()
+            .map(|block| {
+                let mut cumulative_gas_used = 0;
+                block
+                    .body()
+                    .transactions
+                    .iter()
+                    .map(|tx| {
+                        let mut receipt = random_receipt(&mut rng, tx, Some(2), None);
+                        cumulative_gas_used += receipt.cumulative_gas_used;
+                        receipt.cumulative_gas_used = cumulative_gas_used;
+                        receipt
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let provider_rw = factory.provider_rw().unwrap();
+        provider_rw
+            .append_blocks_with_state(
+                blocks.clone(),
+                &ExecutionOutcome { first_block: 1, receipts, ..Default::default() },
+                Default::default(),
+            )
+            .unwrap();
+        // Prune the receipts of block 1, whose transactions are numbered 0 to 2.
+        for tx_number in 0..3 {
+            provider_rw.tx_ref().delete::<tables::Receipts>(tx_number, None).unwrap();
+        }
+        provider_rw
+            .save_prune_checkpoint(
+                PruneSegment::Receipts,
+                PruneCheckpoint {
+                    block_number: Some(1),
+                    tx_number: Some(2),
+                    prune_mode: PruneMode::Before(2),
+                },
+            )
+            .unwrap();
+        provider_rw.update_pipeline_stages(2, false).unwrap();
+        provider_rw.commit().unwrap();
+
+        let api = build_test_eth_api(BlockchainProvider::new(factory).unwrap());
+        let receipt = |hash| {
+            <EthApi<_, _> as EthApiServer<_, _, _, _, _, _>>::transaction_receipt(&api, hash)
+        };
+
+        let err = receipt(*blocks[0].body().transactions[0].tx_hash()).await.unwrap_err();
+        assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+        assert_eq!(err.message(), "pruned history unavailable: requested 1, earliest available 2");
+        assert!(receipt(*blocks[1].body().transactions[0].tx_hash()).await.unwrap().is_some());
+        assert_eq!(receipt(B256::random()).await.unwrap(), None);
     }
 
     #[reth_concurrency::test]
