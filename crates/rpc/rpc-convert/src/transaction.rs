@@ -7,7 +7,7 @@ use alloy_consensus::{
     transaction::{Recovered, TxEip4844Variant},
     TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxEip8141, TxLegacy, TxType,
 };
-use alloy_eips::eip8141::{TransactionFees, MAX_FRAME_FEE};
+use alloy_eips::eip8141::{Frame, TransactionFees, MAX_FRAME_FEE};
 use alloy_primitives::{Address, TxKind, U256};
 use alloy_rpc_types_eth::{
     request::TransactionInputError, Log, TransactionInfo, TransactionRequest,
@@ -573,7 +573,11 @@ fn frame_request_to_evm2(
         sender,
         frames: frames
             .into_iter()
-            .map(TryInto::try_into)
+            .map(|frame| {
+                let mut frame = Frame::try_from(frame)?;
+                frame.target = frame.resolved_target(sender).into();
+                Ok(frame)
+            })
             .collect::<Result<_, _>>()
             .map_err(EthTxEnvError::Eip8141InvalidFields)?,
         fees: TransactionFees {

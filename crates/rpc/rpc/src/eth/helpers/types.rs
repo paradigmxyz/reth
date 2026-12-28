@@ -199,6 +199,7 @@ mod tests {
             frames: vec![Frame {
                 mode: FrameMode::Verify,
                 flags: 3,
+                target: Address::repeat_byte(0xaa).into(),
                 limits: FrameLimits { execution: 45_000, state: 7_000 },
                 ..Default::default()
             }],
@@ -214,7 +215,9 @@ mod tests {
     fn frame_env_preserves_full_width_fees_and_independent_limits() {
         let converter = EthRpcConverter::new(EthReceiptConverter::new(MAINNET.clone()));
         let expected = frame_transaction();
-        let request = <TransactionRequest as From<_>>::from(expected.clone());
+        let mut request = <TransactionRequest as From<_>>::from(expected.clone());
+        // An omitted target resolves to the sender.
+        request.frames.as_mut().unwrap()[0].target = Default::default();
         let tx = converter.tx_env(request, &EthEvmEnv::default()).unwrap();
         assert_eq!(tx.frame_transaction(), Some(&expected));
         assert_eq!(tx.signer(), expected.sender);

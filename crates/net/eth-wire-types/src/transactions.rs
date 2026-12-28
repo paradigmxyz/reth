@@ -173,6 +173,7 @@ mod tests {
     use alloy_eips::{
         eip4844::{Blob, BlobTransactionSidecar, Bytes48},
         eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
+        eip8141::Frame,
     };
     use alloy_primitives::{address, b256, hex, Address, Signature, TxKind, B256, U256};
     use alloy_rlp::{Decodable, Encodable};
@@ -648,9 +649,10 @@ mod tests {
         let full = blob_tx(sidecar.clone().into());
         let mut without_blobs = full.clone();
         without_blobs.clear_eip7594_blobs();
+        let frame = Frame { target: Address::ZERO.into(), ..Default::default() };
         let full_frame = PooledTransactionVariant::from(TxEip8141WithSidecar::new(
             TxEip8141 {
-                frames: vec![Default::default()],
+                frames: vec![frame.clone()],
                 blob_versioned_hashes: sidecar.versioned_hashes().collect(),
                 ..Default::default()
             },
@@ -659,7 +661,7 @@ mod tests {
         let mut frame_without_blobs = full_frame.clone();
         frame_without_blobs.clear_eip7594_blobs();
         let plain_frame = PooledTransactionVariant::try_from(TxEip8141 {
-            frames: vec![Default::default()],
+            frames: vec![frame],
             ..Default::default()
         })
         .unwrap();
