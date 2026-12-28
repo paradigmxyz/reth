@@ -263,26 +263,25 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             return PollAction::NoPeersAvailable
         }
 
-        let mut hold_snap = self.holds_snap_requests();
-        let mut hold_bals = false;
+        let mut try_snap = !self.holds_snap_requests();
+        let mut try_bals = true;
         let mut position = 0;
         while let Some(req) = self.queued_requests.get(position) {
             if req.is_canceled() {
                 self.queued_requests.remove(position);
                 continue
             }
-            if !(hold_snap && req.is_snap()) &&
-                !(hold_bals && req.is_bal()) &&
-                let Some(peer_id) = self.next_best_peer(req.best_peer_requirements())
-            {
+            // A failed search rules out later requests with the same hard requirement.
+            let search = match req {
+                DownloadRequest::GetSnap { .. } => std::mem::take(&mut try_snap),
+                DownloadRequest::GetBlockAccessLists { .. } => std::mem::take(&mut try_bals),
+                _ => true,
+            };
+            if search && let Some(peer_id) = self.next_best_peer(req.best_peer_requirements()) {
                 let req = self.queued_requests.remove(position).expect("valid request index");
                 let request = self.prepare_block_request(peer_id, req);
                 return PollAction::Ready(FetchAction::BlockRequest { peer_id, request })
             }
-            // It keeps its place without blocking those behind. Others of its kind need the same
-            // capability, so they aren't worth another search.
-            hold_snap |= req.is_snap();
-            hold_bals |= req.is_bal();
             position += 1;
         }
 
@@ -930,11 +929,6 @@ impl<N: NetworkPrimitives> DownloadRequest<N> {
     /// Returns `true` if this request is normal priority.
     const fn is_normal_priority(&self) -> bool {
         self.get_priority().is_normal()
-    }
-
-    /// Returns `true` if this is a BAL request.
-    const fn is_bal(&self) -> bool {
-        matches!(self, Self::GetBlockAccessLists { .. })
     }
 
     /// Returns `true` if this is an optional BAL request.
