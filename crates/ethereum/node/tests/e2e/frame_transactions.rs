@@ -69,10 +69,11 @@ fn chain_spec_with_contracts(contracts: &[(Address, &[u8])]) -> Arc<reth_chainsp
     )
 }
 
-fn self_verify_frame() -> Frame {
+fn self_verify_frame(sender: Address) -> Frame {
     Frame {
         mode: FrameMode::Verify,
         flags: 3,
+        target: sender.into(),
         limits: FrameLimits { execution: VERIFY_GAS, state: 0 },
         data: Bytes::new(),
         ..Default::default()
@@ -150,7 +151,11 @@ async fn expiry_prefix_frame_is_admitted_and_mined() -> eyre::Result<()> {
         data: Bytes::copy_from_slice(&deadline),
         ..Default::default()
     };
-    let raw = frame_tx(&signer, 0, vec![expiry, self_verify_frame(), sender_frame(recipient())]);
+    let raw = frame_tx(
+        &signer,
+        0,
+        vec![expiry, self_verify_frame(signer.address()), sender_frame(recipient())],
+    );
     let hash = node.rpc.inject_tx(raw).await?;
     assert_eq!(*node.rpc.envelope_by_hash(hash).await?.tx_hash(), hash);
 
@@ -213,8 +218,8 @@ async fn atomic_frames_revert_vouches_and_clear_them_between_transactions() -> e
     vouch.flags = ATOMIC_BATCH_FLAG;
     let mut check = sender_frame(observer);
     check.data = input.into();
-    let frames = vec![
-        self_verify_frame(),
+    let mut frames = vec![
+        self_verify_frame(Address::ZERO),
         vouch.clone(),
         sender_frame(invalid),
         check.clone(),
@@ -224,7 +229,9 @@ async fn atomic_frames_revert_vouches_and_clear_them_between_transactions() -> e
     // Both transactions use the same vouch key in the same block, in either mining order.
     let mut hashes = Vec::new();
     for index in 0..2 {
-        let raw = frame_tx(&wallet.signer(index), 0, frames.clone());
+        let signer = wallet.signer(index);
+        frames[0] = self_verify_frame(signer.address());
+        let raw = frame_tx(&signer, 0, frames.clone());
         hashes.push(node.rpc.inject_tx(raw).await?);
     }
     assert_mined_from_pool(&mut node, &hashes).await?;
@@ -251,11 +258,11 @@ async fn blob_frame_import_preserves_sidecar_and_separate_gas_reservations() -> 
     let tx = signed_frame_tx(
         &signer,
         0,
-        vec![self_verify_frame(), body],
+        vec![self_verify_frame(signer.address()), body],
         sidecar.versioned_hashes().collect(),
     );
     assert!(tx.gas_limit() > 1_000_000);
-    let network_hash = keccak256(tx.encoded_2718());
+    let network_hash = tx.trie_hash();
     let rpc_hash = tx.signature_hash();
     let pooled = PooledTransactionVariant::from(TxEip8141WithSidecar::new(tx, sidecar.clone()));
     let hash = node.rpc.inject_tx(pooled.encoded_2718().into()).await?;
@@ -299,9 +306,14 @@ async fn sequential_frames_wait_for_the_current_sequence() -> eyre::Result<()> {
     let (mut node, _) = EthereumNode::test_setup(1, chain_spec()).build_single().await?;
     let first = node
         .rpc
-        .inject_tx(frame_tx(&signer, 0, vec![self_verify_frame(), sender_frame(recipient())]))
+        .inject_tx(frame_tx(
+            &signer,
+            0,
+            vec![self_verify_frame(signer.address()), sender_frame(recipient())],
+        ))
         .await?;
-    let second_raw = frame_tx(&signer, 1, vec![self_verify_frame(), sender_frame(recipient())]);
+    let second_raw =
+        frame_tx(&signer, 1, vec![self_verify_frame(signer.address()), sender_frame(recipient())]);
     assert_eq!(
         node.rpc.inject_tx(second_raw.clone()).await.unwrap_err().to_string(),
         "EIP-8141 public mempool policy: validation prefix execution failed"

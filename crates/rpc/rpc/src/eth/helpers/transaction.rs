@@ -1251,7 +1251,7 @@ mod tests {
         };
         assert_eq!(estimate(tx_req.clone()).await.unwrap(), U256::from(expected));
 
-        // The completed frames have 128 ordinary RLP bytes and 6,772 signature bytes.
+        // The floor counts 70 fixed bytes per frame, the 82-byte claim and 6,772 signature bytes.
         let proof = Frame {
             mode: FrameMode::Proof,
             target: alloy_eips::eip8141::LEANSPHINCS_VERIFIER.into(),
@@ -1267,7 +1267,7 @@ mod tests {
         };
         let request =
             TransactionRequest { frames: Some(vec![proof.into(), verify.into()]), ..tx_req };
-        let floor = 12_000 + 128 * 64 + 6_772 * 48;
+        let floor = 12_000 + (2 * 70 + 82) * 64 + 6_772 * 48;
         assert_eq!(estimate(request).await.unwrap(), U256::from(floor));
     }
 

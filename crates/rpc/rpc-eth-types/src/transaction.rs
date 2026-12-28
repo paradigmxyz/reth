@@ -137,7 +137,7 @@ pub fn has_signed_frame_proofs(frames: &[FrameRequest]) -> bool {
 
 /// Prices the completed transaction without changing the unsigned input used for simulation.
 /// Proof bytes are charged equally regardless of their value. Their final lengths determine
-/// both the intrinsic cost and the RLP lengths used by the independent calldata floor.
+/// both the intrinsic cost and the independent calldata floor.
 pub fn frame_gas_with_proofs(tx: &TxEip8141, version: &Version) -> Result<FrameGas, EthApiError> {
     let mut completed = std::borrow::Cow::Borrowed(tx);
     for (index, frame) in tx.frames.iter().enumerate() {
