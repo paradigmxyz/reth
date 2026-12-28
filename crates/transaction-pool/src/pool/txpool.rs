@@ -2354,17 +2354,18 @@ impl<T: PoolTransaction> AllTransactions<T> {
         self.txs.is_empty()
     }
 
-    /// Asserts that the bijection between `by_hash` and `txs` is valid and that every authority
-    /// entry points at pooled transactions.
+    /// Asserts that the bijection between `by_hash` and `txs` is valid and that `auths` holds
+    /// exactly the authorities of the pooled transactions.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn assert_invariants(&self) {
         assert_eq!(self.by_hash.len(), self.txs.len(), "by_hash.len() != txs.len()");
-        for (authority, hashes) in &self.auths {
-            assert!(!hashes.is_empty(), "empty auths entry for {authority:?}");
-            for hash in hashes {
-                assert!(self.by_hash.contains_key(hash), "auths entry {hash} not in pool");
+        let mut expected = FxHashMap::<SenderId, B256Set>::default();
+        for tx in self.txs.values() {
+            for auth in tx.transaction.authority_ids.iter().flatten() {
+                expected.entry(*auth).or_default().insert(*tx.transaction.hash());
             }
         }
+        assert_eq!(self.auths, expected, "auths does not match pooled authorities");
     }
 }
 
