@@ -100,6 +100,8 @@ use std::{
 };
 use tokio::sync::mpsc::Receiver;
 
+pub use reth_execution_types::ChainBlocks;
+
 /// The `PeerId` type.
 pub type PeerId = alloy_primitives::B512;
 
@@ -326,7 +328,8 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
     /// Consumer: P2P
     fn pooled_transaction_hashes(&self) -> Vec<TxHash>;
 
-    /// Returns only the first `max` hashes of transactions in the pool.
+    /// Returns up to `max` hashes of transactions in the pool that are allowed to be propagated,
+    /// pending transactions first.
     ///
     /// Consumer: P2P
     fn pooled_transaction_hashes_max(&self, max: usize) -> Vec<TxHash>;
@@ -344,7 +347,8 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
     /// Consumer: P2P
     fn pooled_transactions(&self) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>>;
 
-    /// Returns only the first `max` transactions in the pool.
+    /// Returns up to `max` transactions in the pool that are allowed to be propagated, pending
+    /// transactions first.
     ///
     /// Consumer: P2P
     fn pooled_transactions_max(
@@ -846,6 +850,16 @@ pub trait TransactionPoolExt: TransactionPool {
     /// finalized, its sidecar is removed from the blob store. This ensures that in case of a reorg,
     /// the sidecar is still available.
     fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, Self::Block>);
+
+    /// Applies a commit or reorg with blocks matching `update.mined_transactions` in order.
+    /// Defaults to [`Self::on_canonical_state_change`]. Forward this hook for inclusion hashes.
+    fn on_canonical_state_change_with_blocks(
+        &self,
+        update: CanonicalStateUpdate<'_, Self::Block>,
+        _blocks: &ChainBlocks<'_, Self::Block>,
+    ) {
+        self.on_canonical_state_change(update);
+    }
 
     /// Updates the accounts in the pool
     fn update_accounts(&self, accounts: Vec<ChangedAccount>);
@@ -2262,15 +2276,13 @@ impl<Tx: PoolTransaction> Stream for NewSubpoolTransactionStream<Tx> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blobstore::{BlobCellAvailability, BlobTransactionCellSidecar};
+    use crate::{blobstore::BlobCellAvailability, test_utils::blob_sidecar};
     use alloy_consensus::{
         EthereumTxEnvelope, SignableTransaction, TxEip1559, TxEip2930, TxEip4844,
         TxEip4844WithSidecar, TxEip7702, TxEnvelope, TxLegacy,
     };
     use alloy_eips::{
-        eip4844::{
-            env_settings::EnvKzgSettings, Blob, BlobTransactionSidecar, Bytes48, DATA_GAS_PER_BLOB,
-        },
+        eip4844::{Blob, BlobTransactionSidecar, Bytes48, DATA_GAS_PER_BLOB},
         eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
     };
     use alloy_primitives::Signature;
@@ -2514,10 +2526,7 @@ mod tests {
 
     #[reth_concurrency::test]
     fn blob_transaction_fetched_as_cells_keeps_the_size_with_blobs() {
-        let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![Blob::default(); 2]).unwrap();
-        let cells =
-            BlobTransactionCellSidecar::try_from_sidecar(&full, EnvKzgSettings::Default.get())
-                .unwrap();
+        let (full, cells) = blob_sidecar(&[U256::from(1), U256::from(2)]);
         let blob_tx = |sidecar: BlobTransactionSidecarVariant| {
             PooledTransactionVariant::Eip4844(
                 TxEip4844WithSidecar {

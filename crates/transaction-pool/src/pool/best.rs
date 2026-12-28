@@ -118,6 +118,8 @@ pub struct BestTransactions<T: TransactionOrdering> {
     pub(crate) skip_blobs: bool,
     /// Whether live updates can be yielded after a lower-priority transaction.
     pub(crate) allow_updates_out_of_order: bool,
+    /// Added to the submission ids of live updates, which follow the unlocked transactions.
+    pub(crate) submission_id_offset: u64,
 }
 
 impl<T: TransactionOrdering> BestTransactions<T> {
@@ -142,7 +144,8 @@ impl<T: TransactionOrdering> BestTransactions<T> {
     fn try_recv(&mut self) -> Option<IncomingTransaction<T>> {
         loop {
             match self.new_transaction_receiver.as_mut()?.try_recv() {
-                Ok(tx) => {
+                Ok(mut tx) => {
+                    tx.submission_id = tx.submission_id.wrapping_add(self.submission_id_offset);
                     if !self.allow_updates_out_of_order &&
                         let Some(last_priority) = &self.last_priority &&
                         &tx.priority > last_priority
@@ -188,14 +191,20 @@ impl<T: TransactionOrdering> BestTransactions<T> {
                 match pending_tx {
                     IncomingTransaction::Process(tx) => {
                         let tx_id = *tx.transaction.id();
-                        if self.ancestor(&tx_id).is_none() {
-                            self.independent.insert(tx.clone());
+                        // a replacement is ready if the transaction it replaces was
+                        let replaced = self.all.insert(tx_id, tx.clone());
+                        if replaced.is_some_and(|tx| self.independent.remove(&tx)) ||
+                            self.ancestor(&tx_id).is_none()
+                        {
+                            self.independent.insert(tx);
                         }
-                        self.all.insert(tx_id, tx);
                     }
                     IncomingTransaction::Stash(tx) => {
                         let tx_id = *tx.transaction.id();
-                        self.all.insert(tx_id, tx);
+                        // a stashed replacement can't be yielded, so keep the ready transaction
+                        if self.all.get(&tx_id).is_none_or(|tx| !self.independent.contains(tx)) {
+                            self.all.insert(tx_id, tx);
+                        }
                     }
                 }
             } else {
@@ -1185,6 +1194,73 @@ mod tests {
             assert_eq!(tx.sender_id(), first.sender_id());
             assert_ne!(tx.sender_id(), valid_new_higher_fee_tx.sender_id());
         }
+    }
+
+    #[reth_concurrency::test]
+    fn test_best_live_replacement_yields_nonce_once() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+        let tx = |fee| MockTransaction::eip1559().with_priority_fee(fee).with_max_fee(fee);
+
+        let other = tx(100).with_nonce(0);
+        let replaced = tx(50).with_nonce(0);
+        for tx in [
+            other.clone(),
+            tx(300).with_sender(other.sender()).with_nonce(1),
+            replaced.clone(),
+            tx(10).with_sender(replaced.sender()).with_nonce(1),
+        ] {
+            pool.add_transaction(f.validated_arc(tx), 0);
+        }
+        let mut replace = |pool: &mut PendingPool<MockOrdering>, nonce, fee| {
+            let tx = f.validated_arc(tx(fee).with_sender(replaced.sender()).with_nonce(nonce));
+            pool.remove_transaction(tx.id()).unwrap();
+            pool.add_transaction(tx, 0);
+        };
+        let fee = |tx: Arc<ValidPoolTransaction<MockTransaction>>| tx.max_fee_per_gas();
+
+        let mut stashed = pool.best();
+        let mut processed = pool.best();
+        assert_eq!(stashed.next().map(fee), Some(100));
+        assert_eq!(processed.next().map(fee), Some(100));
+
+        // Outbids the last yielded transaction, so the replaced one is still yielded.
+        replace(&mut pool, 0, 200);
+        assert_eq!(stashed.map(fee).collect::<Vec<_>>(), [300, 50, 10]);
+
+        // Replaces it again, now below the last yielded transaction.
+        assert_eq!(processed.next().map(fee), Some(300));
+        replace(&mut pool, 0, 220);
+        assert_eq!(processed.next().map(fee), Some(220));
+
+        // Replaces the now ready nonce 1 while a replacement of the yielded nonce 0 is stashed.
+        replace(&mut pool, 0, 250);
+        replace(&mut pool, 1, 20);
+        assert_eq!(processed.map(fee).collect::<Vec<_>>(), [20]);
+    }
+
+    #[reth_concurrency::test]
+    fn test_best_live_replacement_keeps_unlocked_transaction() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+        let tx = |fee| MockTransaction::eip1559().with_priority_fee(fee).with_max_fee(fee);
+
+        // The same priority as the unlocked transaction, but added after it.
+        let parent = f.validated_arc(tx(10).with_nonce(0));
+        let child = f.validated_arc(tx(10).with_sender(parent.sender()).with_nonce(1));
+        let replacement = f.validated_arc(tx(11).with_sender(parent.sender()).with_nonce(1));
+
+        let unlocked = f.validated_arc(tx(10));
+        let mut best = pool.best_with_unlocked_and_attributes(vec![unlocked.clone()], 0, 0);
+        best.allow_updates_out_of_order();
+
+        pool.add_transaction(parent.clone(), 0);
+        pool.add_transaction(child.clone(), 0);
+        pool.remove_transaction(child.id()).unwrap();
+        pool.add_transaction(replacement.clone(), 0);
+
+        let yielded = std::iter::from_fn(|| best.next()).map(|tx| *tx.hash()).collect::<Vec<_>>();
+        assert_eq!(yielded, [*unlocked.hash(), *parent.hash(), *replacement.hash()]);
     }
 
     /// Reproduces the "Blob Transaction Ordering, Multiple Clients" Hive scenario.

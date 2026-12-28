@@ -1352,21 +1352,17 @@ async fn test_advance_while_send_raw_transaction_sync() -> eyre::Result<()> {
 async fn eth_call_lifts_execution_gas_cap_under_amsterdam() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    // Loops `CALLDATALOAD(0)` times, about 26 gas each, then returns 1.
+    // Stores 1 at the memory offset `CALLDATALOAD(0)` and returns it.
     let burner = Address::with_last_byte(0x42);
     let overrides = StateOverride::from_iter([(
         burner,
-        AccountOverride::default()
-            .with_code(bytes!("6000355b6001900380600357600160005260206000f3")),
+        AccountOverride::default().with_code(bytes!("60015f355260205f35f3")),
     )]);
-    let call = |iterations: u64| {
-        TransactionRequest::default()
-            .to(burner)
-            .gas_limit(29_000_000)
-            .input(Bytes::from(U256::from(iterations).to_be_bytes::<32>()).into())
-    };
-    // About 26M gas of execution, above the 16,777,216 cap.
-    let heavy = call(1_000_000);
+    // Expanding the memory costs about 26M gas of execution, above the 16,777,216 cap.
+    let heavy = TransactionRequest::default()
+        .to(burner)
+        .gas_limit(29_000_000)
+        .input(Bytes::from(U256::from(3_700_000).to_be_bytes::<32>()).into());
 
     for fork in [EthereumHardfork::Osaka, EthereumHardfork::Amsterdam] {
         let (node, _) = EthereumNode::test_setup_for(fork).build_single().await?;

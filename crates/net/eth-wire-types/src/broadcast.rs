@@ -1159,7 +1159,10 @@ mod tests {
         #[test]
         fn broadcast_pool_transactions_match_shared_transactions_encoding(
             txs in proptest::collection::vec(
-                proptest_arbitrary_interop::arb::<TransactionSigned>(),
+                // An arbitrary `TransactionSigned` is really signed, which is slow and not needed
+                // to encode it.
+                proptest_arbitrary_interop::arb::<(Transaction, Signature)>()
+                    .prop_map(|(tx, signature)| TransactionSigned::new_unhashed(tx, signature)),
                 0..32,
             )
         ) {

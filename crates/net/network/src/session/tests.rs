@@ -10,7 +10,7 @@ use alloy_primitives::{
     B256,
 };
 use alloy_rlp::Decodable;
-use futures::{stream::BoxStream, SinkExt, StreamExt};
+use futures::{stream::BoxStream, SinkExt, StreamExt, TryStreamExt};
 use rand::Rng;
 use reth_chainspec::MAINNET;
 use reth_ecies::ECIESErrorImpl;
@@ -821,12 +821,13 @@ async fn wide_frame_size_carries_frame_over_16_mib() {
     message[0] = MAX_RESERVED_MESSAGE_ID + 1;
     rand::rng().fill(&mut message[1..]);
     let message = Bytes::from(message);
-    let (sent, received) = futures::join!(
-        conn.send(message.clone()),
-        reth_concurrency::_async::time::timeout(Duration::from_secs(30), remote.next()),
-    );
-    sent.unwrap();
-    assert_eq!(received.unwrap().unwrap().unwrap(), message);
+    // The send only completes while the remote reads, so the timeout covers both.
+    let transfer = futures::future::try_join(conn.send(message.clone()), remote.try_next());
+    let ((), received) = reth_concurrency::_async::time::timeout(Duration::from_secs(30), transfer)
+        .await
+        .expect("timed out carrying the frame")
+        .unwrap();
+    assert_eq!(received.unwrap(), message);
 }
 
 /// A rejected inbound connection receives its disconnect reason in frames of the configured

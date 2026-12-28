@@ -449,6 +449,14 @@ pub(crate) fn advance_time(duration: std::time::Duration) {
     notify_timers(ready);
 }
 
+#[cfg(feature = "async-test")]
+pub(crate) fn resume_time() {
+    with_clock(|clock| {
+        assert!(clock.time_paused, "time is not frozen");
+        clock.time_paused = false;
+    });
+}
+
 /// Reports whether this host thread has an active reth deterministic execution.
 pub(crate) fn is_running() -> bool {
     CLOCK.try_with(|slot| slot.borrow().is_some()).unwrap_or(false)
