@@ -52,15 +52,15 @@ use reth_rpc_eth_types::{
 };
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use reth_storage_api::{
-    BlockIdReader, BlockReaderIdExt, HashedPostStateProvider, HeaderProvider, ProviderBlock,
-    ProviderHeader, ReceiptProviderIdExt, StateProviderFactory, StateRootProvider,
-    StorageRootProvider, TransactionVariant,
+    BlockIdReader, BlockReaderIdExt, HeaderProvider, ProviderBlock, ProviderHeader,
+    ReceiptProviderIdExt, StateProviderFactory, StateRootProvider, StorageRootProvider,
+    TransactionVariant,
 };
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard, Runtime};
 use reth_transaction_pool::TransactionPool;
 use reth_trie_common::{
-    bundle_state::BundleState, root::storage_root_unsorted, updates::TrieUpdates,
-    ExecutionWitnessMode, HashedPostState, HashedStorage,
+    root::storage_root_unsorted, updates::TrieUpdates, ExecutionWitnessMode, HashedPostState,
+    HashedStorage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -1157,7 +1157,11 @@ where
                 }
                 drop(executor);
 
-                intermediate_state_roots(&***db.db.inner(), &state, &transaction_states)
+                let provider = &***db.db.inner();
+                let mut simulated = SimulatedState::default();
+                simulated.extend(provider, &state).map_err(Eth::Error::from_eth_err)?;
+                simulated
+                    .intermediate_roots(provider, &transaction_states)
                     .map_err(Eth::Error::from_eth_err)
             })
             .await
@@ -1255,31 +1259,6 @@ fn send_trace(
     [head, logs, tail].into_iter().try_for_each(|part| {
         sink.send(part).map_err(|_| serde_json::Error::io(io::ErrorKind::BrokenPipe.into()))
     })
-}
-
-/// Computes the state root after each transaction of a block, on top of `provider`.
-///
-/// `pre_state` holds the pre-execution changes of the block and `transaction_states` the changes
-/// of each transaction. Each root reuses the trie nodes of the previous root and revisits only the
-/// paths that its transaction changed, so the cost of a root does not grow with its position in
-/// the block.
-fn intermediate_state_roots<P: StateRootProvider + HashedPostStateProvider>(
-    provider: &P,
-    pre_state: &BundleState,
-    transaction_states: &[BundleState],
-) -> Result<Vec<B256>, EthApiError> {
-    let mut state = SimulatedState::default();
-    state.extend(provider, pre_state)?;
-    let mut roots = Vec::with_capacity(transaction_states.len());
-    for transaction_state in transaction_states {
-        if is_cancelled() {
-            return Err(EthApiError::InternalEthError)
-        }
-        state.extend(provider, transaction_state)?;
-        let (root, _) = state.state_root_with_updates(provider)?;
-        roots.push(root);
-    }
-    Ok(roots)
 }
 
 impl<Eth> DebugApiServer<RpcTxReq<Eth::NetworkTypes>> for DebugApi<Eth>
@@ -2059,7 +2038,7 @@ mod tests {
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
     use evm2_inspectors::tracing::RawDefaultFrame;
     use jsonrpsee::{types::ErrorCode, RpcModule};
-    use reth_chain_state::ExecutedBlock;
+    use reth_chain_state::{CanonicalInMemoryStateWriter, ExecutedBlock, NewCanonicalChain};
     use reth_chainspec::{ChainSpec, ChainSpecBuilder};
     use reth_db_api::{tables, transaction::DbTxMut};
     use reth_db_common::init::init_genesis;
@@ -2074,7 +2053,8 @@ mod tests {
         providers::BlockchainProvider,
         test_utils::{
             create_test_provider_factory, create_test_provider_factory_with_chain_spec,
-            ExtendedAccount, MockEthProvider, NoopProvider,
+            create_test_provider_factory_with_in_memory_state_writer, ExtendedAccount,
+            MockEthProvider, NoopProvider,
         },
         SaveBlocksInput,
     };
@@ -2083,11 +2063,13 @@ mod tests {
         node::{RpcNodeCoreAdapter, RpcNodeCoreExt},
         EthApiServer,
     };
-    use reth_storage_api::{errors::provider::ProviderResult, StateProviderBox};
+    use reth_storage_api::{
+        errors::provider::ProviderResult, HashedPostStateProvider, StateProviderBox,
+    };
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::{testing_pool, TestPool};
     use reth_trie_common::{
-        bundle_state::{AccountStatus, BundleAccount, StorageSlot},
+        bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot},
         Nibbles, SortedTrieData, TrieInputSorted,
     };
 
@@ -2773,10 +2755,11 @@ mod tests {
 
     /// Each intermediate root equals a full root over the cumulative changes, but revisits only
     /// the accounts that its transaction changed. This holds for the latest state and for a
-    /// historical parent, whose trie nodes are reverted.
+    /// historical parent, also with the state trie behind the database tip.
     #[reth_concurrency::test]
     fn intermediate_state_roots_match_cumulative_roots() {
-        let [a, b, c, d, e, f] = [1, 2, 3, 4, 5, 6].map(Address::with_last_byte);
+        let [a, b, c, d, e, f, g, h, i] =
+            [1, 2, 3, 4, 5, 6, 150, 50, 60].map(Address::with_last_byte);
         let slot = U256::from;
         let info =
             |balance: u64| AccountInfo { balance: U256::from(balance), ..Default::default() };
@@ -2813,9 +2796,8 @@ mod tests {
                 )
             })),
         );
-        let factory = create_test_provider_factory_with_chain_spec(Arc::new(
-            ChainSpecBuilder::mainnet().genesis(genesis).build(),
-        ));
+        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(genesis).build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec.clone());
         init_genesis(&factory).unwrap();
         let account = |original: Option<u64>,
                        present: Option<u64>,
@@ -2853,7 +2835,10 @@ mod tests {
                 (e, account(Some(5), None, &[], AccountStatus::Destroyed)),
                 (d, account(Some(6), Some(6), &[(3, 7, 8)], AccountStatus::Changed)),
             ]),
-            bundle(vec![(b, account(Some(7), Some(8), &[], AccountStatus::Changed))]),
+            bundle(vec![
+                (b, account(Some(7), Some(8), &[], AccountStatus::Changed)),
+                (g, account(None, Some(9), &[(1, 0, 4)], AccountStatus::InMemoryChange)),
+            ]),
         ];
         let paths = |addresses: &[Address]| {
             let mut paths = addresses
@@ -2874,86 +2859,165 @@ mod tests {
                     provider.state_root(hashed_state).unwrap()
                 })
                 .collect::<Vec<_>>();
-            let roots =
-                intermediate_state_roots(&provider, &pre_state, &transaction_states).unwrap();
+            let mut simulated = SimulatedState::default();
+            simulated.extend(&provider, &pre_state).unwrap();
+            let roots = simulated.intermediate_roots(&provider, &transaction_states).unwrap();
 
             assert_eq!(roots, expected);
             assert_eq!(
                 provider.account_prefixes.into_inner(),
-                [paths(&[a, c, e]), paths(&[b, d]), paths(&[a, d, e]), paths(&[b])]
+                [paths(&[a, c, e]), paths(&[b, d]), paths(&[a, d, e]), paths(&[b, g])]
             );
             roots
         };
-        let latest_roots = intermediate_roots(factory.latest().unwrap());
 
-        // Block 1 makes the genesis state historical: its trie nodes come from the reverts of
-        // block 1. The block changes accounts and slots that the transactions change, and `f` and
-        // slot 3 of `a`, whose trie paths the transactions do not revisit.
-        let block_state = BundleState::new(
-            [
+        // Block 1 is the parent of the transactions. Blocks 2 to 5 make its state historical. They
+        // change accounts and slots that the transactions change, and `f`, `h`, `i` and most slots
+        // of `a`, whose trie paths the transactions do not revisit. Each entry holds the balance
+        // of an account and its slots before and after the block.
+        let history = [
+            vec![(h, Some(50), Some(51), vec![])],
+            vec![
+                (a, Some(1), Some(1), vec![(1, 10, 99), (3, 30, 0)]),
+                (b, Some(2), Some(9), vec![]),
+                (d, Some(4), Some(4), vec![(1, 5, 0)]),
+                (e, None, Some(5), vec![(1, 0, 3)]),
+                (f, Some(6), Some(60), vec![]),
+            ],
+            // Destroys `a` with its storage. The storage tries of `e` and `g`, which do not exist
+            // at the parent, get branch nodes.
+            vec![
                 (
                     a,
-                    Some(info(1)),
-                    Some(info(1)),
-                    [(slot(1), (slot(10), slot(99))), (slot(3), (slot(30), slot(0)))]
-                        .into_iter()
+                    Some(1),
+                    None,
+                    (1..=64)
+                        .filter(|key| *key != 3)
+                        .map(|key| (key, if key == 1 { 99 } else { key * 10 }, 0))
                         .collect(),
                 ),
-                (b, Some(info(2)), Some(info(9)), Default::default()),
-                (
-                    d,
-                    Some(info(4)),
-                    Some(info(4)),
-                    [(slot(1), (slot(5), slot(0)))].into_iter().collect(),
-                ),
-                (e, None, Some(info(5)), [(slot(1), (slot(0), slot(3)))].into_iter().collect()),
-                (f, Some(info(6)), Some(info(60)), Default::default()),
+                (e, Some(5), Some(5), (2..=41).map(|key| (key, 0, key)).collect()),
+                (g, None, Some(7), (1..=40).map(|key| (key, 0, key)).collect()),
             ],
-            [[
-                (a, None, vec![(slot(1), slot(10)), (slot(3), slot(30))]),
-                (b, Some(Some(info(2))), vec![]),
-                (d, None, vec![(slot(1), slot(5))]),
-                (e, Some(None), vec![(slot(1), slot(0))]),
-                (f, Some(Some(info(6))), vec![]),
-            ]],
-            [],
-        );
-        let latest = factory.latest().unwrap();
-        let hashed_state = latest.hashed_post_state(&block_state).unwrap();
-        let (_, trie_updates) = latest.state_root_with_updates(hashed_state.clone()).unwrap();
-        // The reverts of block 1 hold nodes of the account trie and of the storage trie of `a`.
-        assert!(!trie_updates.account_nodes.is_empty());
-        assert!(!trie_updates.storage_tries[&keccak256(a)].storage_nodes.is_empty());
-        let block = Block {
-            header: Header {
-                parent_hash: factory.chain_spec().genesis_hash(),
-                number: 1,
+            // Recreates `a` with other storage.
+            vec![(a, None, Some(1), vec![(1, 0, 7), (200, 0, 5)]), (h, Some(51), Some(52), vec![])],
+            vec![
+                (a, Some(1), Some(1), vec![(2, 0, 21)]),
+                (b, Some(9), Some(10), vec![]),
+                (i, Some(60), None, vec![]),
+            ],
+        ];
+        let mut blocks = Vec::new();
+        let mut parent_hash = chain_spec.genesis_hash();
+        let mut latest_roots = Vec::new();
+        let mut storage_tries_with_nodes = Vec::new();
+        for (number, changes) in (1..).zip(&history) {
+            let block_state = BundleState::new(
+                changes.iter().map(|(address, original, present, slots)| {
+                    (
+                        *address,
+                        original.map(info),
+                        present.map(info),
+                        slots
+                            .iter()
+                            .map(|(key, from, to)| (slot(*key), (slot(*from), slot(*to))))
+                            .collect(),
+                    )
+                }),
+                [changes.iter().map(|(address, original, present, slots)| {
+                    (
+                        *address,
+                        (original != present).then(|| original.map(info)),
+                        slots
+                            .iter()
+                            .map(|(key, from, _)| (slot(*key), slot(*from)))
+                            .collect::<Vec<_>>(),
+                    )
+                })],
+                [],
+            );
+            let latest = factory.latest().unwrap();
+            let hashed_state = latest.hashed_post_state(&block_state).unwrap();
+            let (_, trie_updates) = latest.state_root_with_updates(hashed_state.clone()).unwrap();
+            assert!(!trie_updates.account_nodes.is_empty());
+            storage_tries_with_nodes.extend(
+                trie_updates
+                    .storage_tries
+                    .iter()
+                    .filter(|(_, storage_trie)| !storage_trie.storage_nodes.is_empty())
+                    .map(|(hashed_address, _)| *hashed_address),
+            );
+            let block = SealedBlock::seal_slow(Block {
+                header: Header { parent_hash, number, ..Default::default() },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let provider_rw = factory.provider_rw().unwrap();
-        provider_rw
-            .save_blocks(&SaveBlocksInput::new(
-                vec![ExecutedBlock::new(
-                    Arc::new(RecoveredBlock::new_sealed(SealedBlock::seal_slow(block), Vec::new())),
-                    Arc::new(BlockExecutionOutput { state: block_state, ..Default::default() }),
-                    SortedTrieData::new(
-                        Arc::new(hashed_state.into_sorted()),
-                        Arc::new(trie_updates.into_sorted()),
-                    ),
-                )],
-                0,
-                0,
-                1,
-                1,
-            ))
-            .unwrap();
-        provider_rw.commit().unwrap();
-        let historical =
-            BlockchainProvider::new(factory).unwrap().history_by_block_number(0).unwrap();
+            });
+            parent_hash = block.hash();
+            let block = ExecutedBlock::new(
+                Arc::new(RecoveredBlock::new_sealed(block, Vec::new())),
+                Arc::new(BlockExecutionOutput { state: block_state, ..Default::default() }),
+                SortedTrieData::new(
+                    Arc::new(hashed_state.into_sorted()),
+                    Arc::new(trie_updates.into_sorted()),
+                ),
+            );
+            let provider_rw = factory.provider_rw().unwrap();
+            provider_rw
+                .save_blocks(&SaveBlocksInput::new(
+                    vec![block.clone()],
+                    number - 1,
+                    number - 1,
+                    number,
+                    number,
+                ))
+                .unwrap();
+            provider_rw.commit().unwrap();
+            blocks.push(block);
 
-        assert_eq!(intermediate_roots(historical), latest_roots);
+            if number == 1 {
+                latest_roots = intermediate_roots(factory.latest().unwrap());
+            } else {
+                let historical = BlockchainProvider::new(factory.clone())
+                    .unwrap()
+                    .history_by_block_number(1)
+                    .unwrap();
+                assert_eq!(intermediate_roots(historical), latest_roots, "database tip {number}");
+            }
+        }
+        // The reverts hold nodes of the storage tries of `a`, `e` and `g`.
+        for address in [a, e, g] {
+            assert!(storage_tries_with_nodes.contains(&keccak256(address)));
+        }
+
+        // The same history with the state trie behind the database tip, completed by the in-memory
+        // blocks. With the state trie at genesis, the parent is an in-memory block above the
+        // anchor.
+        for state_trie_tip in [0, 1, 3] {
+            let (factory, in_memory_state_writer) =
+                create_test_provider_factory_with_in_memory_state_writer(chain_spec.clone());
+            init_genesis(&factory).unwrap();
+            let provider_rw = factory.provider_rw().unwrap();
+            provider_rw
+                .save_blocks(&SaveBlocksInput::new(blocks.clone(), 0, 0, 5, state_trie_tip))
+                .unwrap();
+            provider_rw.commit().unwrap();
+            let mut canonical_in_memory_state_writer = CanonicalInMemoryStateWriter::new(
+                factory.chain_info_headers().unwrap(),
+                in_memory_state_writer,
+            );
+            let provider = BlockchainProvider::with_canonical_in_memory_state(
+                factory,
+                canonical_in_memory_state_writer.canonical_in_memory_state().clone(),
+            );
+            canonical_in_memory_state_writer.update_chain(NewCanonicalChain::Commit {
+                new: blocks[state_trie_tip as usize..].to_vec(),
+            });
+
+            assert_eq!(
+                intermediate_roots(provider.history_by_block_number(1).unwrap()),
+                latest_roots,
+                "state trie tip {state_trie_tip}"
+            );
+        }
     }
 
     /// `debug_executionWitness` moves its tracing permit into the blocking task that executes the

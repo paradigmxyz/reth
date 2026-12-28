@@ -786,6 +786,27 @@ impl SimulatedState {
         Arc::make_mut(&mut self.trie_input.nodes).extend_ref_and_sort(&updates.clone_into_sorted());
         Ok((root, updates))
     }
+
+    /// Adds the changes of each transaction in order and returns the state root after each one.
+    ///
+    /// Each root revisits only the paths changed since the previous root.
+    pub fn intermediate_roots(
+        &mut self,
+        provider: &(impl StateRootProvider + HashedPostStateProvider),
+        transaction_states: &[BundleState],
+    ) -> Result<Vec<B256>, EthApiError> {
+        transaction_states
+            .iter()
+            .map(|changes| {
+                if is_cancelled() {
+                    return Err(EthApiError::InternalEthError)
+                }
+                self.extend(provider, changes)?;
+                let (root, _) = self.state_root_with_updates(provider)?;
+                Ok(root)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
