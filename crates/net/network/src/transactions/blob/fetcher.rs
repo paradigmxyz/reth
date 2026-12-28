@@ -518,8 +518,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     // whether its cells are being fetched.
     fn announce(&mut self, hash: B256, peer: PeerId, mask: BlobCellMask) -> bool {
         let now = Instant::now();
-        // A fresh announcement starts a new fetch rather than joining one the next sweep removes.
-        if self.pending.get(&hash).is_some_and(|pending| pending.is_expired(now)) {
+        // A fresh announcement starts a new fetch rather than joining one the next sweep removes,
+        // unless fetching is paused, as resuming restarts its time.
+        if !self.paused && self.pending.get(&hash).is_some_and(|pending| pending.is_expired(now)) {
             self.remove(&hash);
         }
         if mask.count() == 0 {
@@ -2337,12 +2338,13 @@ mod tests {
         manager.blob_fetcher.announce(hash, PeerId::random(), BlobCellMask::ALL);
         assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
 
-        // The sync ends after the fetch would have expired.
+        // Another peer announces it, and the sync ends, after the fetch would have expired.
         manager.blob_fetcher.pending.get_mut(&hash).unwrap().created -= PENDING_TTL;
         manager.blob_fetcher.last_expiry -= EXPIRY_INTERVAL;
+        manager.blob_fetcher.announce(hash, PeerId::random(), BlobCellMask::ALL);
         network.handle().update_sync_state(SyncState::Idle);
         assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
-        assert!(manager.blob_fetcher.pending.contains_key(&hash));
+        assert_eq!(manager.blob_fetcher.pending[&hash].providers.len(), 2);
     }
 
     #[reth_concurrency::test]
