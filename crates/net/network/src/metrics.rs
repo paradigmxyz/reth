@@ -239,8 +239,8 @@ pub struct TransactionsManagerMetrics {
     ///
     /// Duration in seconds.
     pub(crate) acc_duration_poll_fetch_events: Gauge,
-    /// Accumulated time spent streaming and propagating transactions that were successfully
-    /// imported into the pool, in one call to poll the
+    /// Accumulated time spent propagating transactions that were successfully imported into the
+    /// pool, in one call to poll the
     /// [`TransactionsManager`](crate::transactions::TransactionsManager) future.
     ///
     /// Duration in seconds.

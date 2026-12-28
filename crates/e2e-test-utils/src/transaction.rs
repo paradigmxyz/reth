@@ -1,11 +1,7 @@
 use alloy_consensus::{
     EnvKzgSettings, EthereumTxEnvelope, SidecarBuilder, SimpleCoder, TxEip4844Variant, TxEnvelope,
 };
-use alloy_eips::{
-    eip4844::Blob,
-    eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
-    eip7702::SignedAuthorization,
-};
+use alloy_eips::{eip7594::BlobTransactionSidecarVariant, eip7702::SignedAuthorization};
 use alloy_network::{
     eip2718::Encodable2718, Ethereum, EthereumWallet, NetworkTransactionBuilder,
     TransactionBuilder4844,
@@ -15,6 +11,7 @@ use alloy_rpc_types_eth::{Authorization, TransactionInput, TransactionRequest};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use eyre::Ok;
+use reth_transaction_pool::test_utils::blob_sidecar;
 
 /// Helper for transaction operations
 #[derive(Debug)]
@@ -140,18 +137,13 @@ impl TransactionTestContext {
     ) -> eyre::Result<TxEnvelope> {
         let mut tx = tx(chain_id, 210000, None, None, nonce, Some(20e9 as u128));
         let address = wallet.address();
-        let blobs = (0..blobs)
+        let factors = (0..blobs)
             .map(|index| {
-                // Each value fills the low bytes of its own field element, keeping it below the
-                // modulus.
-                let mut blob = Blob::default();
-                blob[31] = index;
-                blob[44..64].copy_from_slice(address.as_slice());
-                blob[88..96].copy_from_slice(&nonce.to_be_bytes());
-                blob
+                // These 29 bytes stay below the modulus.
+                U256::from_be_slice(&[&[index], address.as_slice(), &nonce.to_be_bytes()].concat())
             })
-            .collect();
-        let sidecar = BlobTransactionSidecarEip7594::try_from_blobs(blobs)?;
+            .collect::<Vec<_>>();
+        let (sidecar, _) = blob_sidecar(&factors);
         tx.set_blob_sidecar(BlobTransactionSidecarVariant::Eip7594(sidecar));
         tx.set_max_fee_per_blob_gas(15e9 as u128);
         Ok(Self::sign_tx(wallet, tx).await)

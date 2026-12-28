@@ -1,19 +1,22 @@
-use alloy_eips::{eip2930::AccessListItem, eip7702::Authorization, BlockId};
+use alloy_eips::{eip2930::AccessListItem, eip7702::Authorization};
 use alloy_primitives::{bytes, U256};
 use alloy_provider::{
-    network::{
-        Ethereum, EthereumWallet, NetworkWallet, TransactionBuilder, TransactionBuilder7702,
-    },
-    Provider, SendableTx,
+    network::{TransactionBuilder, TransactionBuilder7702},
+    Provider,
 };
 use alloy_rpc_types_eth::TransactionRequest;
 use alloy_signer::SignerSync;
 use eyre::{ensure, eyre};
 use rand::{seq::IndexedRandom, Rng};
 use reqwest::{header, RequestBuilder, Response, StatusCode};
-use reth_e2e_test_utils::{node::Finality, wallet::Wallet, NodeHelperType};
+use reth_e2e_test_utils::{
+    node::Finality,
+    wallet::{TestAccount, Wallet},
+    NodeHelperType,
+};
 use reth_ethereum_primitives::TxType;
 use reth_node_ethereum::EthereumNode;
+use reth_primitives_traits::BlockBody;
 use reth_rpc_builder::auth::AuthServerHandle;
 use reth_rpc_layer::secret_to_bearer_header;
 use ssz::{Decode, Encode};
@@ -30,29 +33,25 @@ pub(crate) async fn advance_with_random_transactions(
 ) -> eyre::Result<()> {
     node.set_finality(if finalize { Finality::Head } else { Finality::Keep });
     let provider = node.rpc_provider();
-    let signers = Wallet::new(1).with_chain_id(provider.get_chain_id().await?).wallet_gen();
+    let mut account = Wallet::default().with_chain_id(provider.get_chain_id().await?).account(0);
 
     // simple contract which writes to storage on any call
     let dummy_bytecode = bytes!(
         "6080604052348015600f57600080fd5b50602880601d6000396000f3fe4360a09081523360c0526040608081905260e08152902080805500fea164736f6c6343000810000a"
     );
-    let mut call_destinations = signers.iter().map(|s| s.address()).collect::<Vec<_>>();
+    let mut call_destinations = vec![account.address()];
 
     for _ in 0..num_blocks {
         let tx_count = rng.random_range(1..20);
 
-        let mut pending = vec![];
+        // After a reorg, the pool can hold transactions of the replaced blocks.
+        account.sync_nonce(&provider).await?;
+        let mut pooled = vec![];
         for _ in 0..tx_count {
-            let signer = signers.choose(rng).unwrap();
             let tx_type = TxType::try_from(rng.random_range(0..=4) as u64).unwrap();
 
-            let nonce = provider
-                .get_transaction_count(signer.address())
-                .block_id(BlockId::pending())
-                .await?;
-
-            let mut tx =
-                TransactionRequest::default().with_from(signer.address()).with_nonce(nonce);
+            // The pool rejects some transactions, which then don't use up their nonce.
+            let mut tx = TransactionRequest::default().with_nonce(account.nonce());
 
             let should_create =
                 rng.random::<bool>() && !tx_type.is_eip4844() && !tx_type.is_eip7702();
@@ -65,7 +64,7 @@ pub(crate) async fn advance_with_random_transactions(
             }
 
             if matches!(tx_type, TxType::Legacy | TxType::Eip2930) {
-                tx = tx.with_gas_price(provider.get_gas_price().await?);
+                tx = tx.with_gas_price(TestAccount::DEFAULT_MAX_FEE_PER_GAS);
             }
 
             if rng.random::<bool>() || tx_type.is_eip2930() {
@@ -79,44 +78,32 @@ pub(crate) async fn advance_with_random_transactions(
             }
 
             if tx_type.is_eip7702() {
-                let signer = signers.choose(rng).unwrap();
                 let auth = Authorization {
-                    chain_id: U256::from(provider.get_chain_id().await?),
+                    chain_id: U256::from(account.chain_id()),
                     address: *call_destinations.choose(rng).unwrap(),
-                    nonce: provider
-                        .get_transaction_count(signer.address())
-                        .block_id(BlockId::pending())
-                        .await?,
+                    nonce: account.nonce(),
                 };
-                let sig = signer.sign_hash_sync(&auth.signature_hash())?;
+                let sig = account.signer().sign_hash_sync(&auth.signature_hash())?;
                 tx = tx.with_authorization_list(vec![auth.into_signed(sig)])
             }
 
-            let gas = provider
-                .estimate_gas(tx.clone())
-                .block(BlockId::pending())
-                .await
-                .unwrap_or(1_000_000);
-
-            tx.set_gas_limit(gas);
-
-            let SendableTx::Builder(tx) = provider.fill(tx).await? else { unreachable!() };
-            let tx =
-                NetworkWallet::<Ethereum>::sign_request(&EthereumWallet::new(signer.clone()), tx)
-                    .await?;
-
-            if let Ok(res) = provider.send_tx_envelope(tx).await {
-                pending.push(res);
+            let contract = should_create.then(|| account.next_contract_address());
+            let tx = account.sign_tx_bytes(tx).await;
+            if let Ok(hash) = node.rpc.inject_tx(tx).await {
+                account.next_nonce();
+                pooled.push((hash, contract));
             }
         }
 
-        node.advance_block().await?;
+        let payload = node.advance_block().await?;
 
-        for pending in pending {
-            let receipt = pending.get_receipt().await?;
-            if let Some(address) = receipt.contract_address {
-                call_destinations.push(address);
-            }
+        for (hash, contract) in pooled {
+            ensure!(
+                payload.block().body().contains_transaction(&hash),
+                "block {} is missing the pooled transaction {hash}",
+                payload.block().number
+            );
+            call_destinations.extend(contract);
         }
     }
 

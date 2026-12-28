@@ -92,12 +92,16 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// first 128 bytes do not lead to a `{` or a `[`. Only the four JSON whitespace characters are
 /// skipped, not for example form feed.
 pub fn classify_message(data: &[u8]) -> Option<(&[u8], bool)> {
-    let start =
-        data.iter().take(128).position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))?;
+    let start = data.iter().take(128).position(|byte| !is_json_whitespace(byte))?;
 
     match data[start] {
         b'{' => Some((&data[start..], true)),
         b'[' => Some((&data[start..], false)),
         _ => None,
     }
+}
+
+// Whether `byte` is one of the four whitespace characters of JSON.
+pub(crate) const fn is_json_whitespace(byte: &u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }

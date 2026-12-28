@@ -429,7 +429,7 @@ where
         out
     }
 
-    /// Returns only the first `max` transactions in the pool that can be propagated.
+    /// Returns up to `max` transactions in the pool that can be propagated, pending ones first.
     pub fn pooled_transactions_max(
         &self,
         max: usize,
@@ -440,7 +440,7 @@ where
 
         let pool = self.get_pool_data();
         let mut out = Vec::with_capacity(max.min(pool.all().len()));
-        out.extend(pool.all().transactions_iter().filter(|tx| tx.propagate).take(max).cloned());
+        out.extend(pool.propagatable_transactions_iter().take(max));
         out
     }
 
@@ -507,24 +507,18 @@ where
         );
     }
 
-    /// Extends the given vector with only the first `max` transactions in the pool that can be
-    /// propagated.
+    /// Extends the given vector with up to `max` transactions in the pool that can be propagated,
+    /// pending ones first.
     pub fn append_pooled_transactions_max(
         &self,
         max: usize,
         out: &mut Vec<Arc<ValidPoolTransaction<T::Transaction>>>,
     ) {
-        out.extend(
-            self.get_pool_data()
-                .all()
-                .transactions_iter()
-                .filter(|tx| tx.propagate)
-                .take(max)
-                .cloned(),
-        );
+        out.extend(self.get_pool_data().propagatable_transactions_iter().take(max));
     }
 
-    /// Returns only the first `max` hashes of transactions in the pool that can be propagated.
+    /// Returns up to `max` hashes of transactions in the pool that can be propagated, pending ones
+    /// first.
     pub fn pooled_transactions_hashes_max(&self, max: usize) -> Vec<TxHash> {
         if max == 0 {
             return Vec::new();
@@ -532,9 +526,7 @@ where
 
         let pool = self.get_pool_data();
         let mut out = Vec::with_capacity(max.min(pool.all().len()));
-        out.extend(
-            pool.all().transactions_iter().filter(|tx| tx.propagate).take(max).map(|tx| *tx.hash()),
-        );
+        out.extend(pool.propagatable_transactions_iter().take(max).map(|tx| *tx.hash()));
         out
     }
 
@@ -606,6 +598,14 @@ where
 
     /// Updates the entire pool after a new block was executed.
     pub fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, V::Block>) {
+        self.on_canonical_state_change_with_inclusion_hashes(update, std::iter::empty());
+    }
+
+    pub(crate) fn on_canonical_state_change_with_inclusion_hashes(
+        &self,
+        update: CanonicalStateUpdate<'_, V::Block>,
+        inclusion_hashes: impl Iterator<Item = B256>,
+    ) {
         trace!(target: "txpool", ?update, "updating pool on canonical state change");
 
         let block_info = update.block_info();
@@ -628,7 +628,7 @@ where
         self.delete_discarded_blobs(outcome.discarded.iter());
 
         // notify listeners about updates
-        self.notify_on_new_state(outcome);
+        self.notify_on_new_state(outcome, inclusion_hashes);
     }
 
     /// Performs account updates on the pool.
@@ -974,7 +974,11 @@ where
     }
 
     /// Notifies transaction listeners about changes once a block was processed.
-    fn notify_on_new_state(&self, outcome: OnNewCanonicalStateOutcome<T::Transaction>) {
+    fn notify_on_new_state(
+        &self,
+        outcome: OnNewCanonicalStateOutcome<T::Transaction>,
+        mut inclusion_hashes: impl Iterator<Item = B256>,
+    ) {
         trace!(target: "txpool", promoted=outcome.promoted.len(), discarded= outcome.discarded.len() ,"notifying listeners on state change");
 
         // notify about promoted pending transactions - emit hashes
@@ -1010,7 +1014,7 @@ where
         // broadcast specific transaction events
         self.with_event_listener(|listener| {
             for tx in &mined {
-                listener.mined(tx, block_hash);
+                listener.mined(tx, inclusion_hashes.next().unwrap_or(block_hash));
             }
             for tx in &promoted {
                 listener.pending(tx.hash(), None);
@@ -2838,5 +2842,49 @@ mod tests {
         assert_eq!(pool.pool_size().total, 0);
         assert!(pool.pool.event_listener.read().is_empty());
         assert!(!pool.pool.has_event_listeners());
+    }
+
+    #[reth_concurrency::test]
+    async fn limited_pooled_transactions_start_with_pending() {
+        let pool = testing_pool();
+        pool.set_block_info(BlockInfo {
+            pending_basefee: 100,
+            pending_blob_fee: Some(100),
+            ..Default::default()
+        });
+        let tx = || MockTransaction::eip1559().with_max_fee(100);
+        pool.add_transaction(TransactionOrigin::Private, tx()).await.unwrap();
+        let mut pending = B256Set::default();
+        let mut queued = B256Set::default();
+        for _ in 0..10 {
+            let txs = vec![
+                tx().with_max_fee(99),
+                MockTransaction::eip4844().with_max_fee(100).with_blob_fee(99),
+                tx().with_nonce(1),
+                tx(),
+            ];
+            pending.insert(*txs[3].get_hash());
+            queued.insert(*txs[2].get_hash());
+            for result in pool.add_transactions(TransactionOrigin::External, txs).await {
+                result.unwrap();
+            }
+        }
+        let size = pool.pool_size();
+        assert_eq!((size.pending, size.basefee, size.blob, size.queued), (11, 10, 10, 10));
+
+        let set = |hashes: Vec<TxHash>| hashes.into_iter().collect::<B256Set>();
+        assert_eq!(set(pool.pooled_transaction_hashes_max(10)), pending);
+        let all = pool.pooled_transaction_hashes_max(50);
+        assert_eq!(all.len(), 40);
+        assert_eq!(set(all), set(pool.pooled_transaction_hashes()));
+
+        let hashes = pool.pooled_transaction_hashes_max(30);
+        assert_eq!(hashes.len(), 30);
+        assert!(hashes.iter().all(|hash| !queued.contains(hash)));
+        let mut appended = Vec::new();
+        pool.pool.append_pooled_transactions_max(30, &mut appended);
+        for txs in [pool.pooled_transactions_max(30), appended] {
+            assert!(txs.iter().map(|tx| tx.hash()).eq(&hashes));
+        }
     }
 }
