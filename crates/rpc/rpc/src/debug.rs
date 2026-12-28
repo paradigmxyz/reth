@@ -137,6 +137,21 @@ where
         self.inner.blocking_task_guard.clone().acquire_owned().await
     }
 
+    /// Keep the IO permit with the blocking task even if the caller drops the request.
+    async fn read_raw_blocking<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Eth::Provider) -> reth_errors::ProviderResult<R> + Send + 'static,
+    ) -> RpcResult<R> {
+        let eth = self.eth_api();
+        let permit =
+            eth.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
+        let task = eth.spawn_blocking_io(move |eth| {
+            let _permit = permit;
+            Ok(read(eth.provider()))
+        });
+        task.await.map_err(Into::into)?.to_rpc_result()
+    }
+
     /// Traces every transaction of a block through the block executor, see
     /// [`Call::block_executor`](reth_rpc_eth_api::helpers::Call::block_executor).
     ///
@@ -1284,13 +1299,15 @@ where
     /// Handler for `debug_getRawBlock`
     async fn raw_block(&self, block_id: BlockId) -> RpcResult<Bytes> {
         let block = self
-            .provider()
-            .block_by_id(block_id)
-            .to_rpc_result()?
+            .read_raw_blocking(move |provider| {
+                let Some(block) = provider.block_by_id(block_id)? else { return Ok(None) };
+                let mut res = Vec::new();
+                block.encode(&mut res);
+                Ok(Some(res.into()))
+            })
+            .await?
             .ok_or(EthApiError::HeaderNotFound(block_id))?;
-        let mut res = Vec::new();
-        block.encode(&mut res);
-        Ok(res.into())
+        Ok(block)
     }
 
     /// Handler for `debug_getRawBlockAccessList`
@@ -1314,24 +1331,23 @@ where
     /// Handler for `debug_getRawTransactions`
     /// Returns the bytes of the transaction for the given hash.
     async fn raw_transactions(&self, block_id: BlockId) -> RpcResult<Vec<Bytes>> {
-        let block: RecoveredBlock<BlockTy<Eth::Primitives>> = self
-            .provider()
-            .block_with_senders_by_id(block_id, TransactionVariant::NoHash)
-            .to_rpc_result()?
-            .unwrap_or_default();
-        Ok(block.into_transactions_recovered().map(|tx| tx.encoded_2718().into()).collect())
+        self.read_raw_blocking(move |provider| {
+            let block = provider.block_with_senders_by_id(block_id, TransactionVariant::NoHash)?;
+            let txs = block.unwrap_or_default().into_transactions_recovered();
+            Ok(txs.map(|tx| tx.encoded_2718().into()).collect())
+        })
+        .await
     }
 
     /// Handler for `debug_getRawReceipts`
     async fn raw_receipts(&self, block_id: BlockId) -> RpcResult<Vec<Bytes>> {
-        Ok(self
-            .provider()
-            .receipts_by_block_id(block_id)
-            .to_rpc_result()?
-            .ok_or(EthApiError::HeaderNotFound(block_id))?
-            .into_iter()
-            .map(|receipt| ReceiptWithBloom::from(receipt).encoded_2718().into())
-            .collect())
+        self.read_raw_blocking(move |provider| {
+            let receipts = provider.receipts_by_block_id(block_id)?;
+            let encode = |receipt| ReceiptWithBloom::from(receipt).encoded_2718().into();
+            Ok(receipts.map(|receipts| receipts.into_iter().map(encode).collect()))
+        })
+        .await?
+        .ok_or_else(|| EthApiError::HeaderNotFound(block_id).into())
     }
 
     /// Handler for `debug_getBadBlocks`
@@ -2565,7 +2581,9 @@ mod tests {
 
     #[reth_concurrency::test]
     async fn debug_trace_transaction_counts_pruned_logs() {
-        let provider = MockEthProvider::default();
+        // Cached BALs are only used from Cancun on.
+        let provider = MockEthProvider::default()
+            .with_chain_spec(ChainSpecBuilder::mainnet().cancun_activated().build());
         let target = Address::with_last_byte(0x42);
         provider.add_account(
             target,
@@ -2587,7 +2605,15 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let tx_hash = *transactions[1].tx_hash();
-        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        let header = Header {
+            number: 1,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(0),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(B256::ZERO),
+            ..Default::default()
+        };
         let block_hash = header.hash_slow();
         provider.add_block(
             block_hash,
@@ -2778,5 +2804,124 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[reth_concurrency::test]
+    async fn raw_block_reads_wait_for_blocking_io_permits() {
+        let api = header_test_debug_api(1_000_000, Vec::new());
+        let mut block = header_test_block(|_| {});
+        let tx = Transaction::Legacy(TxLegacy::default());
+        let tx = TransactionSigned::new_unhashed(tx, Signature::test_signature());
+        block.body.transactions.push(tx.clone());
+        let receipt = reth_ethereum_primitives::Receipt::default();
+        let id = BlockId::number(block.header.number);
+        api.provider().add_receipts(block.header.number, vec![receipt.clone()]);
+        api.provider().add_block(block.header.hash_slow(), block.clone());
+
+        let guard = api.eth_api().blocking_io_request_semaphore();
+        let permits = guard.available_permits();
+        let held = guard.try_acquire_many(permits.try_into().unwrap()).unwrap();
+        let mut reads = std::pin::pin!(async {
+            futures::join!(api.raw_block(id), api.raw_transactions(id), api.raw_receipts(id))
+        });
+        assert!(futures::poll!(&mut reads).is_pending());
+        drop(held);
+        // Each waiting request is assigned a permit before it is polled again.
+        assert_eq!(guard.available_permits(), permits - 3);
+
+        let (raw, transactions, receipts) =
+            reth_concurrency::_async::time::timeout(Duration::from_secs(5), reads).await.unwrap();
+        assert_eq!(raw.unwrap(), alloy_rlp::encode(block));
+        assert_eq!(transactions.unwrap(), [tx.encoded_2718()]);
+        assert_eq!(receipts.unwrap(), [ReceiptWithBloom::from(receipt).encoded_2718()]);
+        assert_eq!(guard.available_permits(), permits);
+
+        guard.close();
+        assert_eq!(api.raw_block(id).await.unwrap_err(), EthApiError::InternalEthError.into());
+    }
+
+    #[reth_concurrency::test]
+    async fn cached_bal_is_not_used_before_cancun() {
+        let provider = MockEthProvider::default()
+            .with_chain_spec(ChainSpecBuilder::mainnet().shanghai_activated().build());
+        // Destroys itself, or returns slot 5 if it is called with data.
+        let contract = bytes!("36600657" "33ff" "5b60055460005260206000f3");
+        // Deploys the contract.
+        let init_code = [&bytes!("71")[..], &contract, &bytes!("6000526012600ef3")].concat();
+        // Creates the contract with `CREATE2`.
+        let factory_code =
+            [&bytes!("7a")[..], &init_code, &bytes!("6000526000601b60056000f500")].concat();
+        let factory = Address::with_last_byte(0x42);
+        let target = factory.create2_from_code(B256::ZERO, &init_code);
+        provider.extend_accounts([
+            (factory, ExtendedAccount::new(1, U256::ZERO).with_bytecode(factory_code.into())),
+            (
+                target,
+                ExtendedAccount::new(1, U256::ZERO)
+                    .with_bytecode(contract)
+                    .extend_storage([(B256::with_last_byte(5), U256::from(5))]),
+            ),
+        ]);
+        let key = generate_key(&mut generators::rng());
+        let calls = [(target, Bytes::new()), (factory, Bytes::new()), (target, bytes!("01"))];
+        let transactions = (0..)
+            .zip(calls)
+            .map(|(nonce, (to, input))| {
+                sign_tx_with_key_pair(
+                    key,
+                    Transaction::Legacy(TxLegacy {
+                        nonce,
+                        gas_limit: 200_000,
+                        to: to.into(),
+                        input,
+                        ..Default::default()
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let tx_hash = *transactions[2].tx_hash();
+        let header = Header {
+            number: 1,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(0),
+            ..Default::default()
+        };
+        let block_hash = header.hash_slow();
+        provider.add_block(
+            block_hash,
+            Block { header, body: BlockBody { transactions, ..Default::default() } },
+        );
+        let api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .modify_eth_state_cache_config(|config| config.cache_computed_bals = true)
+        .build();
+        api.get_block_access_list(block_hash.into()).await.unwrap().unwrap();
+        assert!(api.cache().get_bal(block_hash).await.unwrap().is_some());
+
+        let debug = DebugApi::new(
+            api,
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::empty(),
+        );
+        let trace = debug
+            .debug_trace_transaction(tx_hash, GethDebugTracingOptions::default())
+            .await
+            .unwrap();
+        // The same call on the state before the third transaction.
+        let call = TransactionRequest::default().to(target).input(bytes!("01").into());
+        let opts = GethDebugTracingCallOptions::default().with_tx_index(2);
+        let call_trace = debug.debug_trace_call(call, Some(block_hash.into()), opts).await.unwrap();
+
+        // The first two transactions destroy the contract and create it again, so slot 5 is zero.
+        for trace in [trace, call_trace] {
+            let DebugTrace::RawDefault(frame) = trace else { panic!("expected raw struct logs") };
+            assert_eq!(frame.return_value, Bytes::from(B256::ZERO));
+            assert!(!frame.failed);
+        }
     }
 }

@@ -134,7 +134,8 @@ not (
     test(=client::tests::concurrent_refreshes_do_not_interleave_sidecars) or
     test(=client::tests::failed_sidecar_download_flushes_received_bytes) or
     test(=client::tests::file_list_refresh_updates_clones_and_preserves_lazy_errors) or
-    test(=client::tests::lookups_without_fetch_use_existing_sidecars)
+    test(=client::tests::lookups_without_fetch_use_existing_sidecars) or
+    test(=client::tests::test_get_rejects_http_error_status)
   )) or
   (binary_id(=reth-era-downloader::it) and (
     test(=checksums::test_invalid_checksum_returns_error::test_case_1_nimbus) or
@@ -227,6 +228,8 @@ not (
     test(=manager::tests::incoming_handshake_failure_refreshes_pending_connection_metrics) or
     test(=manager::tests::queued_disconnect_only_closes_its_target_session) or
     test(=manager::tests::rejected_dials_release_slots_and_refill) or
+    test(=manager::tests::sessions_hash_broadcasts_accepted_from_every_peer) or
+    test(=session::active::tests::broadcasts_are_hashed_up_to_the_size_limit) or
     test(=session::active::tests::eth72_shared_cells_response_enforces_blob_limit) or
     test(=session::active::tests::get_snap_request_rejected_without_negotiated_snap) or
     test(=session::active::tests::handle_dropped_stream) or
@@ -304,7 +307,8 @@ not (
     test(=transactions::tests::test_relaxed_filter_ignores_unknown_tx_types) or
     test(=transactions::tests::test_session_closed_cleans_transaction_peer_state) or
     test(=transactions::tests::test_truncated_hash_announcement_not_marked_seen) or
-    test(=transactions::tests::test_tx_broadcasts_through_two_syncs)
+    test(=transactions::tests::test_tx_broadcasts_through_two_syncs) or
+    test(=transactions::tests::time_spent_propagating_is_recorded)
   )) or
   (binary_id(=reth-network-peers) and (
     test(=trusted_peer::tests::test_resolve_dns_node_record)
@@ -433,6 +437,7 @@ not (
     test(=init::tests::dump_state_v2_validates_both_genesis_changeset_segments_before_resetting) or
     test(=init::tests::fail_init_inconsistent_db) or
     test(=init::tests::init_genesis_history) or
+    test(=init::tests::init_genesis_keeps_invalid_eip7702_designator_code) or
     test(=init::tests::init_genesis_v2_unaligned_changeset_writers_resume_after_reopen) or
     test(=init::tests::init_genesis_v2_unaligned_changesets_unwind_to_genesis_after_reopen) or
     test(=init::tests::init_state_v2_rejects_import_at_existing_non_genesis_changeset_tip) or

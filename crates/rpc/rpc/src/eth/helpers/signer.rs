@@ -48,13 +48,11 @@ impl DevSigner {
     ) -> Vec<Box<dyn EthSigner<T, TxReq> + 'static>> {
         let mut signers = Vec::with_capacity(num as usize);
 
-        for i in 0..num {
-            let sk = MnemonicBuilder::<English>::default()
-                .phrase(mnemonic)
-                .index(i)
-                .expect("invalid derivation path")
-                .build()
-                .expect("failed to build signer from mnemonic");
+        // Deriving the seed from the mnemonic is slow by design. The iterator does it once and
+        // starts at index 0.
+        let keys = MnemonicBuilder::<English>::default().phrase(mnemonic).into_iter();
+        for sk in keys.take(num as usize) {
+            let sk = sk.expect("failed to build signer from mnemonic");
 
             let address = sk.address();
             let addresses = vec![address];
@@ -118,7 +116,7 @@ impl<T: Decodable2718, TxReq: SignableTxRequest<T>> EthSigner<T, TxReq> for DevS
 mod tests {
     use super::*;
     use alloy_consensus::Transaction;
-    use alloy_primitives::{Bytes, TxKind, U256};
+    use alloy_primitives::{address, Bytes, TxKind, U256};
     use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
     use reth_ethereum_primitives::TransactionSigned;
 
@@ -269,5 +267,21 @@ mod tests {
         assert!(txn_signed.is_ok());
 
         assert_eq!(Bytes::from(message), txn_signed.unwrap().input().0);
+    }
+
+    #[reth_concurrency::test]
+    fn mnemonic_signers_have_consecutive_indices() {
+        let signers = DevSigner::from_mnemonic::<TransactionSigned, TransactionRequest>(
+            "test test test test test test test test test test test junk",
+            3,
+        );
+        assert_eq!(
+            signers.iter().flat_map(|signer| signer.accounts()).collect::<Vec<_>>(),
+            [
+                address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
+                address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"),
+                address!("0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"),
+            ]
+        );
     }
 }

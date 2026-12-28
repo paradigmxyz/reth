@@ -24,7 +24,7 @@ pub use tokio::time::{
 };
 
 #[cfg(all(feature = "async-test", not(all(feature = "fuzz", dst))))]
-pub use tokio::time::{advance, pause};
+pub use tokio::time::{advance, pause, resume};
 
 #[cfg(all(feature = "fuzz", dst))]
 pub use crate::sync::time::Instant;
@@ -50,6 +50,14 @@ pub fn pause() {
 pub async fn advance(duration: Duration) {
     deterministic::advance_time(duration);
     tokio::task::yield_now().await;
+}
+
+/// Disables the paused-clock controls for the current simulation.
+///
+/// DST time stays virtual. Panics outside the runtime or if paused controls are not enabled.
+#[cfg(all(feature = "async-test", feature = "fuzz", dst))]
+pub fn resume() {
+    deterministic::resume_time();
 }
 
 /// A cancellable timer owned by the current runtime execution.
@@ -226,13 +234,18 @@ impl Interval {
     }
 
     /// Sets the next deadline, discarding any previously missed ticks.
-    fn reset_at(&mut self, deadline: Instant) {
+    pub fn reset_at(&mut self, deadline: Instant) {
         Pin::new(&mut self.sleep).reset(deadline);
     }
 
     /// Selects how the interval schedules the next deadline after missed ticks.
     pub const fn set_missed_tick_behavior(&mut self, behavior: MissedTickBehavior) {
         self.missed_tick_behavior = behavior;
+    }
+
+    /// Returns the interval between regular ticks.
+    pub const fn period(&self) -> Duration {
+        self.period
     }
 }
 
@@ -274,5 +287,26 @@ pub mod error {
         fn from(_: Elapsed) -> Self {
             io::ErrorKind::TimedOut.into()
         }
+    }
+}
+
+#[cfg(all(test, feature = "async-test"))]
+mod tests {
+    use super::*;
+    use crate::sync::Runtime;
+    use std::time::Duration;
+
+    #[test]
+    fn a_resumed_clock_can_be_paused_again() {
+        Runtime::new().run_async(|| async {
+            for _ in 0..2 {
+                // Panics if the clock is still paused.
+                pause();
+                let start = Instant::now();
+                advance(Duration::from_secs(30)).await;
+                assert_eq!(start.elapsed(), Duration::from_secs(30));
+                resume();
+            }
+        });
     }
 }

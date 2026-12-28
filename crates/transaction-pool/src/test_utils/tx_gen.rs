@@ -1,13 +1,13 @@
-use crate::{blobstore::BlobTransactionCellSidecar, EthPooledTransaction, PoolTransaction};
+use crate::{
+    blobstore::BlobTransactionCellSidecar, test_utils::blob_sidecar, EthPooledTransaction,
+    PoolTransaction,
+};
 use alloy_consensus::{
     SignableTransaction, Signed, TxEip1559, TxEip4844, TxEip4844WithSidecar, TxLegacy,
 };
 use alloy_eips::{
-    eip1559::MIN_PROTOCOL_BASE_FEE,
-    eip2718::Encodable2718,
-    eip2930::AccessList,
-    eip4844::{env_settings::EnvKzgSettings, Blob},
-    eip7594::BlobTransactionSidecarEip7594,
+    eip1559::MIN_PROTOCOL_BASE_FEE, eip2718::Encodable2718, eip2930::AccessList,
+    eip4844::env_settings::EnvKzgSettings, eip7594::BlobTransactionSidecarEip7594,
 };
 use alloy_primitives::{Address, Bytes, Signature, TxKind, B256, U256};
 use rand::{Rng, RngCore};
@@ -388,17 +388,13 @@ pub fn blob_tx_without_blobs_with_settings(
     nonce: u64,
     settings: &EnvKzgSettings,
 ) -> (EthPooledTransaction, BlobTransactionCellSidecar) {
-    let blobs = (0..blobs)
-        .map(|index| {
-            // The last byte of the first field element keeps it below the modulus.
-            let mut blob = Blob::default();
-            blob[31] = index;
-            blob
-        })
-        .collect();
-    let full =
-        BlobTransactionSidecarEip7594::try_from_blobs_with_settings(blobs, settings.get()).unwrap();
-    let cells = BlobTransactionCellSidecar::try_from_sidecar(&full, settings.get()).unwrap();
+    let (full, mut cells) = blob_sidecar(&(1..=blobs).map(U256::from).collect::<Vec<_>>());
+    if let EnvKzgSettings::Custom(settings) = settings {
+        let full =
+            BlobTransactionSidecarEip7594::try_from_blobs_with_settings(full.blobs, settings)
+                .unwrap();
+        cells = BlobTransactionCellSidecar::try_from_sidecar(&full, settings).unwrap();
+    }
     let tx = TxEip4844 {
         chain_id: 1,
         nonce,

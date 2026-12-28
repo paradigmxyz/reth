@@ -562,20 +562,11 @@ mod tests {
         let store = InMemoryBlobStore::default();
 
         let tx_hash = B256::random();
-        let (sidecar, versioned_hash, _) = eip7594_single_blob_sidecar();
-        store.insert(tx_hash, sidecar.into()).unwrap();
+        let (full, all) = fixture();
+        store.insert(tx_hash, BlobTransactionSidecarVariant::Eip7594(full.clone()).into()).unwrap();
 
         let cell_mask = BlobCellMask::from_bits((1u128 << 0) | (1u128 << 7));
-        let expected = store
-            .get_by_versioned_hashes_v4(&[versioned_hash], cell_mask)
-            .unwrap()
-            .pop()
-            .unwrap()
-            .unwrap()
-            .blob_cells
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .unwrap();
+        let expected = all.matching_cells(cell_mask).unwrap();
 
         assert_eq!(store.get_cells(tx_hash, cell_mask).unwrap(), Some(expected));
     }

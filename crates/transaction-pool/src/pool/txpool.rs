@@ -554,6 +554,19 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.basefee_pool.len() + self.queued_pool.len() + self.blob_pool.len()
     }
 
+    /// Returns an iterator over all transactions that can be propagated: pending ones first, then
+    /// those waiting for a lower fee, then queued ones.
+    pub(crate) fn propagatable_transactions_iter(
+        &self,
+    ) -> impl Iterator<Item = Arc<ValidPoolTransaction<T::Transaction>>> + '_ {
+        self.pending_pool
+            .all()
+            .chain(self.basefee_pool.all())
+            .chain(self.blob_pool.all())
+            .chain(self.queued_pool.all())
+            .filter(|tx| tx.propagate)
+    }
+
     /// Returns queued and pending transactions for the specified sender
     pub fn queued_and_pending_txs_by_sender(
         &self,
@@ -764,7 +777,6 @@ impl<T: TransactionOrdering> TxPool<T> {
         // Update the rest of block info (without triggering fee updates again)
         self.all_transactions.set_block_info(block_info);
 
-        self.update_transaction_type_metrics();
         self.metrics.performed_state_updates.increment(1);
 
         OnNewCanonicalStateOutcome {
@@ -775,7 +787,7 @@ impl<T: TransactionOrdering> TxPool<T> {
         }
     }
 
-    /// Update sub-pools size metrics.
+    /// Updates pool size and transaction type metrics.
     pub(crate) fn update_size_metrics(&self) {
         self.all_transactions.update_size_metrics();
         let stats = self.size();
@@ -788,6 +800,7 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.metrics.blob_pool_transactions.set(stats.blob as f64);
         self.metrics.blob_pool_size_bytes.set(stats.blob_size as f64);
         self.metrics.total_transactions.set(stats.total as f64);
+        self.update_transaction_type_metrics();
     }
 
     /// Updates transaction type metrics for the entire pool.
@@ -2535,12 +2548,16 @@ impl SenderInfo {
 mod tests {
     use super::*;
     use crate::{
-        test_utils::{MockOrdering, MockTransaction, MockTransactionFactory, MockTransactionSet},
+        test_utils::{
+            testing_pool, MockOrdering, MockTransaction, MockTransactionFactory, MockTransactionSet,
+        },
         traits::TransactionOrigin,
-        SubPoolLimit,
+        SubPoolLimit, TransactionPool,
     };
     use alloy_consensus::{Transaction, TxType};
     use alloy_primitives::address;
+    use metrics::atomics::AtomicU64;
+    use std::sync::atomic;
 
     #[reth_concurrency::test]
     fn test_insert_blob() {
@@ -4969,6 +4986,20 @@ mod tests {
         assert!(pool.pending_transactions().is_empty());
         assert!(pool.contains(v1.hash()));
         assert!(pool.contains(v3.hash()));
+    }
+
+    #[reth_concurrency::test]
+    async fn transaction_type_gauge_tracks_pool_changes() {
+        let pool = testing_pool();
+        let gauge = Arc::new(AtomicU64::new(0));
+        pool.inner().pool.write().metrics.total_eip1559_transactions = gauge.clone().into();
+        let count = || f64::from_bits(gauge.load(atomic::Ordering::Relaxed));
+
+        let added = pool.add_external_transaction(MockTransaction::eip1559()).await.unwrap();
+        assert_eq!(count(), 1.0);
+
+        pool.remove_transaction(added.hash).unwrap();
+        assert_eq!(count(), 0.0);
     }
 
     #[reth_concurrency::test]

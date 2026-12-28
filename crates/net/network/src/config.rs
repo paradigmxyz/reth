@@ -509,6 +509,9 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
     // Disable nat
     pub fn disable_nat(mut self) -> Self {
         self.nat = None;
+        if let Some(builder) = &mut self.discovery_v4_builder {
+            builder.external_ip_resolver(None);
+        }
         self
     }
 
@@ -958,6 +961,22 @@ mod tests {
         )
         .unwrap();
         assert!(local_enr.get_raw_rlp("snap").is_none());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn test_disable_nat_clears_discv4_resolver() {
+        let config = builder()
+            .external_ip_resolver(NatResolver::Any)
+            .disable_nat()
+            .build(NoopProvider::default());
+
+        assert!(config.nat.is_none());
+        assert!(config.discovery_v4_config.unwrap().external_ip_resolver.is_none());
+
+        let config =
+            builder().disable_discv4_discovery().disable_nat().build(NoopProvider::default());
+        assert!(config.discovery_v4_config.is_none());
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]

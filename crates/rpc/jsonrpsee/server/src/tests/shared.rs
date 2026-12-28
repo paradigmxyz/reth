@@ -430,7 +430,7 @@ async fn serve_drops_connection_with_unfinished_request_after_stop() {
     served.with_timeout(SHUTDOWN_GRACE_PERIOD * 2).await.unwrap().unwrap().unwrap_err();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stop_drops_connection_with_incomplete_body() {
     let (addr, server_handle) = server_with_handles().with_default_timeout().await.unwrap();
     let mut stream = TcpStream::connect(addr).with_default_timeout().await.unwrap().unwrap();
@@ -438,18 +438,22 @@ async fn stop_drops_connection_with_incomplete_body() {
     // Let the server read the request head.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
+    // Pause only for shutdown so Tokio can't fast-forward timeouts during socket setup.
+    tokio::time::pause();
     server_handle.stop().unwrap();
     server_handle.stopped().with_timeout(SHUTDOWN_GRACE_PERIOD * 2).await.unwrap();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stop_drops_http2_connection_without_settings() {
     let (addr, server_handle) = server_with_handles().with_default_timeout().await.unwrap();
     let mut stream = TcpStream::connect(addr).with_default_timeout().await.unwrap().unwrap();
     stream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
-    // Let the server read the preface.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait for the server's first byte without sending client SETTINGS.
+    stream.read_u8().with_default_timeout().await.unwrap().unwrap();
 
+    // Pause only for shutdown so Tokio can't fast-forward timeouts during socket setup.
+    tokio::time::pause();
     server_handle.stop().unwrap();
     server_handle.stopped().with_timeout(SHUTDOWN_GRACE_PERIOD * 2).await.unwrap();
 }
