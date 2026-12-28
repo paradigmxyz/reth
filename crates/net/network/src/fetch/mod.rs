@@ -240,13 +240,16 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         })
     }
 
+    /// Returns the connected peers that negotiated `snap/2`.
+    fn connected_snap_peers(&self) -> impl Iterator<Item = (&PeerId, &Peer)> {
+        self.peers
+            .iter()
+            .filter(|(_, peer)| !matches!(peer.state, PeerState::Closing) && peer.supports_snap)
+    }
+
     /// Returns the connected peers that negotiated `snap/2` and may have the requested data.
     fn snap_peers(&self, request: &SnapRequest) -> impl Iterator<Item = (&PeerId, &Peer)> {
-        self.peers.iter().filter(move |(peer_id, peer)| {
-            !matches!(peer.state, PeerState::Closing) &&
-                peer.supports_snap &&
-                !request.unavailable.contains(peer_id)
-        })
+        self.connected_snap_peers().filter(|(peer_id, _)| !request.unavailable.contains(peer_id))
     }
 
     /// Returns whether the queued request is a `snap/2` request that has to wait because the best
@@ -254,13 +257,33 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     ///
     /// The busy peer answers or times out within [`INITIAL_REQUEST_TIMEOUT`]. Older failures don't
     /// count, so peers that caught up are asked again.
-    fn is_held(&self, request: &DownloadRequest<N>) -> bool {
+    ///
+    /// Over a hundred requests can wait at once, so one scan of the queue ranks the peers only once
+    /// and keeps them in `ranked_peers`.
+    fn is_held(
+        &self,
+        request: &DownloadRequest<N>,
+        ranked_peers: &mut Option<Vec<((bool, bool), PeerId)>>,
+    ) -> bool {
         let DownloadRequest::GetSnap(request) = request else { return false };
-        self.snap_peers(request)
-            .min_by_key(|(peer_id, peer)| {
-                (self.snap_requests.failed_recently(peer_id), !peer.state.is_idle())
-            })
-            .is_some_and(|(_, peer)| !peer.state.is_idle())
+        ranked_peers
+            .get_or_insert_with(|| self.ranked_snap_peers())
+            .iter()
+            .find(|(_, peer_id)| !request.unavailable.contains(peer_id))
+            .is_some_and(|((_, is_busy), _)| *is_busy)
+    }
+
+    /// Returns the connected `snap/2` peers, best first, with whether each one recently failed a
+    /// request and whether it is busy.
+    fn ranked_snap_peers(&self) -> Vec<((bool, bool), PeerId)> {
+        let mut peers = Vec::new();
+        // `collect` would step through the map with `next`, which takes twice as long.
+        self.connected_snap_peers().for_each(|(peer_id, peer)| {
+            let has_failed = self.snap_requests.failed_recently(peer_id);
+            peers.push(((has_failed, !peer.state.is_idle()), *peer_id));
+        });
+        peers.sort_unstable_by_key(|(rank, _)| *rank);
+        peers
     }
 
     /// Returns the next action to return
@@ -274,7 +297,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             return PollAction::NoPeersAvailable
         }
 
-        let mut try_snap = true;
+        let mut ranked_snap_peers = None;
         let mut try_bals = true;
         let mut position = 0;
         while let Some(req) = self.queued_requests.get(position) {
@@ -282,19 +305,12 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 self.queued_requests.remove(position);
                 continue
             }
-            // If one request has to wait, so do later ones with the same hard requirement. Snap
-            // requests only share it until a peer fails them.
             let search = match req {
-                DownloadRequest::GetSnap(request) if request.unavailable.is_empty() => {
-                    std::mem::take(&mut try_snap)
-                }
+                // All need the same peers, so if one has to wait, so do later ones.
                 DownloadRequest::GetBlockAccessLists { .. } => std::mem::take(&mut try_bals),
-                _ => true,
+                _ => !self.is_held(req, &mut ranked_snap_peers),
             };
-            if search &&
-                !self.is_held(req) &&
-                let Some(peer_id) = self.next_best_peer(req.best_peer_requirements())
-            {
+            if search && let Some(peer_id) = self.next_best_peer(req.best_peer_requirements()) {
                 let req = self.queued_requests.remove(position).expect("valid request index");
                 let request = self.prepare_block_request(peer_id, req);
                 return PollAction::Ready(FetchAction::BlockRequest { peer_id, request })
@@ -501,9 +517,10 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     /// Caution: this expects that the peer is _not_ closed.
     fn followup_request(&mut self, peer_id: PeerId) -> Option<BlockResponseOutcome> {
         let peer = self.peers.get(&peer_id)?;
+        let mut ranked_snap_peers = None;
         let req_idx = self.queued_requests.iter().position(|req| {
             !req.is_canceled() &&
-                !self.is_held(req) &&
+                !self.is_held(req, &mut ranked_snap_peers) &&
                 peer.satisfies(&peer_id, &req.best_peer_requirements())
         })?;
         let req = self.queued_requests.remove(req_idx).expect("valid request index");
@@ -672,10 +689,10 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     }
 
     /// Queues a `snap/2` request again that a peer failed to serve, or completes it with that
-    /// failure if no connected peer is left to ask.
+    /// failure if no connected peer is left to ask. Drops it if its caller gave up.
     fn pass_on_snap_request(&mut self, request: SnapRequest) {
         let request = DownloadRequest::GetSnap(request);
-        if self.should_fail_fast(&request) {
+        if request.is_canceled() || self.should_fail_fast(&request) {
             request.send_err_response(RequestError::UnsupportedCapability);
         } else {
             // Ahead of new requests, but behind the retries of callers.
@@ -3617,5 +3634,16 @@ mod tests {
             assert_eq!(bal.await.unwrap_err(), RequestError::UnsupportedCapability);
             assert_eq!(snap.await.unwrap_err(), RequestError::UnsupportedCapability);
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn canceled_snap_requests_are_not_passed_on() {
+        let (mut fetcher, [first, busy]) = fetcher_with_snap_peers();
+        fetcher.peers.get_mut(&busy).unwrap().state = PeerState::GetBlockBodies;
+        let (message, canceled) = request_byte_code(&fetcher);
+        assert_eq!(poll_snap_request(&mut fetcher), Some((first, message)));
+        drop(canceled);
+        fetcher.on_session_closed(&first);
+        assert!(fetcher.queued_requests.is_empty());
     }
 }
