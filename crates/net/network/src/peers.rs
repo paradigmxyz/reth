@@ -1035,6 +1035,15 @@ impl PeersManager {
         }
     }
 
+    /// Called for an endpoint the node proved itself, when the record may not add a peer.
+    ///
+    /// Updates the address of a known peer. An unknown peer is not added.
+    pub(crate) fn update_known_peer_addr(&mut self, peer_id: PeerId, addr: PeerAddr) {
+        if self.peers.contains_key(&peer_id) {
+            self.add_peer(peer_id, addr, None);
+        }
+    }
+
     /// Marks the given peer as trusted.
     pub(crate) fn add_trusted_peer_id(&mut self, peer_id: PeerId) {
         self.trusted_peer_ids.insert(peer_id);
@@ -4218,6 +4227,15 @@ mod tests {
         peers.add_referred_peer(known, forged, Some(fork_id));
         assert_eq!(peers.peers[&known].addr, real);
         assert_eq!(peers.peers[&known].fork_id.as_deref(), Some(&fork_id));
+
+        // A proven endpoint that may not add a peer still updates a known one.
+        let moved = PeerAddr::from_tcp(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 30304));
+        let other = PeerId::random();
+        peers.update_known_peer_addr(known, moved);
+        peers.update_known_peer_addr(other, moved);
+        assert_eq!(peers.peers[&known].addr, moved);
+        assert_eq!(peers.peers[&known].fork_id.as_deref(), Some(&fork_id));
+        assert!(!peers.peers.contains_key(&other));
     }
 
     #[reth_concurrency::test]
