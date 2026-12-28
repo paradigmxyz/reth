@@ -2354,11 +2354,17 @@ impl<T: PoolTransaction> AllTransactions<T> {
         self.txs.is_empty()
     }
 
-    /// Asserts that the bijection between `by_hash` and `txs` is valid.
+    /// Asserts that the bijection between `by_hash` and `txs` is valid and that every authority
+    /// entry points at pooled transactions.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn assert_invariants(&self) {
         assert_eq!(self.by_hash.len(), self.txs.len(), "by_hash.len() != txs.len()");
-        assert!(self.auths.len() <= self.txs.len(), "auths.len() > txs.len()");
+        for (authority, hashes) in &self.auths {
+            assert!(!hashes.is_empty(), "empty auths entry for {authority:?}");
+            for hash in hashes {
+                assert!(self.by_hash.contains_key(hash), "auths entry {hash} not in pool");
+            }
+        }
     }
 }
 
@@ -5735,5 +5741,26 @@ mod tests {
         assert_eq!(t1.id().nonce, 1, "expected nonce 1, got {}", t1.id().nonce);
         assert_eq!(t2.id().nonce, 2, "expected nonce 2, got {}", t2.id().nonce);
         assert_eq!(t3.id().nonce, 3, "expected nonce 3, got {}", t3.id().nonce);
+    }
+
+    #[reth_concurrency::test]
+    fn test_invariants_hold_with_multiple_authorities() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+
+        let mut tx = f.validated(MockTransaction::eip7702());
+        tx.authority_ids = Some(vec![
+            f.ids.sender_id_or_create(Address::with_last_byte(0xa1)),
+            f.ids.sender_id_or_create(Address::with_last_byte(0xa2)),
+        ]);
+        let hash = *tx.hash();
+        pool.add_transaction(tx, U256::MAX, 0, None).unwrap();
+
+        assert_eq!(pool.all_transactions.auths.len(), 2);
+        pool.assert_invariants();
+
+        assert_eq!(pool.remove_transactions(vec![hash]).len(), 1);
+        assert!(pool.all_transactions.auths.is_empty());
+        pool.assert_invariants();
     }
 }
