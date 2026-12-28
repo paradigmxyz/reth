@@ -49,8 +49,9 @@ const RESOLVE_EXTERNAL_IP_INTERVAL: Duration = Duration::from_secs(60 * 5);
 pub struct Discovery {
     /// All nodes discovered via discovery protocol.
     ///
-    /// These nodes can be ephemeral and are updated via the discovery protocol.
-    discovered_nodes: LruMap<PeerId, PeerAddr>,
+    /// These nodes can be ephemeral and are updated via the discovery protocol. The flag marks an
+    /// address that comes from a discv4 referral, so its TCP port is not proven.
+    discovered_nodes: LruMap<PeerId, (PeerAddr, bool)>,
     /// Local ENR of the discovery v4 service (discv5 ENR has same [`PeerId`]).
     local_enr: NodeRecord,
     /// Handler to interact with the Discovery v4 service
@@ -406,14 +407,17 @@ impl Discovery {
         }
         let udp_addr = record.udp_addr();
         let addr = PeerAddr::new(tcp_addr, Some(udp_addr));
-        // Forward again only if the TCP endpoint changed, not just the UDP port.
-        if let Some(known) = self.discovered_nodes.get(&peer_id) &&
+        // Forward again only if the TCP endpoint changed, not just the UDP port. A proven record
+        // is also forwarded over a referred one, because the peers manager ignores a referral for
+        // a peer it already knows.
+        if let Some((known, known_is_referred)) = self.discovered_nodes.get(&peer_id) &&
+            (is_referred || !*known_is_referred) &&
             known.tcp().port() == tcp_addr.port() &&
             known.tcp().ip().to_canonical() == tcp_addr.ip().to_canonical()
         {
             return
         }
-        self.discovered_nodes.insert(peer_id, addr);
+        self.discovered_nodes.insert(peer_id, (addr, is_referred));
         self.queued_events.push_back(QueuedDiscoveryEvent {
             event: DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued { peer_id, addr, fork_id }),
             is_referred,
@@ -1161,7 +1165,7 @@ mod tests {
         discovery.on_discv4_update(DiscoveryUpdate::Added(forged));
         assert!(discovery.queued_events.is_empty());
         assert_eq!(
-            discovery.discovered_nodes.get(&known.id).map(|addr| addr.tcp().port()),
+            discovery.discovered_nodes.get(&known.id).map(|(addr, _)| addr.tcp().port()),
             Some(30303)
         );
     }
@@ -1187,6 +1191,12 @@ mod tests {
 
         discovery.on_discv4_update(DiscoveryUpdate::Added(referred));
         assert_eq!(discovery.queued_events.pop_front(), Some(added(referred, true)));
+
+        // A discv5 or DNS record proves the referred endpoint, so it is forwarded once.
+        discovery.on_node_record_update(referred, None, false);
+        assert_eq!(discovery.queued_events.pop_front(), Some(added(referred, false)));
+        discovery.on_node_record_update(referred, None, false);
+        assert!(discovery.queued_events.is_empty());
 
         let corrected = NodeRecord { tcp_port: 30303, ..referred };
         discovery.on_discv4_update(DiscoveryUpdate::Updated(corrected));
