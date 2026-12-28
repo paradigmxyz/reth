@@ -890,6 +890,7 @@ mod tests {
         ] {
             assert_eq!(ProofType::from_byte(ty.as_byte()), Some(ty));
         }
+        assert_eq!(ProofType::BlockProofHistoricalSummariesGloas.as_byte(), 4);
         assert_eq!(ProofType::from_byte(5), None);
     }
 
