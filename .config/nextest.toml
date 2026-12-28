@@ -229,6 +229,7 @@ not (
     test(=manager::tests::queued_disconnect_only_closes_its_target_session) or
     test(=manager::tests::rejected_dials_release_slots_and_refill) or
     test(=manager::tests::sessions_hash_broadcasts_accepted_from_every_peer) or
+    test(=session::active::tests::broadcasts_are_hashed_up_to_the_size_limit) or
     test(=session::active::tests::eth72_shared_cells_response_enforces_blob_limit) or
     test(=session::active::tests::get_snap_request_rejected_without_negotiated_snap) or
     test(=session::active::tests::handle_dropped_stream) or

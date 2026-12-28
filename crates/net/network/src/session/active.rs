@@ -97,13 +97,13 @@ const SHRINK_CAPACITY_THRESHOLD: usize = 64;
 /// command channels, advancing the sink, flushing the transport) amortize over a larger batch.
 const RECEIVE_MESSAGE_BUDGET: usize = 16;
 
-/// Limit for the in-memory size of the transactions that a session hashes per message.
+/// Limit for the in-memory size of the transactions that a session hashes per broadcast.
 ///
-/// Hashing can take several times as long as decoding and is wasted if the message is dropped
+/// Hashing can take several times as long as decoding and is wasted if the broadcast is dropped
 /// because the channel to the transactions manager is full. With this limit, a flood of broadcasts
 /// can't cost a session more time per received byte than decoding thousands of tiny transactions
 /// per message.
-const MAX_HASHED_TRANSACTIONS_SIZE: usize = 8 * 1024;
+const MAX_HASHED_BROADCAST_SIZE: usize = 8 * 1024;
 
 /// Soft limit for the total number of buffered outgoing broadcast items (e.g. transaction hashes).
 ///
@@ -306,13 +306,16 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
         }
 
         /// Processes a response received from the peer
+        ///
+        /// `$prepare` gets the message before it is sent on, if the request is still waiting.
         macro_rules! on_response {
-            ($resp:ident, $item:ident) => {{
+            ($resp:ident, $item:ident $(, $prepare:expr)?) => {{
                 let RequestPair { request_id, message } = $resp;
                 if let Some(req) = self.inflight_requests.remove(&request_id) {
                     match req.request {
                         RequestState::Waiting(PeerRequest::$item { response, .. }) => {
                             trace!(peer_id=?self.remote_peer_id, ?request_id, "received response from peer");
+                            $($prepare(&message);)?
                             let _ = response.send(Ok(message));
                             self.update_request_timeout(req.timestamp, Instant::now());
                         }
@@ -357,7 +360,7 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
             }
             EthMessage::Transactions(msg) => {
                 if self.hash_broadcasts {
-                    hash_transactions(&msg);
+                    hash_transactions(&msg, MAX_HASHED_BROADCAST_SIZE);
                 }
                 self.try_emit_broadcast(PeerMessage::ReceivedTransaction(msg)).into()
             }
@@ -386,8 +389,8 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
                 on_request!(req, PooledTransactions, GetPooledTransactions)
             }
             EthMessage::PooledTransactions(resp) => {
-                hash_transactions(&resp.message);
-                on_response!(resp, GetPooledTransactions)
+                // The transactions manager needs every hash to verify the response.
+                on_response!(resp, GetPooledTransactions, |txs| hash_transactions(txs, usize::MAX))
             }
             EthMessage::GetNodeData(req) => {
                 on_request!(req, NodeData, GetNodeData)
@@ -1425,13 +1428,13 @@ impl<N: NetworkPrimitives> Drop for QueuedOutgoingMessages<N> {
 /// Computes the hashes of received transactions, which cache them on first use.
 ///
 /// One transactions manager task handles the transactions of all sessions, so the hashes are
-/// computed on the session tasks. The manager computes those of the transactions beyond
-/// [`MAX_HASHED_TRANSACTIONS_SIZE`].
-fn hash_transactions<T: SignedTransaction>(transactions: &[T]) {
+/// computed on the session tasks. The manager computes those of the transactions beyond the first
+/// `max_size` bytes in memory.
+fn hash_transactions<T: SignedTransaction>(transactions: &[T], max_size: usize) {
     let mut size = 0;
     for tx in transactions {
         size += tx.size();
-        if size > MAX_HASHED_TRANSACTIONS_SIZE {
+        if size > max_size {
             break
         }
         let _ = tx.tx_hash();
@@ -2840,20 +2843,27 @@ mod tests {
         assert!(calculate_new_timeout(timeout, rtt * 2) < timeout * 2);
     }
 
-    #[test]
-    fn transactions_are_hashed_up_to_the_size_limit() {
+    #[reth_concurrency::test]
+    async fn broadcasts_are_hashed_up_to_the_size_limit() {
+        let mut builder = SessionBuilder::default();
+        let (mut session, _client_stream) = builder.connect_idle_peer().await;
         // `TransactionSigned::new_unhashed` computes the hash.
         let tx = TransactionSigned::Legacy(Signed::new_unhashed(
-            TxLegacy {
-                input: vec![0; MAX_HASHED_TRANSACTIONS_SIZE / 2].into(),
-                ..Default::default()
-            },
+            TxLegacy { input: vec![0; MAX_HASHED_BROADCAST_SIZE / 2].into(), ..Default::default() },
             Signature::test_signature(),
         ));
-        let transactions = [tx.clone(), tx];
-        hash_transactions(&transactions);
+        session.on_incoming_message(EthMessage::Transactions(vec![tx.clone(), tx].into()));
+
+        let Some(ActiveSessionMessage::ValidMessage {
+            message: PeerMessage::ReceivedTransaction(msg),
+            ..
+        }) = builder.active_session_rx.next().await
+        else {
+            panic!("expected a broadcast")
+        };
         // Only the debug output shows a missing hash, all other accessors compute it.
-        let hashed = transactions.map(|tx| !format!("{tx:?}").contains("<uninit>"));
+        let hashed =
+            msg.iter().map(|tx| !format!("{tx:?}").contains("<uninit>")).collect::<Vec<_>>();
         assert_eq!(hashed, [true, false]);
     }
 }
