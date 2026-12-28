@@ -1616,12 +1616,12 @@ impl Discv4Service {
         let fork_id = msg.eth_fork_id();
         let (record, old_fork_id, proven_record) = match self.kbuckets.entry(&key) {
             BucketEntry::Present(mut entry, _) => {
-                let proven = entry.value_mut().update_tcp_port_from_enr(&msg.enr);
+                let proven = entry.value_mut().update_tcp_port_from_enr(&msg.enr, remote_addr);
                 let id = entry.value_mut().update_with_fork_id(fork_id);
                 (entry.value().record, id, proven)
             }
             BucketEntry::Pending(mut entry, _) => {
-                let proven = entry.value_mut().update_tcp_port_from_enr(&msg.enr);
+                let proven = entry.value_mut().update_tcp_port_from_enr(&msg.enr, remote_addr);
                 let id = entry.value_mut().update_with_fork_id(fork_id);
                 (entry.value().record, id, proven)
             }
@@ -2855,9 +2855,21 @@ impl NodeEntry {
         Some(self.record)
     }
 
-    // Takes the TCP port for the stored IP family from the node's signed ENR. Returns the record
-    // if the ENR has a non-zero TCP port for that family, so the port is proven.
-    fn update_tcp_port_from_enr(&mut self, enr: &Enr<SecretKey>) -> Option<NodeRecord> {
+    // Takes the TCP port for the stored IP family from the signed ENR of a node with an endpoint
+    // proof, if the response came from the stored endpoint. The ENR proves the port only, not the
+    // IP. Returns the record if the ENR has a non-zero TCP port for that family, so the port is
+    // proven.
+    fn update_tcp_port_from_enr(
+        &mut self,
+        enr: &Enr<SecretKey>,
+        remote_addr: SocketAddr,
+    ) -> Option<NodeRecord> {
+        // IPv4 and IPv4-mapped IPv6 addresses can represent the same UDP endpoint.
+        let is_stored_endpoint = self.record.udp_port == remote_addr.port() &&
+            self.record.address.to_canonical() == remote_addr.ip().to_canonical();
+        if !self.has_endpoint_proof || !is_stored_endpoint {
+            return None
+        }
         let tcp_port =
             if self.record.address.to_canonical().is_ipv4() { enr.tcp4() } else { enr.tcp6() }
                 .filter(|port| *port != 0)?;
@@ -4552,8 +4564,25 @@ mod tests {
         let record = NodeRecord { tcp_port: 30303, ..remote.local_node_record };
         insert_proven_node(&mut service, record);
         service.send_enr_request(record);
-        let request_hash = service.pending_enr_requests[&record.id].echo_hash;
         let mut updates = service.update_stream().into_inner();
+
+        // The ENR proves no endpoint if it comes from another address or the entry has no proof.
+        let other = SocketAddr::new(Ipv4Addr::new(6, 6, 6, 6).into(), record.udp_port);
+        for (proven, from) in [(true, other), (false, record.udp_addr())] {
+            if let BucketEntry::Present(mut entry, _) = service.kbuckets.entry(&kad_key(record.id))
+            {
+                entry.value_mut().has_endpoint_proof = proven;
+            }
+            let request_hash = service.pending_enr_requests[&record.id].echo_hash;
+            let enr = remote.local_eip_868_enr.clone();
+            service.on_enr_response(EnrResponse { request_hash, enr }, from, record.id);
+            assert!(updates.try_recv().is_err());
+            service.send_enr_request(record);
+        }
+        let request_hash = service.pending_enr_requests[&record.id].echo_hash;
+        if let BucketEntry::Present(mut entry, _) = service.kbuckets.entry(&kad_key(record.id)) {
+            entry.value_mut().has_endpoint_proof = true;
+        }
 
         service.on_enr_response(
             EnrResponse { request_hash, enr: remote.local_eip_868_enr.clone() },
