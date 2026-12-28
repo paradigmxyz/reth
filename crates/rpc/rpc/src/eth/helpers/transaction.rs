@@ -1487,6 +1487,26 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn create_access_list_reports_hasclaim_outside_frame_transaction() {
+        let api = mock_frame_eth_api(AddressMap::default());
+        let module = reth_rpc_eth_api::EthApiServer::into_rpc(api);
+        let to = Address::repeat_byte(0x77);
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "eth_createAccessList",
+            "params": [
+                {"from": Address::repeat_byte(0x11), "to": to},
+                "latest",
+                // PUSH0 PUSH0 PUSH0 HASCLAIM. The access list inspector skips these opcodes.
+                {(to.to_string()): {"code": "0x5f5f5fb4"}},
+            ],
+        });
+        let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+        let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+        assert_eq!(response["result"]["error"], "EVM error: OpcodeNotFound");
+        assert_eq!(response["result"]["accessList"], serde_json::json!([]));
+    }
+
+    #[reth_concurrency::test]
     async fn eth_config_reports_pq_registration_predeploys_from_bogota() {
         let api = mock_eth_api_builder(
             AddressMap::default(),
