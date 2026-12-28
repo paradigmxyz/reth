@@ -302,7 +302,7 @@ impl<N: NetworkPrimitives> Swarm<N> {
                 };
                 if allow {
                     if is_referred {
-                        self.peers_mut().add_referred_peer(peer_id, addr);
+                        self.peers_mut().add_referred_peer(peer_id, addr, fork_id);
                     } else {
                         self.peers_mut().add_peer(peer_id, addr, fork_id);
                     }
@@ -310,7 +310,9 @@ impl<N: NetworkPrimitives> Swarm<N> {
             }
             StateAction::DiscoveredEnrForkId { peer_id, addr, fork_id } => {
                 if self.sessions.is_valid_fork_id(fork_id) {
-                    self.peers_mut().add_peer(peer_id, addr, Some(fork_id));
+                    // The record's TCP port may still be a referred one if the ENR has no TCP
+                    // key. A port taken from the ENR already arrived as `Updated`.
+                    self.peers_mut().add_referred_peer(peer_id, addr, Some(fork_id));
                 } else {
                     trace!(target: "net", ?peer_id, remote_fork_id=?fork_id, our_fork_id=?self.sessions.fork_id(), "fork id mismatch, removing peer");
                     self.peers_mut().remove_peer(peer_id);

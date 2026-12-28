@@ -1014,12 +1014,24 @@ impl PeersManager {
         self.add_peer_kind(peer_id, None, addr, fork_id)
     }
 
-    /// Called for a peer that another discv4 node referred.
+    /// Called for a peer whose TCP port the node did not prove itself, such as a peer that another
+    /// discv4 node referred.
     ///
-    /// The referred TCP port may be forged, so a known peer keeps its address.
-    pub(crate) fn add_referred_peer(&mut self, peer_id: PeerId, addr: PeerAddr) {
-        if !self.peers.contains_key(&peer_id) {
-            self.add_peer(peer_id, addr, None)
+    /// The TCP port may be forged, so a known peer keeps its address and only takes the `fork_id`
+    /// if one is provided. An unknown peer is added.
+    pub(crate) fn add_referred_peer(
+        &mut self,
+        peer_id: PeerId,
+        addr: PeerAddr,
+        fork_id: Option<ForkId>,
+    ) {
+        match self.peers.get_mut(&peer_id) {
+            Some(peer) => {
+                if let Some(fork_id) = fork_id {
+                    peer.fork_id = Some(Box::new(fork_id));
+                }
+            }
+            None => self.add_peer(peer_id, addr, fork_id),
         }
     }
 
@@ -4194,12 +4206,18 @@ mod tests {
         peers.add_peer_kind(known, Some(PeerKind::Static), real, None);
 
         // A referral may name a forged TCP port, so it only adds unknown peers.
-        peers.add_referred_peer(known, forged);
+        peers.add_referred_peer(known, forged, None);
         let unknown = PeerId::random();
-        peers.add_referred_peer(unknown, forged);
+        peers.add_referred_peer(unknown, forged, None);
 
         assert_eq!(peers.peers[&known].addr, real);
         assert_eq!(peers.peers[&unknown].addr, forged);
+
+        // An ENR fork ID update for a known peer sets the fork ID and keeps the address.
+        let fork_id = ForkId { hash: ForkHash([0xaa, 0xbb, 0xcc, 0xdd]), next: 0 };
+        peers.add_referred_peer(known, forged, Some(fork_id));
+        assert_eq!(peers.peers[&known].addr, real);
+        assert_eq!(peers.peers[&known].fork_id.as_deref(), Some(&fork_id));
     }
 
     #[reth_concurrency::test]
