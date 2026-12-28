@@ -660,8 +660,9 @@ where
         Bound::Unbounded => None,
     };
 
-    // Hash of the last block imported by this call, the parent of the next one.
-    let mut parent_hash = None;
+    // Checksums come from the same source as the files, so only the hash chain ties new blocks to
+    // the canonical chain.
+    let mut parent_hash = provider.block_hash(last_header_number)?;
 
     for block in &mut iter {
         let (header, body, receipts) = block?;
@@ -693,14 +694,7 @@ where
         // earlier import the block already has both persisted.
         let hash = header.hash_slow();
         if number > policy.headers_tip {
-            // The checksums come from the same source as the files, and receipts and execution are
-            // only checked against these headers, so the hash chain is what ties a new block to
-            // the canonical chain.
-            let parent = match parent_hash {
-                Some(hash) => Some(hash),
-                None => provider.block_hash(number - 1)?,
-            };
-            if parent != Some(header.parent_hash()) {
+            if parent_hash != Some(header.parent_hash()) {
                 eyre::bail!(
                     "block {number} in this ERA file does not build on block {}",
                     number - 1
@@ -1456,61 +1450,24 @@ mod tests {
         let folder = tempdir().unwrap();
         let mut hash_collector = Collector::new(4096, Some(folder.path().to_owned()));
 
-        // Genesis DB sits at height 0, but the first block is 5: a gap that must be rejected
-        // rather than appended (as a pre-merge `.era` import would otherwise produce).
-        let blocks = [5u64, 6].into_iter().map(|number| {
-            Ok((Header { number, ..Default::default() }, BlockBody::default(), None))
-        });
-
-        let result = process_iter::<_, Block, _, _>(
-            blocks,
-            &mut writer,
-            None,
-            &provider,
-            &mut hash_collector,
-            0..,
-            ImportPolicy { headers_tip: 0, is_receipt_verifiable: &|_| false },
-        );
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn process_iter_rejects_unlinked_headers() {
-        let pf = create_test_provider_factory();
-        init_genesis(&pf).unwrap();
-
-        // `None` links the block to the hash of the persisted chain tip or the block before it.
-        for parents in [
-            // The first block doesn't build on the persisted chain.
-            [Some(B256::repeat_byte(0xab)), None],
-            // The second block doesn't build on the first one.
-            [None, Some(B256::repeat_byte(0xab))],
+        let header = |number, parent_hash| Header { number, parent_hash, ..Default::default() };
+        for (headers, expected) in [
+            // Genesis DB sits at height 0, but the first block is 5: a gap that must be rejected
+            // rather than appended (as a pre-merge `.era` import would otherwise produce).
+            (
+                vec![header(5, B256::ZERO)],
+                "non-contiguous ERA import: expected block 1, got 5; the execution database must \
+                 be synced up to block 4 before importing this file",
+            ),
+            // Consecutive numbers, but the parent is not the persisted tip or the previous block.
+            (vec![header(1, B256::ZERO)], "block 1 in this ERA file does not build on block 0"),
+            (
+                vec![header(1, MAINNET_GENESIS_HASH), header(2, B256::ZERO)],
+                "block 2 in this ERA file does not build on block 1",
+            ),
         ] {
-            let static_file_provider = pf.static_file_provider();
-            let mut writer =
-                static_file_provider.latest_writer(StaticFileSegment::Headers).unwrap();
-            let provider = pf.database_provider_rw().unwrap();
-            let folder = tempdir().unwrap();
-            let mut hash_collector = Collector::new(4096, Some(folder.path().to_owned()));
-
-            let mut parent_hash = provider.block_hash(0).unwrap().unwrap();
-            let blocks: Vec<eyre::Result<EraBlock<Header, BlockBody, Receipt>>> = [1u64, 2]
-                .into_iter()
-                .zip(parents)
-                .map(|(number, parent)| {
-                    let header = Header {
-                        number,
-                        parent_hash: parent.unwrap_or(parent_hash),
-                        ..Default::default()
-                    };
-                    parent_hash = header.hash_slow();
-                    Ok((header, BlockBody::default(), None))
-                })
-                .collect();
-
             let result = process_iter::<_, Block, _, _>(
-                blocks.into_iter(),
+                headers.into_iter().map(|header| Ok((header, BlockBody::default(), None))),
                 &mut writer,
                 None,
                 &provider,
@@ -1519,7 +1476,7 @@ mod tests {
                 ImportPolicy { headers_tip: 0, is_receipt_verifiable: &|_| false },
             );
 
-            assert!(result.is_err(), "unlinked headers were imported: {result:?}");
+            assert_eq!(result.unwrap_err().to_string(), expected);
         }
     }
 
