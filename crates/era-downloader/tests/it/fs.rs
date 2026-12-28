@@ -1,5 +1,6 @@
 use alloy_primitives::hex::ToHexExt;
 use futures_util::StreamExt;
+use reth_era::era1::types::execution::MAX_BLOCKS_PER_ERA1;
 use reth_era_downloader::{read_dir, read_era_dir};
 use sha2::Digest;
 use tokio::fs;
@@ -130,6 +131,51 @@ async fn test_streaming_from_local_directory_accepts_supported_filename_variants
     let actual = stream.next().await.unwrap().expect("should be ok");
     assert_eq!(actual, folder.join(file_name).into_boxed_path());
     assert!(stream.next().await.is_none(), "no extra files should be streamed");
+}
+
+#[reth_concurrency::test]
+async fn test_streaming_sparse_local_archives_matches_checksum_indices() {
+    let dir = tempfile::tempdir().unwrap();
+    let checksums = [b"a", b"b", b"c", b"d", b"e"]
+        .map(|contents| sha2::Sha256::digest(contents).encode_hex())
+        .join("\n");
+    fs::write(dir.path().join("checksums.txt"), checksums).await.unwrap();
+
+    let later = dir.path().join("mainnet-00004-aaaaaaaa.era1");
+    let earlier = dir.path().join("mainnet-00002-bbbbbbbb.era1");
+    for (path, contents) in [(&later, b"e"), (&earlier, b"c")] {
+        fs::write(path, contents).await.unwrap();
+    }
+
+    let mut stream = read_dir(dir.path().to_owned(), MAX_BLOCKS_PER_ERA1 as u64).unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), earlier);
+    assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), later);
+    assert!(stream.next().await.is_none());
+}
+
+#[reth_concurrency::test]
+async fn test_duplicate_local_archive_does_not_consume_the_next_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let checksums = [CONTENTS_0, CONTENTS_1]
+        .map(|contents| sha2::Sha256::digest(contents).encode_hex())
+        .join("\n");
+    fs::write(dir.path().join("checksums.txt"), checksums).await.unwrap();
+    for (name, contents) in [
+        ("mainnet-00000-aaaaaaaa.era1", CONTENTS_0),
+        ("mainnet-00000-bbbbbbbb.era1", CONTENTS_0),
+        ("mainnet-00001-cccccccc.era1", CONTENTS_1),
+    ] {
+        fs::write(dir.path().join(name), contents).await.unwrap();
+    }
+
+    let mut stream = read_dir(dir.path().to_owned(), 0).unwrap();
+    stream.next().await.unwrap().unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap_err().to_string(), "Duplicate ERA file index 0");
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().as_ref(),
+        dir.path().join("mainnet-00001-cccccccc.era1")
+    );
+    assert!(stream.next().await.is_none());
 }
 
 /// Consensus `.era` files are streamed in ascending era order without requiring a `checksums.txt`,

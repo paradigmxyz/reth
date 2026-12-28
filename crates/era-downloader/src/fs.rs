@@ -7,7 +7,10 @@ use reth_fs_util as fs;
 use sha2::{Digest, Sha256};
 use std::{fmt::Debug, fs::DirEntry, io, io::BufRead, path::Path, str::FromStr};
 
-/// Creates a new ordered asynchronous [`Stream`] of ERA1 files read from `dir`.
+/// Creates an ordered stream of checksum-verified ERA1 and ERE files read from `dir`.
+///
+/// Lines in `checksums.txt` are indexed by era number starting at zero. Gaps between local
+/// archives skip the corresponding checksum lines.
 pub fn read_dir(
     dir: impl AsRef<Path> + Send + Sync + 'static,
     start_from: BlockNumber,
@@ -29,16 +32,24 @@ pub fn read_dir(
     let mut checksums = checksums.ok_or_eyre("Missing file `checksums.txt` in the `dir`")?;
 
     let start_index = start_from as usize / BLOCKS_PER_FILE;
-    for _ in 0..start_index {
-        // skip the first entries in the checksums iterator so that both iters align
+    let mut next_checksum = 0;
+    while next_checksum < start_index {
         checksums.next().transpose()?.ok_or_eyre("Got less checksums than ERA files")?;
+        next_checksum += 1;
     }
 
     Ok(stream::iter(entries.into_iter().skip_while(move |(n, _)| *n < start_index).map(
-        move |(_, path)| {
+        move |(number, path)| {
+            eyre::ensure!(number >= next_checksum, "Duplicate ERA file index {number}");
+            while next_checksum < number {
+                let skipped = checksums.next().ok_or_eyre("Got less checksums than ERA files")?;
+                next_checksum += 1;
+                skipped?;
+            }
             let expected_checksum =
-                checksums.next().transpose()?.ok_or_eyre("Got less checksums than ERA files")?;
-            let expected_checksum = hex::decode(expected_checksum)?;
+                checksums.next().ok_or_eyre("Got less checksums than ERA files")?;
+            next_checksum += 1;
+            let expected_checksum = hex::decode(expected_checksum?)?;
 
             let mut hasher = Sha256::new();
             let mut reader = io::BufReader::new(fs::open(&path)?);
