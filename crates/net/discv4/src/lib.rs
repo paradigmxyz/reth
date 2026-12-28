@@ -1614,21 +1614,21 @@ impl Discv4Service {
 
         let key = kad_key(id);
         let fork_id = msg.eth_fork_id();
-        let (record, old_fork_id, corrected_record) = match self.kbuckets.entry(&key) {
+        let (record, old_fork_id, proven_record) = match self.kbuckets.entry(&key) {
             BucketEntry::Present(mut entry, _) => {
-                let corrected = entry.value_mut().update_tcp_port_from_enr(&msg.enr);
+                let proven = entry.value_mut().update_tcp_port_from_enr(&msg.enr);
                 let id = entry.value_mut().update_with_fork_id(fork_id);
-                (entry.value().record, id, corrected)
+                (entry.value().record, id, proven)
             }
             BucketEntry::Pending(mut entry, _) => {
-                let corrected = entry.value_mut().update_tcp_port_from_enr(&msg.enr);
+                let proven = entry.value_mut().update_tcp_port_from_enr(&msg.enr);
                 let id = entry.value_mut().update_with_fork_id(fork_id);
-                (entry.value().record, id, corrected)
+                (entry.value().record, id, proven)
             }
             _ => return,
         };
-        // Announce the TCP port from the node's signed ENR in place of the referred one.
-        if let Some(record) = corrected_record {
+        // Announce the TCP port from the node's signed ENR, which may replace a referred one.
+        if let Some(record) = proven_record {
             self.notify(DiscoveryUpdate::Updated(record));
         }
         match (fork_id, old_fork_id) {
@@ -2856,11 +2856,13 @@ impl NodeEntry {
     }
 
     // Takes the TCP port for the stored IP family from the node's signed ENR. Returns the record
-    // if it changed.
+    // if the ENR has a non-zero TCP port for that family, so the port is proven.
     fn update_tcp_port_from_enr(&mut self, enr: &Enr<SecretKey>) -> Option<NodeRecord> {
         let tcp_port =
-            if self.record.address.to_canonical().is_ipv4() { enr.tcp4() } else { enr.tcp6() }?;
-        self.update_tcp_port(&NodeRecord { tcp_port, ..self.record })
+            if self.record.address.to_canonical().is_ipv4() { enr.tcp4() } else { enr.tcp6() }
+                .filter(|port| *port != 0)?;
+        self.record.tcp_port = tcp_port;
+        Some(self.record)
     }
 }
 
@@ -4539,6 +4541,30 @@ mod tests {
                 assert_eq!(found_record, corrected);
                 assert_eq!(found_fork_id, fork_id);
             }
+        );
+    }
+
+    #[reth_concurrency::test]
+    async fn test_enr_response_announces_confirmed_tcp_port() {
+        let (_remote, mut remote) = create_discv4().await;
+        remote.local_eip_868_enr.set_tcp4(30303, &remote.secret_key).unwrap();
+        let (_discv4, mut service) = create_discv4().await;
+        let record = NodeRecord { tcp_port: 30303, ..remote.local_node_record };
+        insert_proven_node(&mut service, record);
+        service.send_enr_request(record);
+        let request_hash = service.pending_enr_requests[&record.id].echo_hash;
+        let mut updates = service.update_stream().into_inner();
+
+        service.on_enr_response(
+            EnrResponse { request_hash, enr: remote.local_eip_868_enr.clone() },
+            record.udp_addr(),
+            record.id,
+        );
+
+        // The signed ENR proves the port even if the table already holds it.
+        assert_matches::assert_matches!(
+            updates.try_recv().unwrap(),
+            DiscoveryUpdate::Updated(found_record) => assert_eq!(found_record, record)
         );
     }
 
