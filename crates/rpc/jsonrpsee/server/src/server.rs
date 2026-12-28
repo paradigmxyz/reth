@@ -1087,8 +1087,9 @@ fn parse_batch_entry(call: &JsonRawValue) -> Result<BatchEntry<'_>, BatchEntryEr
     }
 
     serde_json::from_str::<Message<'_>>(call.get()).map(BatchEntry::from).map_err(|_| {
-        let (id, code) = prepare_error(call.get().as_bytes());
-        BatchEntryErr::new(id, code.into())
+        let id = serde_json::from_str::<jsonrpsee_types::InvalidRequest<'_>>(call.get())
+            .map_or(Id::Null, |err| err.id);
+        BatchEntryErr::new(id, ErrorCode::InvalidRequest.into())
     })
 }
 
