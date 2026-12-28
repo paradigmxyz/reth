@@ -16,7 +16,7 @@ use reth_cli_util::cancellation::CancellationToken;
 use reth_fs_util::{self as fs, FsPathError};
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::HashMap,
     fs::FileTimes,
     io::{self, BufWriter, Read},
     mem,
@@ -134,7 +134,8 @@ fn extract_archive_raw<R: Read>(
 
 /// Extracts a compressed tar archive like [`extract_archive_raw`], hashing each declared output
 /// written as a regular file from the bytes written to it so verification does not have to read
-/// it back. `outputs` holds the destination paths of the archive's declared outputs.
+/// it back. `outputs` maps the destination path of each of the archive's declared outputs to its
+/// declared size.
 ///
 /// Decompression runs on its own thread, feeding the tar unpack and file writes on the calling
 /// thread through a bounded queue of decoded buffers, so a large archive is not limited by one
@@ -147,7 +148,7 @@ pub(crate) fn extract_archive_hashed<R: Read + Send>(
     format: CompressionFormat,
     target_dir: &Path,
     static_files_dir: Option<&Path>,
-    outputs: HashSet<PathBuf>,
+    outputs: HashMap<PathBuf, u64>,
     progress: Option<&mut ArchiveExtractionProgress>,
     on_unpack_error: impl FnOnce(),
 ) -> Result<ExtractedHashes> {
@@ -297,11 +298,20 @@ fn unpack_archive<R: Read>(
         }
         // A manifest-backed archive installs only its declared files, so it cannot add a config
         // or overwrite files another archive already verified.
-        if !directory &&
-            let Some(hasher) = hasher &&
-            !hasher.borrow().is_declared_output(&entry, target_dir, static_files_dir)?
-        {
-            continue
+        if !directory && let Some(hasher) = hasher {
+            let Some(declared) =
+                hasher.borrow().declared_output_size(&entry, target_dir, static_files_dir)?
+            else {
+                continue
+            };
+            // Checked before the destination is opened, so an entry cannot write more than the
+            // manifest declares. For a sparse file this is the real size.
+            eyre::ensure!(
+                entry.size() == declared,
+                "Archive entry `{}` has {} bytes, but the manifest declares {declared}",
+                path.display(),
+                entry.size()
+            );
         }
         let hashing = match hasher {
             Some(hasher) => {
@@ -360,10 +370,10 @@ struct FileHasher {
     sender: SyncSender<FileHashMessage>,
     /// Hashing thread, which returns the hashes of every completed file.
     thread: thread::JoinHandle<ExtractedHashes>,
-    /// Destination paths of the archive's declared outputs. The unpack loop skips other files
-    /// through [`Self::is_declared_output`], so the recorded hashes are bounded by the manifest
-    /// rather than the archive's entry count.
-    outputs: HashSet<PathBuf>,
+    /// Declared sizes of the archive's declared outputs, by destination path. The unpack loop
+    /// skips other files through [`Self::declared_output_size`], so the recorded hashes are
+    /// bounded by the manifest rather than the archive's entry count.
+    outputs: HashMap<PathBuf, u64>,
 }
 
 /// Work for the [`FileHasher`] thread.
@@ -382,8 +392,8 @@ enum FileHashMessage {
 }
 
 impl FileHasher {
-    /// Starts the hashing thread for an archive with the given declared output paths.
-    fn spawn(outputs: HashSet<PathBuf>) -> Self {
+    /// Starts the hashing thread for an archive with the given declared output paths and sizes.
+    fn spawn(outputs: HashMap<PathBuf, u64>) -> Self {
         let (sender, receiver) = sync_channel(FILE_HASH_QUEUE_LEN);
         let thread = thread::spawn(move || {
             let mut hashes = ExtractedHashes::default();
@@ -417,20 +427,21 @@ impl FileHasher {
         }
     }
 
-    /// Returns whether `entry` extracts to one of the archive's declared output paths.
-    fn is_declared_output<R: Read>(
+    /// Returns the declared size of the output `entry` extracts to, or `None` if it does not
+    /// extract to one of the archive's declared output paths.
+    fn declared_output_size<R: Read>(
         &self,
         entry: &tar::Entry<'_, R>,
         target_dir: &Path,
         static_files_dir: Option<&Path>,
-    ) -> Result<bool> {
+    ) -> Result<Option<u64>> {
         Ok(entry_destination_path(entry, target_dir, static_files_dir)?
-            .is_some_and(|path| self.outputs.contains(&path)))
+            .and_then(|path| self.outputs.get(&path).copied()))
     }
 
     /// Starts hashing `entry` if it is a regular file, and returns whether it did.
     ///
-    /// The caller passes only directories and entries that [`Self::is_declared_output`] accepts.
+    /// The caller passes only directories and entries that [`Self::declared_output_size`] accepts.
     ///
     /// Other entries, such as links and sparse files, get no hash, so their outputs are verified
     /// by reading them back.
@@ -1200,7 +1211,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             None,
-            HashSet::from([target.path().join("db/data")]),
+            HashMap::from([(target.path().join("db/data"), data.len() as u64)]),
             None,
             || {},
         )
@@ -1250,7 +1261,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             Some(custom.path()),
-            HashSet::from([custom.path().join("headers")]),
+            HashMap::from([(custom.path().join("headers"), data.len() as u64)]),
             None,
             || {},
         )
@@ -1277,7 +1288,7 @@ mod tests {
                 CompressionFormat::Zstd,
                 target.path(),
                 None,
-                HashSet::from([target.path().join("db/data")]),
+                HashMap::from([(target.path().join("db/data"), data.len() as u64)]),
                 None,
                 || {},
             )
@@ -1304,7 +1315,7 @@ mod tests {
                 CompressionFormat::Zstd,
                 target.path(),
                 None,
-                HashSet::from([target.path().join("db/data")]),
+                HashMap::from([(target.path().join("db/data"), data.len() as u64)]),
                 None,
                 || {},
             )
@@ -1336,7 +1347,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             None,
-            HashSet::from([target.path().join("db/data")]),
+            HashMap::from([(target.path().join("db/data"), data.len() as u64)]),
             None,
             || stopped_input = true,
         )
@@ -1355,7 +1366,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             None,
-            HashSet::from([target.path().join("db/data")]),
+            HashMap::from([(target.path().join("db/data"), data.len() as u64)]),
             None,
             || {},
         )
@@ -1387,7 +1398,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             Some(custom.path()),
-            HashSet::new(),
+            HashMap::new(),
             None,
             move || drop(feed),
         )
@@ -1417,7 +1428,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             None,
-            HashSet::from([target.path().join("db/data")]),
+            HashMap::from([(target.path().join("db/data"), 4)]),
             None,
             || {},
         )
@@ -1444,7 +1455,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             None,
-            HashSet::from([target.path().join("db/data")]),
+            HashMap::from([(target.path().join("db/data"), 4)]),
             None,
             || {},
         )
