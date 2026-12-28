@@ -8,7 +8,7 @@ use crate::{
     PriceBumpConfig,
 };
 use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7702::SignedAuthorization};
-use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
+use alloy_primitives::{map::B256Set, Address, Bytes, TxHash, B256, U256};
 use futures_util::future::Either;
 use reth_concurrency::sync::time::Instant;
 use reth_primitives_traits::{Block, Recovered, SealedBlock};
@@ -25,9 +25,11 @@ pub use task::{TransactionValidationTaskExecutor, ValidationTask};
 /// Validation constants.
 pub use constants::{DEFAULT_MAX_TX_INPUT_BYTES, TX_SLOT_BYTE_SIZE};
 
-/// Estimated heap bytes the pool keeps per EIP-7702 authority: its sender id mappings and
-/// authority index entry, including hash table slack.
-pub(crate) const AUTHORITY_BOOKKEEPING_SIZE: usize = 352;
+/// Estimated heap bytes the pool keeps per EIP-7702 authority. Shared map entries count twice to
+/// cover hash table slack, and a hash set allocates at least 4 slots.
+pub(crate) const AUTHORITY_BOOKKEEPING_SIZE: usize = size_of::<SenderId>() +
+    2 * (2 * size_of::<(Address, SenderId)>() + size_of::<(SenderId, B256Set)>()) +
+    4 * size_of::<TxHash>();
 
 /// A Result type returned after checking a transaction's validity.
 #[derive(Debug)]
