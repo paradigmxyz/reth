@@ -1156,9 +1156,7 @@ impl Discv4Service {
                 if old_status.is_connected() {
                     return
                 }
-                // A pong for another record leaves the port the node announced to its next ping.
-                node.tcp_announced &= node.record == record;
-                let info = (node.tcp_announced, node.fork_id);
+                let info = (node.tcp_announced && node.record == record, node.fork_id);
                 let _ = entry.update(ConnectionState::Connected, Some(old_status.direction));
                 info
             }
@@ -1169,8 +1167,7 @@ impl Discv4Service {
                 if status.is_connected() {
                     return
                 }
-                node.tcp_announced &= node.record == record;
-                let info = (node.tcp_announced, node.fork_id);
+                let info = (node.tcp_announced && node.record == record, node.fork_id);
                 status.state = ConnectionState::Connected;
                 let _ = entry.update(status);
                 info
@@ -2833,8 +2830,7 @@ struct NodeEntry {
     find_node_failures: u8,
     /// Whether the endpoint of the peer is proven.
     has_endpoint_proof: bool,
-    /// Whether the node itself announced the stored TCP port. With an endpoint proof, listeners
-    /// know the port too.
+    /// Whether the node itself announced the stored TCP port.
     tcp_announced: bool,
 }
 
@@ -4900,8 +4896,8 @@ mod tests {
             Ok(DiscoveryUpdate::Updated(announced)) if announced == node
         ));
 
-        // A pong for a ping to another endpoint does not prove the port the node announced, so
-        // the node's next ping announces it.
+        // A pong for a ping to another endpoint does not prove the stored endpoint, so a later
+        // ping from the stored endpoint does not announce it.
         assert!(service.remove_node(node.id));
         let other = NodeRecord::new(SocketAddr::from(([10, 0, 0, 10], 30303)), node.id);
         let echo_hash = service.send_ping(other, PingReason::EstablishBond);
@@ -4909,9 +4905,8 @@ mod tests {
         service.on_pong(make_pong(&service, echo_hash), other.udp_addr(), node.id);
         assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Removed(id)) if id == node.id));
         assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Added(r)) if r == other));
-        assert!(updates.try_recv().is_err());
         service.on_ping(ping, endpoint, node.id, B256::random());
-        assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Updated(r)) if r == node));
+        assert!(updates.try_recv().is_err());
     }
 
     #[reth_concurrency::test]
