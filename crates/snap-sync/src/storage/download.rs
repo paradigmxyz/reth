@@ -27,7 +27,7 @@ use std::{fmt, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 /// Default number of contracts asked for per storage request.
-pub const DEFAULT_STORAGE_ACCOUNTS: usize = 128;
+pub const DEFAULT_STORAGE_ACCOUNTS: usize = 512;
 
 /// Default number of scheduled slots fetched again per repair batch.
 pub const DEFAULT_REPAIR_SLOTS: usize = 128;
@@ -342,9 +342,9 @@ impl<C, F> fmt::Debug for StorageRangeDownload<C, F> {
 pub enum StorageRangeStep {
     /// It stopped early, after committing a response that reached this progress.
     Committed(StorageProgress),
-    /// The peer did not serve the storage, so the progress stays where it was.
+    /// No connected peer served the storage, so the progress stays where it was.
     Unavailable {
-        /// Peer that answered without the state, so the retry can go elsewhere.
+        /// Last peer that answered without the state.
         peer_id: PeerId,
     },
     /// Every contract in the range has its storage persisted.

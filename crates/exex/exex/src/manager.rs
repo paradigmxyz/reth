@@ -14,7 +14,7 @@ use reth_evm::ConfigureEvm;
 use reth_metrics::{metrics::Counter, Metrics};
 use reth_node_api::NodePrimitives;
 use reth_primitives_traits::SealedHeader;
-use reth_provider::{Chain, HeaderProvider};
+use reth_provider::{BlockNumReader, Chain, ProviderResult};
 use std::{
     collections::VecDeque,
     fmt::Debug,
@@ -387,7 +387,7 @@ where
 
 impl<P, N> ExExManager<P, N>
 where
-    P: HeaderProvider,
+    P: BlockNumReader,
     N: NodePrimitives,
 {
     /// Finalizes the WAL according to the passed finalized header.
@@ -408,8 +408,7 @@ where
             // Check if hashes are canonical
             .map(|(exex_id, num_hash)| {
                 num_hash.map_or(Ok((exex_id, num_hash, false)), |num_hash| {
-                    self.provider
-                        .is_known(num_hash.hash)
+                    self.is_canonical(num_hash)
                         // Save the ExEx ID, finished height, and whether the hash is canonical
                         .map(|is_canonical| (exex_id, Some(num_hash), is_canonical))
                 })
@@ -466,11 +465,21 @@ where
 
         Ok(())
     }
+
+    /// Returns `true` if the block is on the canonical chain.
+    ///
+    /// A reorged-out block stays on disk until persistence removes it, so a known header is not
+    /// enough. The block must not be above the canonical head, and the canonical hash at its
+    /// number must match.
+    fn is_canonical(&self, num_hash: BlockNumHash) -> ProviderResult<bool> {
+        Ok(num_hash.number <= self.provider.best_block_number()? &&
+            self.provider.block_hash(num_hash.number)? == Some(num_hash.hash))
+    }
 }
 
 impl<P, N> Future for ExExManager<P, N>
 where
-    P: HeaderProvider + Unpin + 'static,
+    P: BlockNumReader + Unpin + 'static,
     N: NodePrimitives,
 {
     type Output = eyre::Result<()>;
@@ -793,14 +802,20 @@ mod tests {
     use alloy_primitives::B256;
     use futures::{FutureExt, StreamExt, TryStreamExt};
     use rand::Rng;
-    use reth_chain_state::CanonStateNotification;
+    use reth_chain_state::{
+        CanonStateNotification, CanonicalInMemoryStateWriter, ExecutedBlock, NewCanonicalChain,
+    };
+    use reth_chainspec::MAINNET;
     use reth_concurrency::_async::{spawn, time::timeout};
     use reth_db_common::init::init_genesis;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_primitives_traits::RecoveredBlock;
     use reth_provider::{
         providers::BlockchainProvider,
-        test_utils::{create_test_provider_factory, MockEthProvider},
+        test_utils::{
+            create_test_provider_factory, create_test_provider_factory_with_in_memory_state_writer,
+            MockEthProvider,
+        },
         BlockReader, BlockWriter, Chain, DBProvider, DatabaseProviderFactory, TransactionVariant,
     };
     use reth_testing_utils::generators::{
@@ -2044,6 +2059,115 @@ mod tests {
         assert!(exex_manager.as_mut().poll(&mut cx).is_pending());
         // WAL is finalized
         assert_eq!(exex_manager.wal.iter_notifications()?.next().transpose()?, None);
+
+        Ok(())
+    }
+
+    // A reorged-out block stays on disk until persistence removes it. An ExEx that finished such
+    // a block is not on the canonical chain, so the WAL must keep the commits it may revert.
+    #[reth_concurrency::test]
+    async fn test_exex_wal_not_finalized_on_reorged_out_height() -> eyre::Result<()> {
+        // A new chain longer than the old one hides the old block at the same height, and a
+        // shorter one leaves the old block above the canonical head.
+        for (new_len, finalized_index) in [(3, 1), (1, 0)] {
+            let mut rng = generators::rng();
+            let (provider_factory, in_memory_state_writer) =
+                create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
+            let genesis_hash = init_genesis(&provider_factory)?;
+            let block_range = |rng: &mut _, range| {
+                random_block_range(
+                    rng,
+                    range,
+                    BlockRangeParams {
+                        parent: Some(genesis_hash),
+                        tx_count: 0..1,
+                        ..Default::default()
+                    },
+                )
+                .into_iter()
+                .map(|block| block.try_recover())
+                .collect::<Result<Vec<_>, _>>()
+            };
+            let old_blocks = block_range(&mut rng, 1..=2)?;
+            let new_blocks = block_range(&mut rng, 1..=new_len)?;
+
+            // The old blocks are persisted, and the new chain is canonical in memory.
+            let provider_rw = provider_factory.database_provider_rw()?;
+            for block in &old_blocks {
+                provider_rw.insert_block(block)?;
+            }
+            provider_rw.commit()?;
+            let mut canonical_in_memory_state_writer = CanonicalInMemoryStateWriter::new(
+                provider_factory.chain_info_headers()?,
+                in_memory_state_writer,
+            );
+            let provider = BlockchainProvider::with_canonical_in_memory_state(
+                provider_factory,
+                canonical_in_memory_state_writer.canonical_in_memory_state().clone(),
+            );
+            canonical_in_memory_state_writer.update_chain(NewCanonicalChain::Commit {
+                new: new_blocks
+                    .iter()
+                    .map(|block| ExecutedBlock {
+                        recovered_block: Arc::new(block.clone()),
+                        ..Default::default()
+                    })
+                    .collect(),
+            });
+
+            let temp_dir = tempfile::tempdir()?;
+            let wal = Wal::new(temp_dir.path())?;
+            let (exex_handle, events_tx, mut notifications) = ExExHandle::new(
+                "test_exex".to_string(),
+                BlockNumHash::new(0, genesis_hash),
+                provider.clone(),
+                EthEvmConfig::mainnet(),
+                wal.handle(),
+            );
+            let (finalized_headers_tx, rx) = watch::channel(None);
+            let mut exex_manager = std::pin::pin!(ExExManager::new(
+                provider,
+                vec![exex_handle],
+                2,
+                wal,
+                ForkChoiceStream::new(rx)
+            ));
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+
+            // The ExEx processes one commit per old block and finishes the old tip.
+            let old_notifications = old_blocks
+                .iter()
+                .map(|block| ExExNotification::ChainCommitted {
+                    new: Arc::new(Chain::new(
+                        vec![block.clone()],
+                        Default::default(),
+                        Default::default(),
+                    )),
+                })
+                .collect::<Vec<_>>();
+            for notification in &old_notifications {
+                exex_manager
+                    .handle()
+                    .send(ExExNotificationSource::BlockchainTree, notification.clone())?;
+                assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+                assert_eq!(
+                    notifications.try_poll_next_unpin(&mut cx)?,
+                    Poll::Ready(Some(notification.clone()))
+                );
+            }
+            events_tx.send(ExExEvent::FinishedHeight(old_blocks[1].num_hash()))?;
+            finalized_headers_tx.send(Some(new_blocks[finalized_index].clone_sealed_header()))?;
+            assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+
+            assert_eq!(
+                *exex_manager.handle().finished_height().borrow(),
+                FinishedExExHeight::Height(2)
+            );
+            assert_eq!(
+                exex_manager.wal.iter_notifications()?.collect::<WalResult<Vec<_>>>()?,
+                old_notifications
+            );
+        }
 
         Ok(())
     }

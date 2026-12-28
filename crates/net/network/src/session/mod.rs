@@ -138,6 +138,11 @@ pub struct SessionManager<N: NetworkPrimitives> {
     /// When true, block announcement messages (`NewBlock`, `NewBlockHashes`) are rejected before
     /// RLP decoding on new sessions to avoid memory amplification.
     reject_block_announcements: bool,
+    /// When true, new sessions hash the transactions of incoming broadcasts.
+    ///
+    /// This is false if the ingress policy blocks some peers, because the transactions manager
+    /// drops their broadcasts unread.
+    hash_broadcasts: bool,
 }
 
 // === impl SessionManager ===
@@ -158,6 +163,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
         p2p_max_payload_size: usize,
         rlpx_frame_size_width: FrameSizeWidth,
         reject_block_announcements: bool,
+        hash_broadcasts: bool,
     ) -> Self {
         let (pending_sessions_tx, pending_sessions_rx) = mpsc::channel(config.session_event_buffer);
         let (active_session_tx, active_session_rx) = mpsc::channel(config.session_event_buffer);
@@ -200,6 +206,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             },
             local_range_info,
             reject_block_announcements,
+            hash_broadcasts,
         }
     }
 
@@ -734,6 +741,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                     last_sent_latest_block: None,
                     disconnect_deadline: None,
                     breach: None,
+                    hash_broadcasts: self.hash_broadcasts,
                 };
 
                 let supports_snap = session.conn.supports_snap();
