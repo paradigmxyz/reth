@@ -23,7 +23,7 @@ use crate::{
     eth_requests::IncomingEthRequest,
     import::{BlockImport, BlockImportEvent, BlockImportOutcome, BlockValidation, NewBlockEvent},
     listener::ConnectionListener,
-    message::{NewBlockMessage, PeerMessage},
+    message::PeerMessage,
     metrics::{
         BackedOffPeersMetrics, ClosedSessionsMetrics, DirectionalDisconnectMetrics, NetworkMetrics,
         PendingSessionFailureMetrics,
@@ -270,7 +270,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             dns_discovery_config,
             extra_protocols,
             tx_gossip_disabled,
-            transactions_manager_config: _,
+            transactions_manager_config,
             nat,
             handshake,
             eth_max_message_size,
@@ -356,6 +356,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             p2p_max_payload_size,
             rlpx_frame_size_width,
             network_mode.is_stake(),
+            transactions_manager_config.ingress_policy.allows_all(),
         );
 
         let state = NetworkState::new(
@@ -734,13 +735,12 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             NetworkHandleMessage::DiscoveryListener(tx) => {
                 self.swarm.state_mut().discovery_mut().add_listener(tx);
             }
-            NetworkHandleMessage::AnnounceBlock(block, hash) => {
+            NetworkHandleMessage::AnnounceBlock(msg) => {
                 if self.handle.mode().is_stake() {
                     // See [EIP-3675](https://eips.ethereum.org/EIPS/eip-3675#devp2p)
                     warn!(target: "net", "Peer performed block propagation, but it is not supported in proof of stake (EIP-3675)");
                     return
                 }
-                let msg = NewBlockMessage { hash, block: Arc::new(block) };
                 self.swarm.state_mut().announce_new_block(msg);
             }
             NetworkHandleMessage::EthRequest { peer_id, request } => {
@@ -1265,9 +1265,16 @@ struct NetworkManagerPollDurations {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NetworkConfigBuilder, PeersConfig, SessionsConfig};
+    use crate::{
+        transactions::{config::TransactionIngressPolicy, TransactionsManagerConfig},
+        NetworkConfigBuilder, PeersConfig, SessionsConfig,
+    };
+    use alloy_consensus::TxLegacy;
+    use alloy_primitives::Signature;
     use futures::{future::poll_fn, task::noop_waker_ref};
     use metrics::{atomics::AtomicU64, Gauge};
+    use reth_ethereum_primitives::TransactionSigned;
+    use reth_metrics::common::mpsc::memory_bounded_channel;
     use reth_network_api::NetworkEventListenerProvider;
     use reth_network_types::{PeerAddr, PeerKind, SessionLimits};
     use reth_storage_api::noop::NoopProvider;
@@ -1517,5 +1524,61 @@ mod tests {
         .await
         .expect("the replacement session must close only for its own disconnect");
         assert_eq!(closed, (local_peer, Some(DisconnectReason::DisconnectRequested)));
+    }
+
+    #[reth_concurrency::test]
+    async fn sessions_hash_broadcasts_accepted_from_every_peer() {
+        let config = || {
+            NetworkConfigBuilder::<EthNetworkPrimitives>::new(
+                SecretKey::new(&mut rand::rng()),
+                Runtime::test(),
+            )
+            .disable_discovery()
+            .listener_addr("127.0.0.1:0".parse().unwrap())
+            .peer_config(PeersConfig::test())
+        };
+        let transaction = Arc::new(TransactionSigned::new_unhashed(
+            TxLegacy::default().into(),
+            Signature::test_signature(),
+        ));
+
+        for (ingress_policy, expected) in
+            [(TransactionIngressPolicy::All, true), (TransactionIngressPolicy::Trusted, false)]
+        {
+            let local_config = config()
+                .transactions_manager_config(TransactionsManagerConfig {
+                    ingress_policy,
+                    ..Default::default()
+                })
+                .build(NoopProvider::default());
+            let (events_tx, mut events) = memory_bounded_channel(usize::MAX, "test");
+            let mut local =
+                NetworkManager::new(local_config).await.unwrap().with_transactions(events_tx);
+            let mut remote =
+                NetworkManager::new(config().build(NoopProvider::default())).await.unwrap();
+            let local_peer = *local.peer_id();
+            remote.swarm.sessions_mut().dial_outbound(local.local_addr(), local_peer);
+
+            let mut sent = false;
+            let received = reth_concurrency::_async::time::timeout(
+                Duration::from_secs(5),
+                poll_fn(|cx| {
+                    assert!(Pin::new(&mut local).poll(cx).is_pending());
+                    assert!(Pin::new(&mut remote).poll(cx).is_pending());
+                    if !sent && remote.swarm.state().session_requests(&local_peer).is_some() {
+                        remote.handle().send_transactions(local_peer, vec![transaction.clone()]);
+                        sent = true;
+                    }
+                    events.poll_recv(cx)
+                }),
+            )
+            .await
+            .expect("the broadcast must arrive");
+            let Some(NetworkTransactionEvent::IncomingTransactions { msg, .. }) = received else {
+                panic!("expected a broadcast")
+            };
+            // Only the debug output shows a missing hash, all other accessors compute it.
+            assert_eq!(!format!("{msg:?}").contains("<uninit>"), expected, "{ingress_policy}");
+        }
     }
 }

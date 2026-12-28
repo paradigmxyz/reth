@@ -6,9 +6,9 @@ use alloy_primitives::{Address, Bytes, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types_eth::TransactionRequest;
 use alloy_signer::Signer;
-use alloy_signer_local::{coins_bip39::English, MnemonicBuilder, PrivateKeySigner};
+use alloy_signer_local::{coins_bip39::English, MnemonicBuilder, MnemonicKey, PrivateKeySigner};
 use futures_util::future::BoxFuture;
-use std::future::IntoFuture;
+use std::{future::IntoFuture, sync::LazyLock};
 
 /// Mnemonic of the test accounts funded by the [`test_genesis`](crate::test_genesis).
 pub const TEST_MNEMONIC: &str = "test test test test test test test test test test test junk";
@@ -62,12 +62,14 @@ impl Default for Wallet {
 /// Returns the signer of the test account at `index`, derived from [`TEST_MNEMONIC`] with the
 /// default Ethereum derivation path `m/44'/60'/0'/0/{index}`.
 pub fn test_signer(index: u32) -> PrivateKeySigner {
-    MnemonicBuilder::<English>::default()
-        .phrase(TEST_MNEMONIC)
-        .index(index)
-        .expect("valid derivation index")
-        .build()
-        .expect("valid test mnemonic")
+    // Deriving the seed from the mnemonic is slow by design.
+    static PARENT: LazyLock<MnemonicKey> = LazyLock::new(|| {
+        MnemonicBuilder::<English>::default()
+            .phrase(TEST_MNEMONIC)
+            .build_parent_key()
+            .expect("valid test mnemonic")
+    });
+    PARENT.child(index).expect("valid derivation index").signer()
 }
 
 /// A test account that tracks its nonce, e.g. one of the accounts funded by the

@@ -1,6 +1,6 @@
 //! Database access for `eth_` block RPC methods. Loads block and receipt data w.r.t. network.
 
-use super::{LoadPendingBlock, SpawnBlocking};
+use super::{bal::can_trace_with_bal, LoadPendingBlock, SpawnBlocking};
 use crate::{
     node::RpcNodeCoreExt, EthApiTypes, FromEthApiError, FullEthApiTypes, RpcBlock, RpcNodeCore,
     RpcReceipt,
@@ -317,7 +317,8 @@ pub trait LoadBlock: LoadPendingBlock + SpawnBlocking + RpcNodeCoreExt {
     /// list, if any.
     ///
     /// The BAL is only returned if it is already cached, it is never fetched from the BAL store.
-    /// Pending blocks never have a BAL.
+    /// Pending blocks never have a BAL. It is also not returned for blocks before Cancun, because
+    /// traces can't start from it.
     #[expect(clippy::type_complexity)]
     fn recovered_block_and_maybe_bal(
         &self,
@@ -345,10 +346,15 @@ pub trait LoadBlock: LoadPendingBlock + SpawnBlocking + RpcNodeCoreExt {
                 None => return Ok(None),
             };
 
-            self.cache()
+            let block_and_bal = self
+                .cache()
                 .get_recovered_block_and_maybe_bal(block_hash)
                 .await
-                .map_err(Self::Error::from_eth_err)
+                .map_err(Self::Error::from_eth_err)?;
+            Ok(block_and_bal.map(|(block, bal)| {
+                let bal = bal.filter(|_| can_trace_with_bal(self.provider(), block.timestamp()));
+                (block, bal)
+            }))
         }
     }
 }

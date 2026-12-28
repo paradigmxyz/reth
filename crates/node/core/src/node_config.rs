@@ -163,9 +163,12 @@ pub struct NodeConfig<ChainSpec> {
 impl NodeConfig<ChainSpec> {
     /// Creates a testing [`NodeConfig`], causing the database to be launched ephemerally.
     pub fn test() -> Self {
-        Self::default()
+        let mut config = Self::default()
             // set all ports to zero by default for test instances
-            .with_unused_ports()
+            .with_unused_ports();
+        // Most tests never validate a blob, so only load the KZG trusted setup when needed.
+        config.debug.lazy_kzg_settings = true;
+        config
     }
 }
 
