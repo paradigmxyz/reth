@@ -564,9 +564,9 @@ impl BlobStore for DiskFileBlobStore {
 
         // Only blobs that can be rebuilt from their cells count as available.
         for (available, requested_hash) in result.iter_mut().zip(versioned_hashes) {
-            *available |= cell_sidecars
-                .values()
-                .any(|cells| cells.recoverable && cells.versioned_hashes.contains(requested_hash));
+            *available |= cell_sidecars.values().any(|cells| {
+                cells.mask.is_recoverable() && cells.versioned_hashes.contains(requested_hash)
+            });
         }
 
         Ok(result)
@@ -817,7 +817,6 @@ impl DiskFileBlobStoreInner {
             alloy_rlp::list_length::<_, Bytes48>(data.proofs());
         let file = CellSidecarFile {
             mask: data.mask(),
-            recoverable: data.is_recoverable(),
             versioned_hashes: data.versioned_hashes().collect(),
             without_blobs: start..end,
         };
@@ -854,7 +853,7 @@ impl DiskFileBlobStoreInner {
             .read()
             .iter()
             .filter(|(_, cells)| {
-                (cells.recoverable || !recoverable) &&
+                (cells.mask.is_recoverable() || !recoverable) &&
                     cells.versioned_hashes.iter().any(|hash| hashes.contains(hash))
             })
             .map(|(tx, _)| *tx)
@@ -896,7 +895,7 @@ impl DiskFileBlobStoreInner {
             return Ok(Some(blob.clone()))
         }
         // A sample can't rebuild its blobs, so the payload builder's lookups skip its file.
-        if self.cell_sidecars.read().get(&tx).is_some_and(|cells| !cells.recoverable) {
+        if self.cell_sidecars.read().get(&tx).is_some_and(|cells| !cells.mask.is_recoverable()) {
             return Ok(None)
         }
 
@@ -1199,8 +1198,6 @@ pub enum OpenDiskFileBlobStore {
 struct CellSidecarFile {
     // The kept cell columns.
     mask: BlobCellMask,
-    // Whether the blobs can be rebuilt from the kept cells.
-    recoverable: bool,
     versioned_hashes: Vec<B256>,
     // Bytes of the file holding the encoded commitments and proofs.
     without_blobs: Range<usize>,
