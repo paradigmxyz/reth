@@ -440,9 +440,13 @@ struct FileList {
 /// Names that continue after the extension, such as unfinished `.ere.tmp` uploads, are ignored.
 fn extract_era_filename<'a>(line: &'a str, extensions: &[&str]) -> Option<&'a str> {
     for ext in extensions {
+        // An absolute link can also contain the extension in its host, as in
+        // `hoodi.ere.nimbus.team`.
+        let end = line.match_indices(ext).map(|(j, _)| j).find(|j| {
+            !line[j + ext.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '.')
+        });
         // The separator can be multibyte, so the name starts after its full UTF-8 width.
-        if let Some(j) = line.find(ext) &&
-            !line[j + ext.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '.') &&
+        if let Some(j) = end &&
             let Some((i, sep)) =
                 line[..j].char_indices().rfind(|&(_, c)| !c.is_alphanumeric() && c != '-')
         {
@@ -528,6 +532,10 @@ mod tests {
     #[test_case(
         "<a href=\"mainnet-00000-a6860fef.erae.tmp\">", &[".erae", ".ere"],
         None; "unfinished erae upload"
+    )]
+    #[test_case(
+        "<a href=\"https://hoodi.ere.nimbus.team/hoodi-00000-6fac6299.ere\">", &[".erae", ".ere"],
+        Some("hoodi-00000-6fac6299.ere"); "absolute link with extension in host"
     )]
     #[test_case(
         "<a href=\"\u{2026}mainnet-00000-a81ae85f.era1\">", &[".era1"],
