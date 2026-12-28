@@ -255,7 +255,7 @@ async fn blob_frame_import_preserves_sidecar_and_separate_gas_reservations() -> 
         sidecar.versioned_hashes().collect(),
     );
     assert!(tx.gas_limit() > 1_000_000);
-    let network_hash = keccak256(tx.encoded_2718());
+    let network_hash = tx.trie_hash();
     let rpc_hash = tx.signature_hash();
     let pooled = PooledTransactionVariant::from(TxEip8141WithSidecar::new(tx, sidecar.clone()));
     let hash = node.rpc.inject_tx(pooled.encoded_2718().into()).await?;

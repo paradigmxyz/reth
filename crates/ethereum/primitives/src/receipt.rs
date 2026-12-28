@@ -209,6 +209,13 @@ impl Encodable2718 for Receipt {
     fn encode_2718(&self, out: &mut dyn BufMut) {
         self.eip2718_encode_with_bloom(&self.bloom(), out)
     }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        match &self.inner {
+            ReceiptData::Standard(_) => self.encode_2718(out),
+            ReceiptData::Frame(frame) => frame.encode_trie_value(out),
+        }
+    }
 }
 
 impl Decodable2718 for Receipt {
@@ -311,6 +318,13 @@ impl Eip2718EncodableReceipt for Receipt {
                 out.put_u8(TxType::Eip8141 as u8);
                 frame.payload().encode(out);
             }
+        }
+    }
+
+    fn encode_trie_value_with_bloom(&self, bloom: &Bloom, out: &mut dyn BufMut) {
+        match &self.inner {
+            ReceiptData::Standard(_) => self.eip2718_encode_with_bloom(bloom, out),
+            ReceiptData::Frame(frame) => frame.encode_trie_value(out),
         }
     }
 }
@@ -459,7 +473,7 @@ pub type RpcReceipt = ReceiptEnvelope<alloy_rpc_types_eth::Log>;
 ///
 /// NOTE: Prefer `proofs::calculate_receipt_root` if you have log blooms memoized.
 pub fn calculate_receipt_root_no_memo(receipts: &[Receipt]) -> B256 {
-    ordered_trie_root_with_encoder(receipts, |receipt, buf| receipt.encode_2718(buf))
+    ordered_trie_root_with_encoder(receipts, |receipt, buf| receipt.encode_trie_value(buf))
 }
 
 /// Returns the header for the flat, bloomless EIP-8141 network receipt list.
@@ -941,6 +955,9 @@ mod tests {
         let receipt = Receipt::from_envelope(envelope.clone());
         assert_eq!(receipt.logs(), &[log]);
         assert_eq!(receipt.as_eip8141(), envelope.as_eip8141());
+        let root = calculate_receipt_root(&[&envelope]);
+        assert_eq!(calculate_receipt_root(&[receipt.with_bloom_ref()]), root);
+        assert_eq!(calculate_receipt_root_no_memo(core::slice::from_ref(&receipt)), root);
 
         let encoded = receipt.encoded_2718();
         let decoded = Receipt::decode_2718(&mut encoded.as_slice()).unwrap();
