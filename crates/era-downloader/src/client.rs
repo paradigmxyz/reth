@@ -52,7 +52,8 @@ pub struct EraClient<Http> {
     folder: Box<Path>,
     era_type: EraFileType,
     verify_checksums: bool,
-    file_lists: Arc<Mutex<HashMap<EraFileType, FileList>>>,
+    // Keyed by archive type and whether checksums are verified.
+    file_lists: Arc<Mutex<HashMap<(EraFileType, bool), FileList>>>,
 }
 
 impl<Http: HttpClient + Clone> EraClient<Http> {
@@ -82,11 +83,9 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
 
     /// Sets whether `era1` and `ere` files are verified against the host's `checksums.txt`.
     ///
-    /// Enabled by default. When disabled, `checksums.txt` is not requested at all. The returned
-    /// client no longer shares its file list with earlier clones.
-    pub fn with_checksum_verification(mut self, verify_checksums: bool) -> Self {
+    /// Enabled by default. When disabled, `checksums.txt` is not requested at all.
+    pub const fn with_checksum_verification(mut self, verify_checksums: bool) -> Self {
         self.verify_checksums = verify_checksums;
-        self.file_lists = Default::default();
         self
     }
 
@@ -228,8 +227,8 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
     /// A successful fetch replaces the filename and checksum snapshot shared with this client's
     /// clones. Later lookups use that snapshot until the next successful fetch; changes made to
     /// sidecar files externally are not observed until then. Failed refreshes retain the last
-    /// successful snapshot. Archive types have separate snapshots. Refreshes are serialized across
-    /// clones, and lookups wait until an ongoing refresh finishes.
+    /// successful snapshot. Archive types and checksum settings have separate snapshots. Refreshes
+    /// are serialized across clones, and lookups wait until an ongoing refresh finishes.
     pub async fn fetch_file_list(&self) -> eyre::Result<()> {
         let mut file_lists = self.file_lists.lock().await;
         let index_path = self.folder.to_path_buf().join(INDEX_HTML_FILE);
@@ -266,7 +265,8 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
         } else {
             Vec::new()
         };
-        file_lists.insert(self.era_type, FileList { file_names, checksums });
+        file_lists
+            .insert((self.era_type, self.verify_checksums), FileList { file_names, checksums });
         Ok(())
     }
 
@@ -316,7 +316,9 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
 
     /// Returns ERA1/ERA file name that is ordered at `number`.
     pub async fn number_to_file_name(&self, number: usize) -> eyre::Result<Option<String>> {
-        if let Some(file_list) = self.file_lists.lock().await.get(&self.era_type) {
+        if let Some(file_list) =
+            self.file_lists.lock().await.get(&(self.era_type, self.verify_checksums))
+        {
             return Ok(file_list.file_names.get(number).cloned());
         }
         let path = self.folder.to_path_buf().join("index");
@@ -388,7 +390,9 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
     ///
     /// [file list]: Self::fetch_file_list
     async fn expected_checksum(&self, number: usize) -> eyre::Result<Vec<u8>> {
-        if let Some(file_list) = self.file_lists.lock().await.get(&self.era_type) {
+        if let Some(file_list) =
+            self.file_lists.lock().await.get(&(self.era_type, self.verify_checksums))
+        {
             let checksum = file_list
                 .checksums
                 .get(number)
@@ -759,22 +763,26 @@ mod tests {
             folder.path(),
         );
         let clone = client.clone();
+        let unverified = client.clone().with_checksum_verification(false);
         let index_guard = http.index.lock().await;
         let mut first = Box::pin(client.fetch_file_list());
         assert!(futures::poll!(&mut first).is_pending());
         assert_eq!(http.calls.load(Ordering::Relaxed), 2);
         let mut second = Box::pin(clone.fetch_file_list());
         assert!(futures::poll!(&mut second).is_pending());
+        let mut third = Box::pin(unverified.fetch_file_list());
+        assert!(futures::poll!(&mut third).is_pending());
         assert_eq!(
             http.calls.load(Ordering::Relaxed),
             2,
-            "second refresh must wait before downloading sidecars"
+            "later refreshes must wait before downloading sidecars"
         );
         drop(index_guard);
-        let (first, second) = tokio::join!(first, second);
+        let (first, second, third) = tokio::join!(first, second, third);
         first.unwrap();
         second.unwrap();
-        assert_eq!(http.calls.load(Ordering::Relaxed), 4);
+        third.unwrap();
+        assert_eq!(http.calls.load(Ordering::Relaxed), 5);
         assert_eq!(clone.expected_checksum(0).await.unwrap(), vec![0]);
     }
 

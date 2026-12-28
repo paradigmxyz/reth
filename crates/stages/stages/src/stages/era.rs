@@ -290,9 +290,13 @@ where
 }
 
 /// Describes where to get the era files from.
+///
+/// Created by [`Self::maybe_new`], which verifies checksums by default.
 #[derive(Debug, Clone)]
 pub struct EraImportSource {
+    // Remote host or local directory to import from.
     location: EraLocation,
+    // Whether `.era1` and `.ere` files must match the source's `checksums.txt`.
     verify_checksums: bool,
 }
 
