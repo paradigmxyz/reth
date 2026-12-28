@@ -2242,6 +2242,20 @@ mod tests {
         contracts: [(Address, &'static [u8]); N],
         gas_limit: u64,
     ) -> Result<AccessListResult, EthApiError> {
+        let result = create_access_list_from(contracts, gas_limit, None).await?;
+        let list = result.access_list.clone();
+        assert_eq!(
+            create_access_list_from(contracts, gas_limit, Some(list)).await.unwrap(),
+            result
+        );
+        Ok(result)
+    }
+
+    async fn create_access_list_from<const N: usize>(
+        contracts: [(Address, &'static [u8]); N],
+        gas_limit: u64,
+        access_list: Option<AccessList>,
+    ) -> Result<AccessListResult, EthApiError> {
         let provider = MockEthProvider::default()
             .with_chain_spec(ChainSpecBuilder::mainnet().berlin_activated().build());
         provider.add_block(
@@ -2264,22 +2278,9 @@ mod tests {
             .with_from(sender)
             .with_to(contracts[0].0)
             .with_gas_limit(gas_limit);
-        let at = BlockId::latest();
-        let result = EthCall::create_access_list_at(
-            &api,
-            request.clone(),
-            Some(at),
-            Some(state_override.clone()),
-        )
-        .await?;
-
-        request.set_access_list(result.access_list.clone());
-        let repeated =
-            EthCall::create_access_list_at(&api, request, Some(at), Some(state_override))
-                .await
-                .unwrap();
-        assert_eq!(repeated, result);
-        Ok(result)
+        request.access_list = access_list;
+        EthCall::create_access_list_at(&api, request, Some(BlockId::latest()), Some(state_override))
+            .await
     }
 
     #[reth_concurrency::test]
@@ -2466,6 +2467,97 @@ mod tests {
             }])
         );
         assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 120 + 146 + 14));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_keeps_successful_rerun() {
+        let contract = Address::repeat_byte(0xaa);
+
+        // if gasleft() > 8000 { SLOAD(1); SLOAD(2) } else if gasleft() > 3500 { REVERT } else {
+        // SLOAD(3) }. The second run succeeds and the third, with only slot 3 listed, reverts.
+        let code = &[
+            op::GAS,
+            op::PUSH2,
+            0x1f,
+            0x40,
+            op::LT,
+            op::PUSH1,
+            0x14,
+            op::JUMPI,
+            op::GAS,
+            op::PUSH2,
+            0x0d,
+            0xac,
+            op::LT,
+            op::PUSH1,
+            0x1c,
+            op::JUMPI,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::REVERT,
+        ];
+        let result = create_access_list_from([(contract, code)], 30_000, None).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![AccessListItem {
+                address: contract,
+                storage_keys: vec![B256::with_last_byte(1), B256::with_last_byte(2)],
+            }])
+        );
+
+        // BALANCE(0x20); if gasleft() > 6400 { SLOAD(1); SLOAD(2); SLOAD(3) }. The second run
+        // succeeds and listing what it read costs more than the gas limit.
+        let code = &[
+            op::PUSH1,
+            0x20,
+            op::BALANCE,
+            op::POP,
+            op::GAS,
+            op::PUSH2,
+            0x19,
+            0x00,
+            op::LT,
+            op::PUSH1,
+            0x0d,
+            op::JUMPI,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::STOP,
+        ];
+        let result = create_access_list_from([(contract, code)], 30_000, None).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![AccessListItem {
+                address: Address::with_last_byte(0x20),
+                storage_keys: vec![],
+            }])
+        );
     }
 
     #[reth_concurrency::test]

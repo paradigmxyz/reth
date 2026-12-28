@@ -551,16 +551,27 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 // run can reach further.
                 let mut access_list = initial.clone().normalized();
                 let mut run = 1;
-                let result = loop {
+                let mut succeeded = None;
+                let (access_list, result) = loop {
                     tx_env.inner_mut().set_access_list(access_list.clone());
                     // Starts from the requested list, so entries only an earlier run touched are
                     // dropped. EIP-7702 authorities are warmed during authorization processing, so
                     // listing them would only add access list cost.
                     let inspector = AccessListInspector::new(initial.clone())
                         .with_excluded_from_tx(tx_env.inner(), chain_id);
-                    let (inspector, result) = evm
-                        .transact_with_inspector(&tx_env, inspector)
-                        .map_err(Self::Error::from_evm_err)?;
+                    let (inspector, result) = match evm.transact_with_inspector(&tx_env, inspector)
+                    {
+                        Ok((inspector, result)) => (inspector, result.result),
+                        Err(err) => {
+                            break succeeded.ok_or_else(|| Self::Error::from_evm_err(err))?
+                        }
+                    };
+                    // A failed rerun must not replace a successful one.
+                    if !result.status &&
+                        let Some(succeeded) = succeeded
+                    {
+                        break succeeded
+                    }
                     let touched = inspector.into_access_list();
 
                     // A rerun can skip a listed slot, so it only has to touch nothing new. The
@@ -580,12 +591,15 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                         })
                     };
                     if settled || run == MAX_ACCESS_LIST_RUNS {
-                        break result.result
+                        break (access_list, result)
                     }
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into())
                     }
 
+                    if run > 1 && result.status {
+                        succeeded = Some((access_list, result));
+                    }
                     access_list = touched;
                     run += 1;
                 };
