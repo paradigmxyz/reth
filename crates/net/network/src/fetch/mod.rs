@@ -327,16 +327,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                         received = true;
 
                         match request.get_priority() {
-                            Priority::High => {
-                                // find first normal request and queue before it; add this request
-                                // to the back of the high-priority queue
-                                let pos = self
-                                    .queued_requests
-                                    .iter()
-                                    .position(|req| req.is_normal_priority())
-                                    .unwrap_or(self.queued_requests.len());
-                                self.queued_requests.insert(pos, request);
-                            }
+                            Priority::High => self.queue_ahead_of_normal(request),
                             Priority::Normal => {
                                 self.queued_requests.push_back(request);
                             }
@@ -439,6 +430,12 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 position += 1;
             }
         }
+    }
+
+    /// Queues the request behind the high-priority ones and ahead of the normal ones.
+    fn queue_ahead_of_normal(&mut self, request: DownloadRequest<N>) {
+        let next = self.queued_requests.iter().position(|req| req.is_normal_priority());
+        self.queued_requests.insert(next.unwrap_or(self.queued_requests.len()), request);
     }
 
     /// Handles a new request to a peer.
@@ -682,8 +679,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             request.send_err_response(RequestError::UnsupportedCapability);
         } else {
             // Ahead of new requests, but behind the retries of callers.
-            let next = self.queued_requests.iter().position(|req| req.is_normal_priority());
-            self.queued_requests.insert(next.unwrap_or(self.queued_requests.len()), request);
+            self.queue_ahead_of_normal(request);
         }
     }
 
