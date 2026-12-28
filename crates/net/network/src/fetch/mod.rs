@@ -94,9 +94,6 @@ pub struct StateFetcher<N: NetworkPrimitives = EthNetworkPrimitives> {
     download_requests_rx: UnboundedReceiverStream<DownloadRequest<N>>,
     /// Sender for download requests, used to detach a [`FetchClient`]
     download_requests_tx: UnboundedSender<DownloadRequest<N>>,
-    /// When a [`FetchClient`] last reported an invalid response of a connected peer. Its later
-    /// responses don't clear this, because only the caller can tell whether they are valid.
-    bad_messages: HashMap<PeerId, Instant>,
     /// Receiver for peers that sent an invalid response
     bad_messages_rx: UnboundedReceiver<PeerId>,
     /// Sender for peers that sent an invalid response, used to detach a [`FetchClient`]
@@ -121,7 +118,6 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             queued_requests: Default::default(),
             download_requests_rx: UnboundedReceiverStream::new(download_requests_rx),
             download_requests_tx,
-            bad_messages: Default::default(),
             bad_messages_rx,
             bad_messages_tx,
         }
@@ -147,6 +143,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 capabilities,
                 timeout,
                 last_bad_response: None,
+                last_bad_message: None,
                 range_info,
                 supports_snap,
             },
@@ -162,7 +159,6 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     /// goes to another peer instead if one is left to ask.
     pub(crate) fn on_session_closed(&mut self, peer: &PeerId) {
         self.peers.remove(peer);
-        self.bad_messages.remove(peer);
         if let Some(req) = self.inflight_headers_requests.remove(peer) {
             let _ = req.response.send(Err(RequestError::ConnectionDropped));
         }
@@ -213,18 +209,15 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             .filter(|(id, peer)| peer.state.is_idle() && peer.satisfies(id, &requirement));
 
         let mut best_peer = idle.next()?;
-        let flagged = |(peer_id, peer): (&PeerId, &Peer)| {
-            peer.last_bad_response.max(self.bad_messages.get(peer_id).copied())
-        };
 
         for maybe_better in idle {
             // Prefer a usable response. If every eligible peer is flagged, retry the one
             // flagged longest ago so peers that catch up get another chance.
-            if flagged(maybe_better) < flagged(best_peer) {
+            if maybe_better.1.last_flagged() < best_peer.1.last_flagged() {
                 best_peer = maybe_better;
                 continue
             }
-            if flagged(maybe_better) > flagged(best_peer) {
+            if maybe_better.1.last_flagged() > best_peer.1.last_flagged() {
                 continue
             }
 
@@ -272,17 +265,12 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         let DownloadRequest::GetSnap(request) = request else { return false };
         self.snap_peers(request)
             .min_by_key(|(peer_id, peer)| {
-                (self.failed_or_invalid_recently(peer_id), !peer.state.is_idle())
+                let failed = self.snap_requests.failed_recently(peer_id) ||
+                    peer.last_bad_message
+                        .is_some_and(|reported| reported.elapsed() < INITIAL_REQUEST_TIMEOUT);
+                (failed, !peer.state.is_idle())
             })
             .is_some_and(|(_, peer)| !peer.state.is_idle())
-    }
-
-    // Returns whether the peer failed a snap request or sent an invalid response recently.
-    fn failed_or_invalid_recently(&self, peer_id: &PeerId) -> bool {
-        self.snap_requests.failed_recently(peer_id) ||
-            self.bad_messages
-                .get(peer_id)
-                .is_some_and(|reported| reported.elapsed() < INITIAL_REQUEST_TIMEOUT)
     }
 
     /// Returns the next action to return
@@ -323,8 +311,8 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
             // A caller reports an invalid response before it retries the request, so this is known
             // before a peer is picked for the retry.
             while let Ok(peer_id) = self.bad_messages_rx.try_recv() {
-                if self.peers.contains_key(&peer_id) {
-                    self.bad_messages.insert(peer_id, Instant::now());
+                if let Some(peer) = self.peers.get_mut(&peer_id) {
+                    peer.last_bad_message = Some(Instant::now());
                 }
             }
 
@@ -404,8 +392,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 .snap_peers(&inflight.request)
                 .filter(|(peer_id, peer)| {
                     peer.state.is_idle() &&
-                        peer.last_bad_response.is_none() &&
-                        !self.bad_messages.contains_key(*peer_id) &&
+                        peer.last_flagged().is_none() &&
                         !self.snap_requests.failed_recently(peer_id)
                 })
                 .min_by_key(|(_, peer)| peer.timeout())?;
@@ -748,6 +735,8 @@ struct Peer {
     /// When the peer's last response was flagged. Empty replies near the tip can be valid,
     /// so they lower fetch priority until a usable response clears this field.
     last_bad_response: Option<Instant>,
+    /// When a caller last reported an invalid response, kept until the session closes.
+    last_bad_message: Option<Instant>,
     /// Tracks the range info for the peer.
     range_info: Option<BlockRangeInfo>,
     /// Whether the connection negotiated `snap/2` and can serve [`DownloadRequest::GetSnap`].
@@ -757,6 +746,11 @@ struct Peer {
 impl Peer {
     fn timeout(&self) -> u64 {
         self.timeout.load(Ordering::Relaxed)
+    }
+
+    /// When the peer last sent an unusable or invalid response.
+    fn last_flagged(&self) -> Option<Instant> {
+        self.last_bad_response.max(self.last_bad_message)
     }
 
     /// Returns the earliest block number available from the peer.
@@ -1574,6 +1568,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(0, 100, B256::random())),
             supports_snap: false,
         };
@@ -1585,6 +1580,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(20)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: None,
             supports_snap: false,
         };
@@ -1604,6 +1600,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(0, 100, B256::random())),
             supports_snap: false,
         };
@@ -1616,6 +1613,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(50, 100, B256::random())),
             supports_snap: false,
         };
@@ -1628,6 +1626,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: None,
             supports_snap: false,
         };
@@ -1657,6 +1656,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(0, 100, B256::random())),
             supports_snap: false,
         };
@@ -1669,6 +1669,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(70, 100, B256::random())),
             supports_snap: false,
         };
@@ -1693,6 +1694,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(0, 50, B256::random())),
             supports_snap: false,
         };
@@ -1705,6 +1707,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(30, 50, B256::random())),
             supports_snap: false,
         };
@@ -1727,6 +1730,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(0, 50, B256::random())),
             supports_snap: false,
         };
@@ -1739,6 +1743,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(30, 50, B256::random())),
             supports_snap: false,
         };
@@ -1761,6 +1766,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(0, 30, B256::random())),
             supports_snap: false,
         };
@@ -1773,6 +1779,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(10, 30, B256::random())),
             supports_snap: false,
         };
@@ -1795,6 +1802,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(30, 100, B256::random())),
             supports_snap: false,
         };
@@ -1807,6 +1815,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: None,
             supports_snap: false,
         };
@@ -1833,6 +1842,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(30, 100, B256::random())),
             supports_snap: false,
         };
@@ -1845,6 +1855,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: None,
             supports_snap: false,
         };
@@ -1870,6 +1881,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(70, 100, B256::random())),
             supports_snap: false,
         };
@@ -1882,6 +1894,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: None,
             supports_snap: false,
         };
@@ -1908,6 +1921,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(50, 100, B256::random())),
             supports_snap: false,
         };
@@ -1920,6 +1934,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(51, 100, B256::random())),
             supports_snap: false,
         };
@@ -1932,6 +1947,7 @@ mod tests {
             capabilities: Arc::new(Capabilities::new(vec![])),
             timeout: Arc::new(AtomicU64::new(10)),
             last_bad_response: None,
+            last_bad_message: None,
             range_info: Some(BlockRangeInfo::new(50, 99, B256::random())),
             supports_snap: false,
         };
@@ -3566,21 +3582,5 @@ mod tests {
                 assert_eq!(poll_peer(&mut fetcher), Some(fast));
             }
         }
-    }
-
-    #[reth_concurrency::test]
-    async fn invalid_responses_are_forgotten_once_the_session_closes() {
-        let (mut fetcher, fast, slow) = fetcher_with_fast_and_slow_snap_peers();
-        fetcher.client().report_bad_message(fast);
-        assert_eq!(poll_peer(&mut fetcher), None);
-        assert_eq!(fetcher.bad_messages.keys().collect::<Vec<_>>(), [&fast]);
-        fetcher.on_session_closed(&fast);
-        assert!(fetcher.bad_messages.is_empty());
-
-        // A report can arrive after the session closed.
-        fetcher.client().report_bad_message(fast);
-        let _request = fetcher.client().get_block_body(key(1));
-        assert_eq!(poll_peer(&mut fetcher), Some(slow));
-        assert!(fetcher.bad_messages.is_empty());
     }
 }
