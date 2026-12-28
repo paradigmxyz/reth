@@ -243,7 +243,9 @@ async fn test_ere_file_export(
     }
 
     let dir = tempfile::tempdir()?;
-    let path = Ere::write_file(network, blocks.len() as u64, &blocks, dir.path())?;
+    let chain_spec =
+        if network == HOODI { &reth_chainspec::HOODI } else { &reth_chainspec::SEPOLIA };
+    let path = Ere::write_file(&**chain_spec, network, blocks.len() as u64, &blocks, dir.path())?;
     assert_eq!(path, dir.path().join(filename.replace(".ere", "-noproofs.ere")));
 
     let exported = EreReader::open(&path, network)?.group;

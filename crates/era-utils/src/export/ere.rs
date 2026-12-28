@@ -6,6 +6,7 @@ use alloy_consensus::{BlockHeader, TxType};
 use alloy_primitives::{B256, U256};
 use alloy_rlp::Encodable;
 use eyre::{eyre, Result};
+use reth_chainspec::{EthereumHardfork, EthereumHardforks};
 use reth_era::{
     common::file_ops::{EraFileFormat, EraFileId, StreamWriter},
     e2s::types::Header,
@@ -25,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 impl EraBlockWriter for Ere {
     fn write_file<H, B, R>(
+        chain_spec: &impl EthereumHardforks,
         network: &str,
         max_blocks_per_file: u64,
         blocks: &[ExportBlock<H, B, R>],
@@ -40,9 +42,10 @@ impl EraBlockWriter for Ere {
         // monotonically, so the blocks with a difficulty are a prefix of the file.
         let difficulty_count = blocks.partition_point(|b| !b.header.is_zero_difficulty());
         // A network that starts as proof of stake has no pre-merge blocks, even if its genesis
-        // block has a difficulty, as on Hoodi and Holesky.
+        // block has a difficulty, as on Hoodi and Holesky. Paris counts as active at block 0 for a
+        // custom proof-of-work genesis without a `mergeNetsplitBlock`, so check the difficulty.
         let is_pos_genesis =
-            blocks[0].header.number() == 0 && difficulty_count == 1 && blocks.len() > 1;
+            chain_spec.ethereum_fork_activation(EthereumHardfork::Paris).ttd() == Some(U256::ZERO);
         // Post-merge blocks are not part of any epoch accumulator, so a merge-spanning file builds
         // its accumulator from the pre-merge prefix only, while total difficulty is kept for every
         // block.
@@ -206,6 +209,7 @@ fn entry_size(entry: Option<reth_era::e2s::types::Entry>) -> i64 {
 mod tests {
     use super::*;
     use alloy_consensus::Header;
+    use reth_chainspec::{ChainSpec, HOODI, MAINNET};
     use reth_era::{common::file_ops::StreamReader, ere::file::EreReader};
     use reth_ethereum_primitives::{BlockBody, Receipt as EthReceipt};
     use tempfile::tempdir;
@@ -230,16 +234,20 @@ mod tests {
         (0..count).map(|number| export_block(number, difficulty)).collect()
     }
 
-    fn write_and_read(blocks: &[ExportBlock<Header, BlockBody, EthReceipt>]) -> EreFile {
+    fn write_and_read(
+        chain_spec: &ChainSpec,
+        blocks: &[ExportBlock<Header, BlockBody, EthReceipt>],
+    ) -> EreFile {
         let dir = tempdir().unwrap();
         let path =
-            Ere::write_file("mainnet", MAX_BLOCKS_PER_ERE as u64, blocks, dir.path()).unwrap();
+            Ere::write_file(chain_spec, "mainnet", MAX_BLOCKS_PER_ERE as u64, blocks, dir.path())
+                .unwrap();
         EreReader::new(std::fs::File::open(path).unwrap()).read("mainnet".to_string()).unwrap()
     }
 
     #[test]
     fn pre_merge_file_carries_total_difficulty_and_accumulator() {
-        let file = write_and_read(&export_blocks(3, U256::ONE));
+        let file = write_and_read(&MAINNET, &export_blocks(3, U256::ONE));
 
         assert!(file.group.accumulator.is_some());
         assert_eq!(file.group.index.component_count(), 4);
@@ -248,7 +256,7 @@ mod tests {
 
     #[test]
     fn post_merge_file_omits_total_difficulty_and_accumulator() {
-        let file = write_and_read(&export_blocks(3, U256::ZERO));
+        let file = write_and_read(&MAINNET, &export_blocks(3, U256::ZERO));
 
         assert!(file.group.accumulator.is_none());
         assert_eq!(file.group.index.component_count(), 3);
@@ -260,11 +268,22 @@ mod tests {
         // Like Hoodi, only the genesis block has a difficulty.
         let blocks: Vec<_> =
             (0..4).map(|n| export_block(n, if n == 0 { U256::ONE } else { U256::ZERO })).collect();
-        let file = write_and_read(&blocks);
+        // On its own, the genesis block looks the same as a proof-of-work one.
+        for blocks in [&blocks[..], &blocks[..1]] {
+            let file = write_and_read(&HOODI, blocks);
 
-        assert!(file.group.accumulator.is_none());
-        assert_eq!(file.group.index.component_count(), 3);
-        assert!(file.group.blocks.iter().all(|b| b.total_difficulty.is_none()));
+            assert!(file.group.accumulator.is_none());
+            assert_eq!(file.group.index.component_count(), 3);
+            assert!(file.group.blocks.iter().all(|b| b.total_difficulty.is_none()));
+        }
+
+        let mut genesis = MAINNET.genesis.clone();
+        genesis.config.chain_id = 12345;
+        genesis.config.merge_netsplit_block = None;
+        genesis.config.terminal_total_difficulty = Some(U256::from(1000));
+        let proof_of_work = ChainSpec::from_genesis(genesis);
+        assert!(proof_of_work.is_paris_active_at_block(0));
+        assert!(write_and_read(&proof_of_work, &blocks[..1]).group.accumulator.is_some());
     }
 
     #[test]
@@ -272,7 +291,7 @@ mod tests {
         // Blocks 0-1 pre-merge (non-zero difficulty), blocks 2-3 post-merge (zero difficulty).
         let blocks: Vec<_> =
             (0..4).map(|n| export_block(n, if n < 2 { U256::ONE } else { U256::ZERO })).collect();
-        let file = write_and_read(&blocks);
+        let file = write_and_read(&MAINNET, &blocks);
 
         // Total difficulty is kept for every block, so the component count stays at 4.
         assert_eq!(file.group.index.component_count(), 4);
