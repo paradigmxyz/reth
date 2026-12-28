@@ -228,7 +228,10 @@ fn handle_event(app: &mut DbListTUI<'_>, event: Event) -> eyre::Result<bool> {
                 KeyCode::Backspace => {
                     app.input.pop();
                 }
-                KeyCode::Esc => app.mode = ViewMode::Normal,
+                KeyCode::Esc => {
+                    app.input.clear();
+                    app.mode = ViewMode::Normal;
+                }
                 _ => {}
             }
         }
@@ -445,5 +448,22 @@ mod tests {
             }
         }
         assert_eq!(app.page.entries, page(60, 5, 100).entries);
+    }
+
+    #[test]
+    fn esc_clears_the_page_input() {
+        let fetch = |start, len| Ok(page(start, len, 100));
+        let mut app = DbListTUI::new(Box::new(fetch), page(0, 5, 100), 5, Some(100));
+        for code in [
+            KeyCode::Char('G'),
+            KeyCode::Char('1'),
+            KeyCode::Esc,
+            KeyCode::Char('G'),
+            KeyCode::Char('2'),
+            KeyCode::Enter,
+        ] {
+            assert!(!handle_event(&mut app, Event::Key(code.into())).unwrap());
+        }
+        assert_eq!(app.page.entries, page(10, 5, 100).entries);
     }
 }
