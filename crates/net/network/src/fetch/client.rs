@@ -1,6 +1,9 @@
 //! A client implementation that can interact with the network and download data.
 
-use crate::{fetch::DownloadRequest, flattened_response::FlattenedResponse};
+use crate::{
+    fetch::{DownloadRequest, SnapRequest},
+    flattened_response::FlattenedResponse,
+};
 use alloy_primitives::B256;
 use futures::{future, future::Either};
 use reth_eth_wire::{BlockAccessLists, EthNetworkPrimitives, NetworkPrimitives};
@@ -90,14 +93,15 @@ impl<N: NetworkPrimitives> DownloadClient for FetchClient<N> {
 }
 
 impl<N: NetworkPrimitives> FetchClient<N> {
-    /// Sends a `snap/2` request to an available peer.
+    /// Sends a `snap/2` request to available peers until one has the data.
     fn send_snap_request(
         &self,
         request: SnapProtocolMessage,
         priority: Priority,
     ) -> FetchClientFuture<PeerRequestResult<SnapResponse>> {
         let (response, rx) = oneshot::channel();
-        if self.request_tx.send(DownloadRequest::GetSnap { request, response, priority }).is_ok() {
+        let request = SnapRequest::new(request, response, priority);
+        if self.request_tx.send(DownloadRequest::GetSnap(request)).is_ok() {
             Either::Left(FlattenedResponse::from(rx))
         } else {
             Either::Right(future::err(RequestError::ChannelClosed))
