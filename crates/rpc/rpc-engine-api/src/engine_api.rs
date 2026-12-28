@@ -2424,6 +2424,43 @@ mod tests {
         assert_eq!(error.code(), jsonrpsee_types::error::METHOD_NOT_FOUND_CODE);
     }
 
+    // <https://github.com/ethereum/execution-apis/blob/main/src/engine/prague.md#engine_newpayloadv4>
+    #[reth_concurrency::test]
+    async fn new_payload_rejects_requests_hash_as_invalid_params() {
+        let (mut handle, api) = setup_engine_api();
+        let payload_v3 = ExecutionPayloadV3::from_block_slow(&Block::default());
+        let requests_hash = RequestsOrHash::Hash(B256::repeat_byte(1));
+
+        let error = EngineApiServer::<EthEngineTypes>::new_payload_v4(
+            &api,
+            payload_v3.clone(),
+            Vec::new(),
+            B256::ZERO,
+            requests_hash.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), jsonrpsee_types::error::INVALID_PARAMS_CODE);
+
+        let payload_v4 = ExecutionPayloadV4 {
+            payload_inner: payload_v3,
+            block_access_list: Bytes::new(),
+            slot_number: 0,
+        };
+        let error = EngineApiServer::<EthEngineTypes>::new_payload_v5(
+            &api,
+            payload_v4,
+            Vec::new(),
+            B256::ZERO,
+            requests_hash,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), jsonrpsee_types::error::INVALID_PARAMS_CODE);
+
+        assert!(handle.from_api.try_recv().is_err(), "rejected payload must not reach the engine");
+    }
+
     #[test]
     fn witness_response_preserves_status_and_omits_invalid_capture() {
         let requests = reth_engine_primitives::PayloadWitnessRequests::default();

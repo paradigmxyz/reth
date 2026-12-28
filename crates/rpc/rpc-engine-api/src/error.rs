@@ -128,8 +128,7 @@ impl From<EngineApiError> for jsonrpsee_types::error::ErrorObject<'static> {
                     VersionSpecificValidationError::SlotNumberNotSupported |
                     VersionSpecificValidationError::NoTargetGasLimitPostAmsterdam,
                 ),
-            ) |
-            EngineApiError::UnexpectedRequestsHash => {
+            ) => {
                 // Note: the data field is not required by the spec, but is also included by other
                 // clients
                 jsonrpsee_types::error::ErrorObject::owned(
@@ -139,6 +138,8 @@ impl From<EngineApiError> for jsonrpsee_types::error::ErrorObject<'static> {
                 )
             }
             EngineApiError::InvalidBodiesRange { .. } |
+            // `executionRequests` is an array of requests, so a requests hash is not a valid param
+            EngineApiError::UnexpectedRequestsHash |
             EngineApiError::NewPayload(BeaconOnNewPayloadError::InvalidParams(_)) |
             EngineApiError::EngineObjectValidationError(
                 EngineObjectValidationError::Payload(_) |
