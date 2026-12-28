@@ -2229,9 +2229,17 @@ mod tests {
         }
     }
 
-    // Sends the generated list back and checks that the result stays the same.
     async fn create_access_list_for_code(
         code: &'static [u8],
+        gas_limit: u64,
+    ) -> Result<AccessListResult, EthApiError> {
+        create_access_list_for_contracts([(Address::repeat_byte(0xaa), code)], gas_limit).await
+    }
+
+    // Calls the first contract, then sends the generated list back and checks that the result stays
+    // the same.
+    async fn create_access_list_for_contracts<const N: usize>(
+        contracts: [(Address, &'static [u8]); N],
         gas_limit: u64,
     ) -> Result<AccessListResult, EthApiError> {
         let provider = MockEthProvider::default()
@@ -2245,15 +2253,16 @@ mod tests {
         );
         let sender = Address::repeat_byte(0x11);
         provider.add_account(sender, ExtendedAccount::new(7, U256::MAX));
-        let contract = Address::repeat_byte(0xaa);
-        let state_override = StateOverride::from_iter([(
-            contract,
-            AccountOverride { code: Some(Bytes::from_static(code)), ..Default::default() },
-        )]);
+        let state_override = StateOverride::from_iter(contracts.map(|(address, code)| {
+            (
+                address,
+                AccountOverride { code: Some(Bytes::from_static(code)), ..Default::default() },
+            )
+        }));
         let api = build_test_eth_api_with_gas_cap(provider, 30_000);
         let mut request = TransactionRequest::default()
             .with_from(sender)
-            .with_to(contract)
+            .with_to(contracts[0].0)
             .with_gas_limit(gas_limit);
         let at = BlockId::latest();
         let result = EthCall::create_access_list_at(
@@ -2413,6 +2422,50 @@ mod tests {
             }])
         );
         assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 146));
+
+        // The same code behind a call that forwards all gas and reverts if it fails.
+        let nested = Address::with_last_byte(0x20);
+        let caller = &[
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x20,
+            op::GAS,
+            op::CALL,
+            op::PUSH1,
+            0x16,
+            op::JUMPI,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::REVERT,
+            op::JUMPDEST,
+            op::STOP,
+        ];
+        let result = create_access_list_for_contracts(
+            [(Address::repeat_byte(0xaa), caller), (nested, code)],
+            30_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![AccessListItem {
+                address: nested,
+                storage_keys: vec![B256::with_last_byte(2)],
+            }])
+        );
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 120 + 146 + 14));
     }
 
     #[reth_concurrency::test]

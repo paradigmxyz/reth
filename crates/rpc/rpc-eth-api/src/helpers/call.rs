@@ -549,13 +549,14 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
                 // Rerun with the touched entries until a run touches nothing new, since a warmer
                 // run can reach further.
-                let mut access_list = initial.normalized();
+                let mut access_list = initial.clone().normalized();
                 let mut run = 1;
                 let result = loop {
                     tx_env.inner_mut().set_access_list(access_list.clone());
-                    // EIP-7702 authorities are warmed during authorization processing, so listing
-                    // them would only add access list cost.
-                    let inspector = AccessListInspector::new(access_list.clone())
+                    // Starts from the requested list, so entries only an earlier run touched are
+                    // dropped. EIP-7702 authorities are warmed during authorization processing, so
+                    // listing them would only add access list cost.
+                    let inspector = AccessListInspector::new(initial.clone())
                         .with_excluded_from_tx(tx_env.inner(), chain_id);
                     let (inspector, result) = evm
                         .transact_with_inspector(&tx_env, inspector)
@@ -567,11 +568,15 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     let settled = if run == 1 {
                         touched == access_list
                     } else {
+                        // Both lists are sorted, so one pass over each is enough.
+                        let mut listed = access_list.iter();
                         touched.iter().all(|item| {
-                            access_list.contains_address(item.address) &&
-                                item.storage_keys.iter().all(|slot| {
-                                    access_list.contains_storage(item.address, *slot).1
-                                })
+                            listed.find(|listed| listed.address == item.address).is_some_and(
+                                |listed| {
+                                    let mut slots = listed.storage_keys.iter();
+                                    item.storage_keys.iter().all(|slot| slots.any(|s| s == slot))
+                                },
+                            )
                         })
                     };
                     if settled || run == MAX_ACCESS_LIST_RUNS {
