@@ -559,19 +559,14 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     // listing them would only add access list cost.
                     let inspector = AccessListInspector::new(initial.clone())
                         .with_excluded_from_tx(tx_env.inner(), chain_id);
-                    let (inspector, result) = match evm.transact_with_inspector(&tx_env, inspector)
-                    {
-                        Ok((inspector, result)) => (inspector, result.result),
-                        Err(err) => {
-                            break succeeded.ok_or_else(|| Self::Error::from_evm_err(err))?
-                        }
-                    };
+                    let outcome = evm.transact_with_inspector(&tx_env, inspector);
                     // A failed rerun must not replace a successful one.
-                    if !result.status &&
+                    if !outcome.as_ref().is_ok_and(|(_, result)| result.result.status) &&
                         let Some(succeeded) = succeeded
                     {
                         break succeeded
                     }
+                    let (inspector, result) = outcome.map_err(Self::Error::from_evm_err)?;
                     let touched = inspector.into_access_list();
 
                     // A rerun can skip a listed slot, so it only has to touch nothing new. The
@@ -591,15 +586,14 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                         })
                     };
                     if settled || run == MAX_ACCESS_LIST_RUNS {
-                        break (access_list, result)
+                        break (access_list, result.result)
                     }
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into())
                     }
 
-                    if run > 1 && result.status {
-                        succeeded = Some((access_list, result));
-                    }
+                    succeeded =
+                        (run > 1 && result.result.status).then_some((access_list, result.result));
                     access_list = touched;
                     run += 1;
                 };

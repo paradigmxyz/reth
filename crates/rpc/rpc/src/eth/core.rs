@@ -2471,93 +2471,31 @@ mod tests {
 
     #[reth_concurrency::test]
     async fn create_access_list_keeps_successful_rerun() {
-        let contract = Address::repeat_byte(0xaa);
-
         // if gasleft() > 8000 { SLOAD(1); SLOAD(2) } else if gasleft() > 3500 { REVERT } else {
-        // SLOAD(3) }. The second run succeeds and the third, with only slot 3 listed, reverts.
-        let code = &[
-            op::GAS,
-            op::PUSH2,
-            0x1f,
-            0x40,
-            op::LT,
-            op::PUSH1,
-            0x14,
-            op::JUMPI,
-            op::GAS,
-            op::PUSH2,
-            0x0d,
-            0xac,
-            op::LT,
-            op::PUSH1,
-            0x1c,
-            op::JUMPI,
-            op::PUSH1,
-            0x03,
-            op::SLOAD,
-            op::STOP,
-            op::JUMPDEST,
-            op::PUSH1,
-            0x01,
-            op::SLOAD,
-            op::PUSH1,
-            0x02,
-            op::SLOAD,
-            op::STOP,
-            op::JUMPDEST,
-            op::PUSH1,
-            0x00,
-            op::PUSH1,
-            0x00,
-            op::REVERT,
+        // SLOAD(3) }. The third run only lists slot 3 and reverts.
+        let reverts: &[u8] = &[
+            0x5a, 0x61, 0x1f, 0x40, 0x10, 0x60, 0x14, 0x57, 0x5a, 0x61, 0x0d, 0xac, 0x10, 0x60,
+            0x1c, 0x57, 0x60, 0x03, 0x54, 0x00, 0x5b, 0x60, 0x01, 0x54, 0x60, 0x02, 0x54, 0x00,
+            0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd,
         ];
-        let result = create_access_list_from([(contract, code)], 30_000, None).await.unwrap();
-        assert_eq!(result.error, None);
-        assert_eq!(
-            result.access_list,
-            AccessList(vec![AccessListItem {
-                address: contract,
-                storage_keys: vec![B256::with_last_byte(1), B256::with_last_byte(2)],
-            }])
-        );
-
-        // BALANCE(0x20); if gasleft() > 6400 { SLOAD(1); SLOAD(2); SLOAD(3) }. The second run
-        // succeeds and listing what it read costs more than the gas limit.
-        let code = &[
-            op::PUSH1,
-            0x20,
-            op::BALANCE,
-            op::POP,
-            op::GAS,
-            op::PUSH2,
-            0x19,
-            0x00,
-            op::LT,
-            op::PUSH1,
-            0x0d,
-            op::JUMPI,
-            op::STOP,
-            op::JUMPDEST,
-            op::PUSH1,
-            0x01,
-            op::SLOAD,
-            op::PUSH1,
-            0x02,
-            op::SLOAD,
-            op::PUSH1,
-            0x03,
-            op::SLOAD,
-            op::STOP,
+        // BALANCE(0x20); if gasleft() > 6400 { SLOAD(1); SLOAD(2); SLOAD(3) }. The third run's
+        // list costs more than the gas limit.
+        let exceeds_gas_limit: &[u8] = &[
+            0x60, 0x20, 0x31, 0x50, 0x5a, 0x61, 0x19, 0x00, 0x10, 0x60, 0x0d, 0x57, 0x00, 0x5b,
+            0x60, 0x01, 0x54, 0x60, 0x02, 0x54, 0x60, 0x03, 0x54, 0x00,
         ];
-        let result = create_access_list_from([(contract, code)], 30_000, None).await.unwrap();
-        assert_eq!(result.error, None);
-        assert_eq!(
-            result.access_list,
-            AccessList(vec![AccessListItem {
-                address: Address::with_last_byte(0x20),
-                storage_keys: vec![],
-            }])
-        );
+        let contract = Address::repeat_byte(0xaa);
+        for (code, address, slots) in [
+            (reverts, contract, vec![B256::with_last_byte(1), B256::with_last_byte(2)]),
+            (exceeds_gas_limit, Address::with_last_byte(0x20), vec![]),
+        ] {
+            let result = create_access_list_from([(contract, code)], 30_000, None).await.unwrap();
+            assert_eq!(result.error, None);
+            assert_eq!(
+                result.access_list,
+                AccessList(vec![AccessListItem { address, storage_keys: slots }])
+            );
+        }
     }
 
     #[reth_concurrency::test]
