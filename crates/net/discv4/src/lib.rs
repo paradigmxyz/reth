@@ -1156,7 +1156,9 @@ impl Discv4Service {
                 if old_status.is_connected() {
                     return
                 }
-                let info = (node.tcp_announced && node.record == record, node.fork_id);
+                // A pong for another record leaves the port the node announced to its next ping.
+                node.tcp_announced &= node.record == record;
+                let info = (node.tcp_announced, node.fork_id);
                 let _ = entry.update(ConnectionState::Connected, Some(old_status.direction));
                 info
             }
@@ -1167,7 +1169,8 @@ impl Discv4Service {
                 if status.is_connected() {
                     return
                 }
-                let info = (node.tcp_announced && node.record == record, node.fork_id);
+                node.tcp_announced &= node.record == record;
+                let info = (node.tcp_announced, node.fork_id);
                 status.state = ConnectionState::Connected;
                 let _ = entry.update(status);
                 info
@@ -2830,7 +2833,8 @@ struct NodeEntry {
     find_node_failures: u8,
     /// Whether the endpoint of the peer is proven.
     has_endpoint_proof: bool,
-    /// Whether the node itself announced the stored TCP port.
+    /// Whether the node itself announced the stored TCP port. With an endpoint proof, listeners
+    /// know the port too.
     tcp_announced: bool,
 }
 
@@ -2912,8 +2916,8 @@ impl NodeEntry {
 
     // Takes the TCP port for the stored IP family from the signed ENR of a node with an endpoint
     // proof, if the response came from the stored endpoint. The ENR proves the port only, not the
-    // IP. Returns the record if the ENR has a non-zero TCP port for that family, so the port is
-    // proven.
+    // IP. Returns the record on first confirmation or change of a non-zero TCP port for that
+    // family.
     fn update_tcp_port_from_enr(
         &mut self,
         enr: &Enr<SecretKey>,
@@ -2931,7 +2935,7 @@ impl NodeEntry {
         } else {
             enr.tcp6().or_else(|| enr.tcp4())
         }
-        .filter(|port| *port != 0)?;
+        .filter(|port| *port != 0 && !(self.tcp_announced && self.record.tcp_port == *port))?;
         self.tcp_announced = true;
         self.record.tcp_port = tcp_port;
         Some(self.record)
@@ -4637,6 +4641,17 @@ mod tests {
                 assert_eq!(found_fork_id, fork_id);
             }
         );
+
+        // A repeat of the same port and fork ID is not announced again, so it can't re-add a peer
+        // that the peer manager removed.
+        service.send_enr_request(corrected);
+        let request_hash = service.pending_enr_requests[&real.id].echo_hash;
+        service.on_enr_response(
+            EnrResponse { request_hash, enr: remote.local_eip_868_enr.clone() },
+            real.udp_addr(),
+            real.id,
+        );
+        assert!(updates.try_recv().is_err());
     }
 
     #[reth_concurrency::test]
@@ -4870,7 +4885,7 @@ mod tests {
             expire: service.ping_expiration(),
             enr_sq: None,
         };
-        service.on_ping(ping, endpoint, node.id, B256::random());
+        service.on_ping(ping.clone(), endpoint, node.id, B256::random());
 
         let mut updates = service.update_stream().into_inner();
         service.on_pong(make_pong(&service, echo_hash), endpoint, node.id);
@@ -4884,6 +4899,19 @@ mod tests {
             updates.try_recv(),
             Ok(DiscoveryUpdate::Updated(announced)) if announced == node
         ));
+
+        // A pong for a ping to another endpoint does not prove the port the node announced, so
+        // the node's next ping announces it.
+        assert!(service.remove_node(node.id));
+        let other = NodeRecord::new(SocketAddr::from(([10, 0, 0, 10], 30303)), node.id);
+        let echo_hash = service.send_ping(other, PingReason::EstablishBond);
+        service.on_ping(ping.clone(), endpoint, node.id, B256::random());
+        service.on_pong(make_pong(&service, echo_hash), other.udp_addr(), node.id);
+        assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Removed(id)) if id == node.id));
+        assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Added(r)) if r == other));
+        assert!(updates.try_recv().is_err());
+        service.on_ping(ping, endpoint, node.id, B256::random());
+        assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Updated(r)) if r == node));
     }
 
     #[reth_concurrency::test]

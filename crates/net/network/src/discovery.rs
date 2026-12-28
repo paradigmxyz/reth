@@ -438,9 +438,6 @@ impl Discovery {
                 self.on_referred_node_record(record);
             }
             DiscoveryUpdate::Updated(record) => {
-                // The node proved this endpoint itself, so forward it even if the cache already
-                // holds it: the peers manager may hold another address from a referral.
-                self.discovered_nodes.remove(&record.id);
                 self.on_node_record_update(record, None, false);
             }
             DiscoveryUpdate::EnrForkId(node, fork_id) => {
@@ -1202,9 +1199,9 @@ mod tests {
         discovery.on_discv4_update(DiscoveryUpdate::Updated(corrected));
         assert_eq!(discovery.queued_events.pop_front(), Some(added(corrected, false)));
 
-        // A proven endpoint is forwarded again even if the cache holds it, because the peers
-        // manager keeps a known peer's address on referrals.
+        // A repeat of the same proven endpoint is not forwarded again, so it can't re-add a peer
+        // that the peers manager removed.
         discovery.on_discv4_update(DiscoveryUpdate::Updated(corrected));
-        assert_eq!(discovery.queued_events.pop_front(), Some(added(corrected, false)));
+        assert!(discovery.queued_events.is_empty());
     }
 }
