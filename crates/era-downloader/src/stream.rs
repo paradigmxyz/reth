@@ -418,17 +418,18 @@ impl<Http: HttpClient + Clone + Send + Sync + 'static> StartingStream<Http> {
 mod tests {
     use super::*;
 
-    #[test_case::test_case("https://hoodi.ere.nimbus.team/", 1; "block indexed ere")]
-    #[test_case::test_case("https://era.ithaca.xyz/era1/index.html", 1; "block indexed era1")]
-    #[test_case::test_case("https://mainnet.era.nimbus.team/", 0; "slot indexed era")]
-    fn from_url_starts_at_the_file_with_the_next_block(url: &str, index: usize) {
+    #[test_case::test_case("https://hoodi.ere.nimbus.team/", 1, false; "block indexed ere")]
+    #[test_case::test_case("https://era.ithaca.xyz/era1/index.html", 1, true; "block indexed era1")]
+    #[test_case::test_case("https://mainnet.era.nimbus.team/", 0, false; "slot indexed era")]
+    fn from_url_starts_at_the_file_with_the_next_block(url: &str, index: usize, verify: bool) {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("era");
 
         let stream =
-            EraStream::from_url(url.parse().unwrap(), folder.as_path(), 8192, false).unwrap();
+            EraStream::from_url(url.parse().unwrap(), folder.as_path(), 8192, verify).unwrap();
 
         assert_eq!(stream.starting_stream.index, index);
+        assert_eq!(stream.starting_stream.client.verifies_checksums(), verify);
         assert!(folder.is_dir());
     }
 }

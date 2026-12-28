@@ -494,18 +494,19 @@ mod tests {
         }
 
         // The directory has no `checksums.txt`.
-        let create = |verify_checksums| {
-            let location = EraLocation::Path(dir.path().into());
-            let source = EraImportSource { location, verify_checksums };
+        let path = Some(dir.path().into());
+        let source = EraImportSource::maybe_new(path, None, || None, || unreachable!()).unwrap();
+        let create = |source| {
             EraStreamFactory::<Header, BlockBody<TransactionSigned>>::create(
                 source,
                 ExecInput::default(),
             )
         };
-        let error = create(true).err().unwrap();
+        let error = create(source.clone()).err().unwrap();
         assert_eq!(error.to_string(), "Missing file `checksums.txt` in the `dir`");
-        let item = create(false).unwrap().next().await.unwrap().unwrap();
-        assert_eq!(item.count(), blocks.len());
+        let mut stream = create(source.with_checksum_verification(false)).unwrap();
+        let item = stream.next().await.unwrap().unwrap();
+        assert_eq!(item.collect::<eyre::Result<Vec<_>>>().unwrap().len(), blocks.len());
 
         // An empty file must not pass for one without blocks.
         let path = dir.path().join("mainnet-00001-abcd1234.ere");

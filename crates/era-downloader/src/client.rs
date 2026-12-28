@@ -418,7 +418,7 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
     }
 
     // Whether files of the configured type are checked against `checksums.txt`.
-    const fn verifies_checksums(&self) -> bool {
+    pub(crate) const fn verifies_checksums(&self) -> bool {
         self.verify_checksums && self.era_type.has_checksums()
     }
 
