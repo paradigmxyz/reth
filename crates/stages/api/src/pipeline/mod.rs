@@ -513,6 +513,20 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 match output {
                     Ok(unwind_output) => {
                         checkpoint = unwind_output.checkpoint;
+                        provider_rw.save_stage_checkpoint(stage_id, checkpoint)?;
+
+                        // Initialize missing heights and lower only those ahead of this step.
+                        let block = checkpoint.block_number;
+                        if provider_rw.last_finalized_block_number()?.is_none_or(|n| n > block) {
+                            provider_rw.save_finalized_block_number(block)?;
+                        }
+                        if provider_rw.last_safe_block_number()?.is_none_or(|n| n > block) {
+                            provider_rw.save_safe_block_number(block)?;
+                        }
+
+                        provider_rw.commit()?;
+
+                        // Report committed progress even if the post-commit hook fails.
                         info!(
                             target: "sync::pipeline",
                             stage = %stage_id,
@@ -521,8 +535,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                             done = checkpoint.block_number == to,
                             "Stage unwound"
                         );
-
-                        provider_rw.save_stage_checkpoint(stage_id, checkpoint)?;
 
                         // Notify event listeners and update metrics.
                         self.event_sender
@@ -538,32 +550,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                                 elapsed: unwind_started_at.elapsed(),
                             });
                         }
-
-                        // update finalized and safe block if needed
-                        let last_saved_finalized_block_number =
-                            provider_rw.last_finalized_block_number()?;
-
-                        // If None, that means the finalized block is not written so we should
-                        // always save in that case
-                        if last_saved_finalized_block_number.is_none() ||
-                            Some(checkpoint.block_number) < last_saved_finalized_block_number
-                        {
-                            provider_rw.save_finalized_block_number(BlockNumber::from(
-                                checkpoint.block_number,
-                            ))?;
-                        }
-
-                        let last_saved_safe_block_number = provider_rw.last_safe_block_number()?;
-
-                        if last_saved_safe_block_number.is_none() ||
-                            Some(checkpoint.block_number) < last_saved_safe_block_number
-                        {
-                            provider_rw.save_safe_block_number(BlockNumber::from(
-                                checkpoint.block_number,
-                            ))?;
-                        }
-
-                        provider_rw.commit()?;
 
                         stage.post_unwind_commit()?;
 
@@ -832,6 +818,9 @@ mod tests {
     use alloy_eips::{eip1898::BlockWithParent, BlockNumHash};
     use assert_matches::assert_matches;
     use reth_consensus::ConsensusError;
+    use reth_db_api::{
+        transaction::DbTxMut, ChainState, ChainStateKey, DatabaseError, RawTable, RawValue,
+    };
     use reth_errors::ProviderError;
     use reth_provider::test_utils::{
         create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
@@ -839,6 +828,7 @@ mod tests {
     };
     use reth_prune::PruneModes;
     use reth_testing_utils::generators::{self, random_block_with_parent};
+    use tokio::sync::mpsc;
     use tokio_stream::StreamExt;
 
     #[test]
@@ -1615,5 +1605,37 @@ mod tests {
         for id in [StageId::Other("A"), StageId::Other("B")] {
             assert_eq!(provider.get_stage_checkpoint(id).unwrap(), Some(StageCheckpoint::new(10)));
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn failed_unwind_does_not_publish_progress() {
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(reth_provider::StorageSettings::v2());
+        let provider = factory.database_provider_rw().unwrap();
+        let id = StageId::Execution;
+        let start = StageCheckpoint::new(10);
+        provider.save_stage_checkpoint(id, start).unwrap();
+        // Force a decode error between saving the checkpoint and committing it.
+        let key = ChainStateKey::LastSafeBlock.into();
+        provider.tx_ref().put::<RawTable<ChainState>>(key, RawValue::from_vec(vec![0xff])).unwrap();
+        provider.commit().unwrap();
+
+        let checkpoint = StageCheckpoint::new(2);
+        let (tx, metrics) = mpsc::unbounded_channel();
+        let producer = StaticFileProducer::new(factory.clone(), PruneModes::default());
+        let mut pipeline = Pipeline::builder()
+            .add_stage(TestStage::new(id).add_unwind(Ok(UnwindOutput { checkpoint })))
+            .with_metrics_tx(tx)
+            .build(factory.clone(), producer);
+        let mut events = pipeline.events();
+
+        assert_matches!(
+            pipeline.unwind(checkpoint.block_number, None),
+            Err(PipelineError::Provider(ProviderError::Database(DatabaseError::Decode)))
+        );
+        drop(pipeline);
+        assert_eq!(factory.get_stage_checkpoint(id).unwrap(), Some(start));
+        assert!(!events.any(|event| matches!(event, PipelineEvent::Unwound { .. })).await);
+        assert!(metrics.is_empty());
     }
 }
