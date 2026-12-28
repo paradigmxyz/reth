@@ -7,7 +7,7 @@ use reqwest::Url;
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_era::common::file_ops::EraFileType;
-use reth_era_downloader::{read_dir_with_verification, read_era_dir, EraStream};
+use reth_era_downloader::{read_dir, read_era_dir, EraStream};
 use reth_era_utils as era;
 use reth_etl::Collector;
 use reth_node_core::version::version_metadata;
@@ -153,7 +153,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ImportEraC
                     &is_receipt_verifiable,
                 )?,
                 EraFileType::Ere => era::import::<era::Ere, _, _, _, _, _, _>(
-                    read_dir_with_verification(path, next_block, !self.skip_checksums)?,
+                    read_dir(path, next_block, !self.skip_checksums)?,
                     &provider_factory,
                     &mut hash_collector,
                     self.to_block,
@@ -161,7 +161,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ImportEraC
                     &is_receipt_verifiable,
                 )?,
                 EraFileType::Era1 => era::import::<era::Era1, _, _, _, _, _, _>(
-                    read_dir_with_verification(path, next_block, !self.skip_checksums)?,
+                    read_dir(path, next_block, !self.skip_checksums)?,
                     &provider_factory,
                     &mut hash_collector,
                     self.to_block,

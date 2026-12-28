@@ -9,17 +9,9 @@ use std::{fmt::Debug, fs::DirEntry, io, io::BufRead, path::Path, str::FromStr};
 
 /// Creates a new ordered asynchronous [`Stream`] of ERA1 files read from `dir`.
 ///
-/// Every file is verified against the `checksums.txt` in `dir`, which must exist.
+/// If `verify_checksums` is `true`, every file is verified against the `checksums.txt` in `dir`,
+/// which must exist.
 pub fn read_dir(
-    dir: impl AsRef<Path> + Send + Sync + 'static,
-    start_from: BlockNumber,
-) -> eyre::Result<impl Stream<Item = eyre::Result<EraLocalMeta>> + Send + Sync + 'static + Unpin> {
-    read_dir_with_verification(dir, start_from, true)
-}
-
-/// Like [`read_dir`], but reads the files without a `checksums.txt` if `verify_checksums` is
-/// `false`.
-pub fn read_dir_with_verification(
     dir: impl AsRef<Path> + Send + Sync + 'static,
     start_from: BlockNumber,
     verify_checksums: bool,

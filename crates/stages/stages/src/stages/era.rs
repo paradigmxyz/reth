@@ -10,7 +10,7 @@ use reth_era::{
     era1::file::Era1Reader,
     ere::file::EreReader,
 };
-use reth_era_downloader::{read_dir_with_verification, read_era_dir, EraMeta, EraStream};
+use reth_era_downloader::{read_dir, read_era_dir, EraMeta, EraStream};
 use reth_era_utils as era;
 use reth_etl::Collector;
 use reth_primitives_traits::{FullBlockBody, FullBlockHeader, NodePrimitives};
@@ -83,7 +83,7 @@ where
                     Self::convert(read_era_dir(path).map_err(|e| StageError::Fatal(e.into()))?)
                 } else {
                     Self::convert(
-                        read_dir_with_verification(path, input.next_block(), verify_checksums)
+                        read_dir(path, input.next_block(), verify_checksums)
                             .map_err(|e| StageError::Fatal(e.into()))?,
                     )
                 }
