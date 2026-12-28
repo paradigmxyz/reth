@@ -1,12 +1,18 @@
 use alloy_primitives::{hex, hex::ToHexExt};
 use bytes::Bytes;
 use eyre::{eyre, OptionExt};
-use futures_util::{stream::StreamExt, Stream, TryStreamExt};
+use futures_util::{
+    stream::{self, StreamExt},
+    Stream,
+};
 use reqwest::{Client, IntoUrl, Url};
+use reth_concurrency::_async::{spawn, time, util::task::AbortOnDropHandle};
 use reth_era::common::file_ops::EraFileType;
 use reth_fs_util::FsPathError;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, future::Future, path::Path, str::FromStr, sync::Arc};
+use std::{
+    collections::HashMap, future::Future, path::Path, str::FromStr, sync::Arc, time::Duration,
+};
 use tokio::{
     fs::{self, File},
     io::{self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -19,6 +25,12 @@ const INDEX_HTML_FILE: &str = "index.html";
 
 /// Write buffer for downloads, batching small HTTP chunks into fewer file writes.
 const DOWNLOAD_WRITE_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Maximum time to wait for the response, including the connection, and then for each chunk of its
+/// body. There is no limit on the whole request, because ERA files are large and a slow download is
+/// not a failure. A late poll still returns data that already arrived, and fails only if there is
+/// none.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Accesses the network over HTTP.
 pub trait HttpClient {
@@ -37,9 +49,7 @@ impl HttpClient for Client {
         &self,
         url: U,
     ) -> eyre::Result<impl Stream<Item = eyre::Result<Bytes>> + Unpin> {
-        let response = Self::get(self, url).send().await?.error_for_status()?;
-
-        Ok(response.bytes_stream().map_err(|e| eyre::Error::new(e)))
+        get_with_timeout(self, url, READ_TIMEOUT).await
     }
 }
 
@@ -460,6 +470,27 @@ fn extract_era_filename<'a>(line: &'a str, extensions: &[&str]) -> Option<&'a st
     None
 }
 
+/// Makes an HTTP GET request that fails if the host sends nothing for `read_timeout`.
+///
+/// This does not use [`reqwest::ClientBuilder::read_timeout`], which fails a late poll even if data
+/// is buffered. The ERA stage does not poll its downloads while it imports a file, so the request
+/// also runs in its own task, where it connects without being polled by the caller.
+async fn get_with_timeout<U: IntoUrl>(
+    client: &Client,
+    url: U,
+    read_timeout: Duration,
+) -> eyre::Result<impl Stream<Item = eyre::Result<Bytes>> + Unpin> {
+    let stalled = move |_| eyre!("ERA host sent no data for {read_timeout:?}");
+    let request = AbortOnDropHandle::new(spawn(client.get(url).send()));
+    let response =
+        time::timeout(read_timeout, request).await.map_err(stalled)???.error_for_status()?;
+
+    Ok(Box::pin(stream::try_unfold(response.bytes_stream(), move |mut body| async move {
+        let chunk = time::timeout(read_timeout, body.next()).await.map_err(stalled)?.transpose()?;
+        Ok(chunk.map(|chunk| (chunk, body)))
+    })))
+}
+
 async fn checksum(mut reader: impl AsyncRead + Unpin) -> eyre::Result<Vec<u8>> {
     let mut hasher = Sha256::new();
 
@@ -486,13 +517,16 @@ async fn checksum(mut reader: impl AsyncRead + Unpin) -> eyre::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::TryStreamExt;
     use reqwest::StatusCode;
     use std::{
         io::{Read, Write},
+        net::TcpStream,
         path::PathBuf,
+        pin::pin,
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
-            Arc,
+            mpsc, Arc,
         },
     };
     use test_case::test_case;
@@ -566,6 +600,80 @@ mod tests {
             err.downcast_ref::<reqwest::Error>().unwrap().status(),
             Some(StatusCode::SERVICE_UNAVAILABLE)
         );
+    }
+
+    /// Accepts one connection, reads the request and passes the socket to `respond`.
+    fn serve_once(respond: impl FnOnce(TcpStream) + Send + 'static) -> Url {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            respond(stream);
+        });
+        url
+    }
+
+    #[test_case(b""; "no response")]
+    #[test_case(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nst"; "partial body")]
+    #[reth_concurrency::test]
+    async fn test_get_times_out_on_stalled_host(sent: &'static [u8]) {
+        // Keeps the server from closing the socket until the test ends.
+        let (_done, wait_done) = mpsc::channel::<()>();
+        let url = serve_once(move |mut stream| {
+            stream.write_all(sent).unwrap();
+            let _ = wait_done.recv();
+        });
+
+        let client = Client::new();
+        let download = async {
+            get_with_timeout(&client, url, Duration::from_millis(100))
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        };
+        let err = time::timeout(Duration::from_secs(5), download)
+            .await
+            .expect("stalled host must time out")
+            .unwrap_err();
+        assert_eq!(err.to_string(), "ERA host sent no data for 100ms");
+    }
+
+    #[reth_concurrency::test]
+    async fn test_late_poll_reads_buffered_body() {
+        let (send_rest, wait_send_rest) = mpsc::channel();
+        let url = serve_once(move |mut stream| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nst").unwrap();
+            wait_send_rest.recv().unwrap();
+            stream.write_all(b"op").unwrap();
+        });
+
+        let client = Client::new();
+        let mut body = get_with_timeout(&client, url, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(body.next().await.unwrap().unwrap(), "st");
+
+        // Start the timer, then let it expire without a poll while the rest arrives.
+        assert!(futures_util::poll!(body.next()).is_pending());
+        send_rest.send(()).unwrap();
+        time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(body.next().await.unwrap().unwrap(), "op");
+        assert!(body.next().await.is_none());
+    }
+
+    #[reth_concurrency::test]
+    async fn test_late_poll_reads_arrived_response() {
+        let url = serve_once(|mut stream| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nstop").unwrap();
+        });
+
+        let client = Client::new();
+        let mut request = pin!(get_with_timeout(&client, url, Duration::from_secs(1)));
+
+        // Start the timer, then let it expire without a poll. The client has not connected yet.
+        assert!(futures_util::poll!(&mut request).is_pending());
+        time::sleep(Duration::from_millis(1500)).await;
+        let mut body = request.await.unwrap();
+        assert_eq!(body.next().await.unwrap().unwrap(), "stop");
     }
 
     #[test]
