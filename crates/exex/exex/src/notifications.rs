@@ -1,6 +1,6 @@
 use crate::{
-    event::RevertReceiptKind, manager::is_canonical, BackfillJobFactory, ExExEvent,
-    ExExNotification, RevertReceipt, StreamBackfillJob, WalHandle,
+    event::RevertReceiptKind, BackfillJobFactory, ExExEvent, ExExNotification, RevertReceipt,
+    StreamBackfillJob, WalHandle,
 };
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
@@ -564,15 +564,15 @@ where
             return Ok(true)
         }
 
-        let is_canonical = |block| is_canonical(&self.provider, block);
         // The reverted blocks form one chain, so the ExEx has none of them if it can't have the
         // first: it is above the head, or the head is canonical and the first is not.
         let first_reverted = reverted.first().num_hash();
         let has_reverted_blocks = first_reverted.number <= head.number &&
-            !(is_canonical(head)? && !is_canonical(first_reverted)?);
+            !(self.provider.is_canonical(head)? &&
+                !self.provider.is_canonical(first_reverted)?);
         // A canonical tip at or below the head is on the head's chain whenever the head is
         // canonical. Otherwise the reverted blocks are above the head, which the ExEx can't have.
-        if !has_reverted_blocks && tip.number <= head.number && is_canonical(tip)? {
+        if !has_reverted_blocks && tip.number <= head.number && self.provider.is_canonical(tip)? {
             return Ok(false)
         }
 
