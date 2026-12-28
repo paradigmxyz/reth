@@ -25,6 +25,15 @@ pub use task::{TransactionValidationTaskExecutor, ValidationTask};
 /// Validation constants.
 pub use constants::{DEFAULT_MAX_TX_INPUT_BYTES, TX_SLOT_BYTE_SIZE};
 
+/// Estimated heap bytes the pool keeps for each authority of a pooled EIP-7702 transaction.
+///
+/// Per authority the pool keeps a [`SenderId`] slot in
+/// [`ValidPoolTransaction::authority_ids`], two map entries in the pool's sender identifiers, and
+/// an entry with its own hash set in the pool's authority index. With hash table slack this is
+/// about 350 bytes. [`ValidPoolTransaction::size`] charges it, so subpool size limits bound this
+/// memory too.
+pub(crate) const AUTHORITY_BOOKKEEPING_SIZE: usize = 352;
+
 /// A Result type returned after checking a transaction's validity.
 #[derive(Debug)]
 pub enum TransactionValidationOutcome<T: PoolTransaction> {
@@ -449,8 +458,11 @@ impl<T: PoolTransaction> ValidPoolTransaction<T> {
     }
 
     /// The heap allocated size of this transaction.
+    ///
+    /// For EIP-7702 transactions this includes [`AUTHORITY_BOOKKEEPING_SIZE`] per authority.
     pub(crate) fn size(&self) -> usize {
-        self.transaction.size()
+        let authorities = self.authority_ids.as_ref().map_or(0, Vec::len);
+        self.transaction.size() + authorities * AUTHORITY_BOOKKEEPING_SIZE
     }
 
     /// Returns the [`SignedAuthorization`] list of the transaction.
