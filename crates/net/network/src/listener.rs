@@ -109,9 +109,8 @@ impl Stream for TcpListenerStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use socket2::{Domain, Protocol, Socket, Type};
     use std::{
-        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4},
+        net::{Ipv4Addr, SocketAddrV4},
         pin::pin,
     };
     use tokio::macros::support::poll_fn;
@@ -139,6 +138,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_incoming_ipv4_on_dual_stack_listener() {
+        use socket2::{Domain, Protocol, Socket, Type};
+        use std::net::{IpAddr, Ipv6Addr};
+
         // Disable IPV6_V6ONLY so the test doesn't depend on the host's default.
         let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).unwrap();
         socket.set_only_v6(false).unwrap();
