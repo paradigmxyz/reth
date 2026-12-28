@@ -328,6 +328,14 @@ mod tests {
     }
 
     #[test]
+    fn deserialize_rejects_result_with_error() {
+        serde_json::from_str::<Response<u64>>(
+            r#"{"jsonrpc":"2.0","result":99,"error":{"code":1,"message":"lo"},"id":11}"#,
+        )
+        .unwrap_err();
+    }
+
+    #[test]
     fn deserialize_err_call() {
         let exp = Response {
             jsonrpc: Some(TwoPointZero),
