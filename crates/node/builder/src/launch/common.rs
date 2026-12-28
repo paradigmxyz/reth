@@ -1266,6 +1266,7 @@ where
             || node_config.chain.chain().kind().default_era_host(),
             || node_config.datadir().data_dir().join("era").into(),
         )
+        .map(|source| source.with_checksum_verification(!node_config.era.skip_checksums))
     }
 
     /// Creates consensus layer health events stream based on node configuration.
