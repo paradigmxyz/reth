@@ -837,10 +837,11 @@ mod tests {
         provider_factory.set_storage_settings_cache(reth_provider::StorageSettings::v2());
 
         // Open the secondary provider concurrently with the primary.
+        // `Database::path` is the MDBX directory, so the read-only config has to start there.
         let secondary = ProviderFactoryBuilder::<MockNodeTypes>::default()
             .open_read_only(
                 provider_factory.chain_spec(),
-                ReadOnlyConfig::from_datadir(provider_factory.db_ref().path()),
+                ReadOnlyConfig::from_db_dir(provider_factory.db_ref().path()),
                 reth_tasks::Runtime::test(),
             )
             .expect("failed to open read-only provider factory");
