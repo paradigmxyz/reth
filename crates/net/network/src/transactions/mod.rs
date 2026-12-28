@@ -2067,7 +2067,6 @@ where
         {
             // make sure we're woken up again
             cx.waker().wake_by_ref();
-            return Poll::Pending
         }
 
         this.update_poll_metrics(start, poll_durations);
@@ -4889,6 +4888,10 @@ mod tests {
         let tx = gen_eip1559_pooled_with_nonce(&mut TransactionGenerator::new(rand::rng()), 0);
         let hash = *tx.hash();
         tx_manager.pool.add_external_transaction(tx).await.unwrap();
+        // Uses up the budget for commands, so the poll below also schedules the next one.
+        for _ in 0..DEFAULT_BUDGET_TRY_DRAIN_STREAM {
+            tx_manager.handle().propagate(B256::ZERO);
+        }
         assert!(tx_manager.poll_unpin(&mut cx).is_pending());
         assert!(tx_manager.peers[&peer_id].seen_transactions.contains(&hash));
         assert!(f64::from_bits(recorded.load(Ordering::Relaxed)) > 0.0);
