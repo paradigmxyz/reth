@@ -616,7 +616,7 @@ mod tests {
             Pruner::new_with_factory(provider.clone(), vec![], 5, 0, None, finished_exex_height_rx);
         let (_db_service_tx, db_service_rx) = mpsc::channel();
         let (sync_metrics_tx, _sync_metrics_rx) = unbounded_channel();
-        let service = PersistenceService::new(provider, db_service_rx, pruner, sync_metrics_tx);
+        let mut service = PersistenceService::new(provider, db_service_rx, pruner, sync_metrics_tx);
 
         assert!(matches!(
             service.on_remove_blocks_above(1),
