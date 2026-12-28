@@ -214,7 +214,7 @@ where
 
 // Members of a [`Response`], of which exactly one of `result` and `error` must be present.
 #[derive(Deserialize)]
-#[serde(rename = "Response", bound(deserialize = "T: Deserialize<'de>"))]
+#[serde(expecting = "struct Response", bound(deserialize = "T: Deserialize<'de>"))]
 struct ResponseMembers<'a, T> {
     jsonrpc: Option<TwoPointZero>,
     #[serde(default, deserialize_with = "deserialize_present")]
@@ -313,6 +313,18 @@ mod tests {
         assert_eq!(dsr.jsonrpc, exp.jsonrpc);
         assert_eq!(dsr.payload, exp.payload);
         assert_eq!(dsr.id, exp.id);
+    }
+
+    #[test]
+    fn deserialize_null_members() {
+        let dsr: Response<Option<u64>> =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","result":null,"id":11}"#).unwrap();
+        assert_eq!(dsr.payload, ResponsePayload::success(None));
+
+        serde_json::from_str::<Response<u64>>(
+            r#"{"jsonrpc":"2.0","result":99,"error":null,"id":11}"#,
+        )
+        .unwrap_err();
     }
 
     #[test]
