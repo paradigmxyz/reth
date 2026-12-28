@@ -2870,9 +2870,13 @@ impl NodeEntry {
         if !self.has_endpoint_proof || !is_stored_endpoint {
             return None
         }
-        let tcp_port =
-            if self.record.address.to_canonical().is_ipv4() { enr.tcp4() } else { enr.tcp6() }
-                .filter(|port| *port != 0)?;
+        // The `tcp` key also applies to IPv6 when the ENR has no `tcp6` key.
+        let tcp_port = if self.record.address.to_canonical().is_ipv4() {
+            enr.tcp4()
+        } else {
+            enr.tcp6().or_else(|| enr.tcp4())
+        }
+        .filter(|port| *port != 0)?;
         self.record.tcp_port = tcp_port;
         Some(self.record)
     }
@@ -4595,6 +4599,12 @@ mod tests {
             updates.try_recv().unwrap(),
             DiscoveryUpdate::Updated(found_record) => assert_eq!(found_record, record)
         );
+
+        // An IPv6 endpoint takes the `tcp` port when the ENR has no `tcp6` key.
+        let v6 = NodeRecord { address: Ipv6Addr::LOCALHOST.into(), tcp_port: 9, ..record };
+        let corrected = NodeEntry::new_proven(v6)
+            .update_tcp_port_from_enr(&remote.local_eip_868_enr, v6.udp_addr());
+        assert_eq!(corrected, Some(NodeRecord { tcp_port: 30303, ..v6 }));
     }
 
     /// Sets up a service with a pending `FindNode` request to a proven node at `node_addr`.
