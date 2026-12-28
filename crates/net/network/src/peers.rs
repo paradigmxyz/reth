@@ -1037,9 +1037,12 @@ impl PeersManager {
 
     /// Called for an endpoint the node proved itself, when the record may not add a peer.
     ///
-    /// Updates the address of a known peer. An unknown peer is not added.
+    /// Updates the address of a known peer. An unknown peer is not added, and a peer known only
+    /// from its incoming session is not kept.
     pub(crate) fn update_known_peer_addr(&mut self, peer_id: PeerId, addr: PeerAddr) {
-        if self.peers.contains_key(&peer_id) {
+        if let Some(peer) = self.peers.get(&peer_id) &&
+            !(peer.state.is_incoming() && peer.remove_after_disconnect)
+        {
             self.add_peer(peer_id, addr, None);
         }
     }
@@ -4244,6 +4247,13 @@ mod tests {
         peers.update_known_peer_addr(other, moved);
         assert_eq!(peers.peers[&known].addr, moved);
         assert_eq!(peers.peers[&known].fork_id.as_deref(), Some(&fork_id));
+        assert!(!peers.peers.contains_key(&other));
+
+        // It does not keep an inbound-only peer, which is removed after its session.
+        peers.on_incoming_pending_session(forged.tcp().ip()).unwrap();
+        peers.on_incoming_session_established(other, forged.tcp());
+        peers.update_known_peer_addr(other, moved);
+        peers.on_active_session_gracefully_closed(other);
         assert!(!peers.peers.contains_key(&other));
     }
 
