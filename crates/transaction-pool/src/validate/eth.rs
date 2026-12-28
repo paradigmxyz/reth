@@ -1644,7 +1644,7 @@ mod tests {
     use crate::{
         blobstore::{BlobTransactionCellSidecar, InMemoryBlobStore},
         error::PoolErrorKind,
-        test_utils::{MockTransaction, TransactionBuilder},
+        test_utils::{blob_sidecar, MockTransaction, TransactionBuilder},
         traits::PoolTransaction,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
     };
@@ -1655,11 +1655,8 @@ mod tests {
         eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
         eip2718::{Decodable2718, Encodable2718},
         eip2930::{AccessList, AccessListItem},
-        eip4844::{c_kzg, env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
-        eip7594::{
-            BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell,
-            CELLS_PER_EXT_BLOB,
-        },
+        eip4844::{c_kzg, env_settings::EnvKzgSettings, BlobTransactionValidationError},
+        eip7594::{BlobCellMask, BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB},
         eip7702::Authorization,
     };
     use alloy_primitives::{hex, Address, Bytes, Signature, B256, U256};
@@ -2575,12 +2572,7 @@ mod tests {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn validate_blob_tx_fetched_as_cells() {
-        let settings = EnvKzgSettings::Default.get();
-        // A non-zero blob, so its cell proofs differ.
-        let mut blob = Blob::default();
-        blob[31] = 1;
-        let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![blob]).unwrap();
-        let all = BlobTransactionCellSidecar::try_from_sidecar(&full, settings).unwrap();
+        let (full, all) = blob_sidecar(&[U256::ONE]);
         let sidecar = |mask: BlobCellMask, cells, proofs| {
             PooledBlobSidecar::from_cells(
                 BlobTransactionCellSidecar::new(all.commitments().to_vec(), proofs, cells, mask)
@@ -2678,9 +2670,7 @@ mod tests {
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn validate_blob_follows_the_pool_transaction() {
         // A wrong cell proof, which only the transaction type's own blob check could accept.
-        let mut blob = Blob::default();
-        blob[31] = 1;
-        let mut full = BlobTransactionSidecarEip7594::try_from_blobs(vec![blob]).unwrap();
+        let (mut full, _) = blob_sidecar(&[U256::ONE]);
         full.cell_proofs[0] = full.cell_proofs[1];
         let mut tx =
             MockTransaction::eip4844_with_sidecar(BlobTransactionSidecarVariant::Eip7594(full));

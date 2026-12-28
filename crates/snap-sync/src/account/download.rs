@@ -188,11 +188,11 @@ impl<C, F> fmt::Debug for AccountRangeDownload<C, F> {
 pub enum AccountRangeStep {
     /// A range authenticated against the pivot root, waiting for its dependencies.
     Verified(VerifiedRange),
-    /// The peer did not serve the range, so the cursor stays at `origin`.
+    /// No connected peer served the range, so the cursor stays at `origin`.
     Unavailable {
         /// Key the range was requested from.
         origin: B256,
-        /// Peer that answered without the state, so the retry can go elsewhere.
+        /// Last peer that answered without the state.
         peer_id: PeerId,
     },
 }

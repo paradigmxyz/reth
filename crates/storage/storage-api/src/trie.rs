@@ -105,8 +105,9 @@ pub trait StateRangeProvider {
         keys: &[B256],
     ) -> ProviderResult<Vec<Bytes>>;
 
-    /// Pins cached trie reverts for the first read, or returns `false` if they aren't cached and
-    /// that read would rewind the trie to this root, which takes up to seconds for an old root.
+    /// Pins trie and hashed state reverts for the first read, or returns `false` if the trie ones
+    /// aren't cached and that read would rewind the trie to this root, which takes up to seconds
+    /// for an old root.
     fn pin_cached_trie_reverts(&mut self) -> ProviderResult<bool> {
         Ok(true)
     }

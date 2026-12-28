@@ -874,7 +874,7 @@ mod tests {
             response.send(Ok(SnapResponse::ByteCodes(empty))).unwrap();
         };
 
-        // The first peer asked answers empty, so the second one gets the next request.
+        // The first peer asked answers empty, so the second one gets the request.
         let _first = request();
         assert!(state.poll(&mut cx).is_pending());
         if sessions[0].is_empty() {
@@ -882,9 +882,9 @@ mod tests {
         }
         answer_empty(sessions[0].try_recv().unwrap());
         assert!(state.poll(&mut cx).is_pending());
-        let (_second, _held) = (request(), request());
-        assert!(state.poll(&mut cx).is_pending());
         let awaited = sessions[1].try_recv().unwrap();
+        let _held = request();
+        assert!(state.poll(&mut cx).is_pending());
         assert!(sessions[0].is_empty());
 
         if answers {

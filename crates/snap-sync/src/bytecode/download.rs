@@ -140,9 +140,9 @@ pub enum BytecodeStep {
         /// Blobs the response supplied, at most the hashes it was asked for.
         persisted: usize,
     },
-    /// A peer held none of the code one request asked for, so that code stays missing.
+    /// No connected peer held any of the code one request asked for, so that code stays missing.
     Unavailable {
-        /// Peer that answered without the code, so the retry can go elsewhere.
+        /// Last peer that answered without the code.
         peer_id: PeerId,
     },
     /// Every hash the range's accounts reference is stored.
