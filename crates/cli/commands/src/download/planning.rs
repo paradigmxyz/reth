@@ -930,7 +930,7 @@ mod tests {
         let files = snapshot_source(Some(0..=25))?;
         let dir = files.path().join("static_files");
         let mut manifest =
-            generate_manifest(files.path(), archives.path(), None, 25, 1, 10, None, false)?;
+            generate_manifest(files.path(), archives.path(), None, 25, 1, 10, None, false, false)?;
         let Some(ComponentManifest::Chunked(mut chunks)) = manifest.components.remove(txs.key())
         else {
             panic!("missing transaction chunks")
@@ -991,8 +991,17 @@ mod tests {
         let txs = SnapshotComponentType::Transactions;
         let source = snapshot_source(Some(0..=tip))?;
         let archives = tempdir()?;
-        let chunked =
-            generate_manifest(source.path(), archives.path(), None, tip, 1, 10, None, false)?;
+        let chunked = generate_manifest(
+            source.path(),
+            archives.path(),
+            None,
+            tip,
+            1,
+            10,
+            None,
+            false,
+            false,
+        )?;
         assert!(matches!(chunked.component(txs), Some(ComponentManifest::Chunked(_))));
 
         let archive = |name: &str, members: &[&str]| SingleArchive {
