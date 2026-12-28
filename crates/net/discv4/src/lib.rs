@@ -1614,17 +1614,23 @@ impl Discv4Service {
 
         let key = kad_key(id);
         let fork_id = msg.eth_fork_id();
-        let (record, old_fork_id) = match self.kbuckets.entry(&key) {
+        let (record, old_fork_id, corrected_record) = match self.kbuckets.entry(&key) {
             BucketEntry::Present(mut entry, _) => {
+                let corrected = entry.value_mut().update_tcp_port_from_enr(&msg.enr);
                 let id = entry.value_mut().update_with_fork_id(fork_id);
-                (entry.value().record, id)
+                (entry.value().record, id, corrected)
             }
             BucketEntry::Pending(mut entry, _) => {
+                let corrected = entry.value_mut().update_tcp_port_from_enr(&msg.enr);
                 let id = entry.value_mut().update_with_fork_id(fork_id);
-                (entry.value().record, id)
+                (entry.value().record, id, corrected)
             }
             _ => return,
         };
+        // Announce the TCP port from the node's signed ENR in place of the referred one.
+        if let Some(record) = corrected_record {
+            self.notify(DiscoveryUpdate::Updated(record));
+        }
         match (fork_id, old_fork_id) {
             (Some(new), Some(old)) if new != old => {
                 self.notify(DiscoveryUpdate::EnrForkId(record, new))
@@ -2848,6 +2854,14 @@ impl NodeEntry {
         self.record.tcp_port = ping.tcp_port;
         Some(self.record)
     }
+
+    // Takes the TCP port for the stored IP family from the node's signed ENR. Returns the record
+    // if it changed.
+    fn update_tcp_port_from_enr(&mut self, enr: &Enr<SecretKey>) -> Option<NodeRecord> {
+        let tcp_port =
+            if self.record.address.to_canonical().is_ipv4() { enr.tcp4() } else { enr.tcp6() }?;
+        self.update_tcp_port(&NodeRecord { tcp_port, ..self.record })
+    }
 }
 
 // === impl NodeEntry ===
@@ -2885,8 +2899,8 @@ pub enum DiscoveryUpdate {
     DiscoveredAtCapacity(NodeRecord),
     /// Received a [`ForkId`] via EIP-868 for the given [`NodeRecord`].
     EnrForkId(NodeRecord, ForkId),
-    /// A proven node pinged from its stored endpoint with a new TCP port, replacing the record
-    /// announced before.
+    /// A proven node announced a new TCP port, in a ping from its stored endpoint or in its signed
+    /// ENR, replacing the record announced before.
     Updated(NodeRecord),
     /// Node that was removed from the table
     Removed(PeerId),
@@ -4476,10 +4490,53 @@ mod tests {
         );
         assert!(!service.pending_enr_requests.contains_key(&id));
         assert_eq!(service.on_entry(id, |entry| entry.fork_id), Some(Some(fork_id)));
+        let corrected = NodeRecord { tcp_port: 30304, ..record };
+        assert_matches::assert_matches!(
+            updates.try_recv().unwrap(),
+            DiscoveryUpdate::Updated(found_record) => assert_eq!(found_record, corrected)
+        );
         assert_matches::assert_matches!(
             updates.try_recv().unwrap(),
             DiscoveryUpdate::EnrForkId(found_record, found_fork_id) => {
-                assert_eq!(found_record, record);
+                assert_eq!(found_record, corrected);
+                assert_eq!(found_fork_id, fork_id);
+            }
+        );
+    }
+
+    #[reth_concurrency::test]
+    async fn test_enr_response_corrects_referred_tcp_port() {
+        let fork_id = ForkId { hash: ForkHash([1, 2, 3, 4]), next: 0 };
+        let mut config = Discv4Config::default();
+        config.add_eip868_pair("eth", EnrForkIdEntry::from(fork_id));
+        let (_remote, mut remote) = create_discv4_with_config(config).await;
+        remote.local_eip_868_enr.set_tcp4(30303, &remote.secret_key).unwrap();
+        let (_discv4, mut service) = create_discv4().await;
+        // A referral named the node at its real UDP endpoint with a forged TCP port.
+        let real = remote.local_node_record;
+        let referred = NodeRecord { tcp_port: 9, ..real };
+        insert_proven_node(&mut service, referred);
+        service.send_enr_request(referred);
+        let request_hash = service.pending_enr_requests[&real.id].echo_hash;
+        let mut updates = service.update_stream().into_inner();
+
+        service.on_enr_response(
+            EnrResponse { request_hash, enr: remote.local_eip_868_enr.clone() },
+            real.udp_addr(),
+            real.id,
+        );
+
+        // The port in the node's signed ENR replaces the referred one.
+        let corrected = NodeRecord { tcp_port: 30303, ..referred };
+        assert_eq!(service.on_entry(real.id, |entry| entry.record), Some(corrected));
+        assert_matches::assert_matches!(
+            updates.try_recv().unwrap(),
+            DiscoveryUpdate::Updated(found_record) => assert_eq!(found_record, corrected)
+        );
+        assert_matches::assert_matches!(
+            updates.try_recv().unwrap(),
+            DiscoveryUpdate::EnrForkId(found_record, found_fork_id) => {
+                assert_eq!(found_record, corrected);
                 assert_eq!(found_fork_id, fork_id);
             }
         );

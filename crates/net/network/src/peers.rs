@@ -1014,6 +1014,15 @@ impl PeersManager {
         self.add_peer_kind(peer_id, None, addr, fork_id)
     }
 
+    /// Called for a peer that another discv4 node referred.
+    ///
+    /// The referred TCP port may be forged, so a known peer keeps its address.
+    pub(crate) fn add_referred_peer(&mut self, peer_id: PeerId, addr: PeerAddr) {
+        if !self.peers.contains_key(&peer_id) {
+            self.add_peer(peer_id, addr, None)
+        }
+    }
+
     /// Marks the given peer as trusted.
     pub(crate) fn add_trusted_peer_id(&mut self, peer_id: PeerId) {
         self.trusted_peer_ids.insert(peer_id);
@@ -4174,6 +4183,23 @@ mod tests {
         let peer = &peers.peers[&peer_id];
         assert_eq!(peer.addr, new);
         assert_eq!(peer.fork_id.as_deref(), Some(&fork_id));
+    }
+
+    #[reth_concurrency::test]
+    async fn test_add_referred_peer_keeps_known_addr() {
+        let mut peers = PeersManager::default();
+        let known = PeerId::random();
+        let real = PeerAddr::from_tcp(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 30303));
+        let forged = PeerAddr::from_tcp(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9));
+        peers.add_peer_kind(known, Some(PeerKind::Static), real, None);
+
+        // A referral may name a forged TCP port, so it only adds unknown peers.
+        peers.add_referred_peer(known, forged);
+        let unknown = PeerId::random();
+        peers.add_referred_peer(unknown, forged);
+
+        assert_eq!(peers.peers[&known].addr, real);
+        assert_eq!(peers.peers[&unknown].addr, forged);
     }
 
     #[reth_concurrency::test]

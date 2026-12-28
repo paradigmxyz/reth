@@ -284,7 +284,7 @@ impl<N: NetworkPrimitives> Swarm<N> {
             }
             StateAction::PeerAdded(peer_id) => return Some(SwarmEvent::PeerAdded(peer_id)),
             StateAction::PeerRemoved(peer_id) => return Some(SwarmEvent::PeerRemoved(peer_id)),
-            StateAction::DiscoveredNode { peer_id, addr, fork_id } => {
+            StateAction::DiscoveredNode { peer_id, addr, fork_id, is_referred } => {
                 if self.is_shutting_down() {
                     return None
                 }
@@ -301,7 +301,11 @@ impl<N: NetworkPrimitives> Swarm<N> {
                     None => !enforce,
                 };
                 if allow {
-                    self.peers_mut().add_peer(peer_id, addr, fork_id);
+                    if is_referred {
+                        self.peers_mut().add_referred_peer(peer_id, addr);
+                    } else {
+                        self.peers_mut().add_peer(peer_id, addr, fork_id);
+                    }
                 }
             }
             StateAction::DiscoveredEnrForkId { peer_id, addr, fork_id } => {

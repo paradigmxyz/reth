@@ -80,7 +80,7 @@ pub struct Discovery {
     /// The handle to the spawned DNS discovery service
     _dns_disc_service: Option<JoinHandle<()>>,
     /// Events buffered until polled.
-    queued_events: VecDeque<DiscoveryEvent>,
+    queued_events: VecDeque<QueuedDiscoveryEvent>,
     /// List of listeners subscribed to discovery events.
     discovery_listeners: Vec<mpsc::UnboundedSender<DiscoveryEvent>>,
     /// Resolves the external IP for discv5 when discv4 is disabled.
@@ -392,7 +392,12 @@ impl Discovery {
     }
 
     /// Processes an incoming [`NodeRecord`] update from a discovery service
-    fn on_node_record_update(&mut self, record: NodeRecord, fork_id: Option<ForkId>) {
+    fn on_node_record_update(
+        &mut self,
+        record: NodeRecord,
+        fork_id: Option<ForkId>,
+        is_referred: bool,
+    ) {
         let peer_id = record.id;
         let tcp_addr = record.tcp_addr();
         if tcp_addr.port() == 0 {
@@ -409,18 +414,17 @@ impl Discovery {
             return
         }
         self.discovered_nodes.insert(peer_id, addr);
-        self.queued_events.push_back(DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
-            peer_id,
-            addr,
-            fork_id,
-        }));
+        self.queued_events.push_back(QueuedDiscoveryEvent {
+            event: DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued { peer_id, addr, fork_id }),
+            is_referred,
+        });
     }
 
     /// Forwards a referred discv4 [`NodeRecord`] only for unknown nodes, as its TCP port may be
-    /// forged.
+    /// forged. The peers manager also keeps the address of a peer it already knows.
     fn on_referred_node_record(&mut self, record: NodeRecord) {
         if self.discovered_nodes.get(&record.id).is_none() {
-            self.on_node_record_update(record, None);
+            self.on_node_record_update(record, None, true);
         }
     }
 
@@ -430,10 +434,13 @@ impl Discovery {
                 self.on_referred_node_record(record);
             }
             DiscoveryUpdate::Updated(record) => {
-                self.on_node_record_update(record, None);
+                self.on_node_record_update(record, None, false);
             }
             DiscoveryUpdate::EnrForkId(node, fork_id) => {
-                self.queued_events.push_back(DiscoveryEvent::EnrForkId(node, fork_id))
+                self.queued_events.push_back(QueuedDiscoveryEvent {
+                    event: DiscoveryEvent::EnrForkId(node, fork_id),
+                    is_referred: false,
+                })
             }
             DiscoveryUpdate::Removed(peer_id) => {
                 self.discovered_nodes.remove(&peer_id);
@@ -446,11 +453,11 @@ impl Discovery {
         }
     }
 
-    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<DiscoveryEvent> {
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<QueuedDiscoveryEvent> {
         loop {
             // Drain all buffered events first
             if let Some(event) = self.queued_events.pop_front() {
-                self.notify_listeners(&event);
+                self.notify_listeners(&event.event);
                 return Poll::Ready(event)
             }
 
@@ -469,7 +476,7 @@ impl Discovery {
                     let Some(DiscoveredPeer { node_record, fork_id }) =
                         discv5.on_discv5_update(update)
                 {
-                    self.on_node_record_update(node_record, fork_id);
+                    self.on_node_record_update(node_record, fork_id, false);
                 }
             }
 
@@ -484,7 +491,7 @@ impl Discovery {
                         "failed adding node discovered by dns to discv5"
                     );
                 }
-                self.on_node_record_update(update.node_record, update.fork_id);
+                self.on_node_record_update(update.node_record, update.fork_id, false);
             }
 
             while let Some(Poll::Ready(ip)) =
@@ -555,8 +562,17 @@ impl Stream for Discovery {
     type Item = DiscoveryEvent;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(Some(ready!(self.get_mut().poll(cx))))
+        Poll::Ready(Some(ready!(self.get_mut().poll(cx)).event))
     }
+}
+
+/// A [`DiscoveryEvent`] buffered until polled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueuedDiscoveryEvent {
+    /// The event.
+    pub(crate) event: DiscoveryEvent,
+    /// Whether the event's TCP port comes from a discv4 referral, so it may be forged.
+    pub(crate) is_referred: bool,
 }
 
 #[cfg(test)]
@@ -1157,16 +1173,17 @@ mod tests {
             tcp_port: 9,
             id: PeerId::random(),
         };
-        let added = |record: NodeRecord| {
-            DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
+        let added = |record: NodeRecord, is_referred| QueuedDiscoveryEvent {
+            event: DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
                 peer_id: record.id,
                 addr: PeerAddr::new(record.tcp_addr(), Some(record.udp_addr())),
                 fork_id: None,
-            })
+            }),
+            is_referred,
         };
 
         discovery.on_discv4_update(DiscoveryUpdate::Added(referred));
-        assert_eq!(discovery.queued_events.pop_front(), Some(added(referred)));
+        assert_eq!(discovery.queued_events.pop_front(), Some(added(referred, true)));
 
         // Another UDP port for the same dial address is not forwarded again.
         let other_udp = NodeRecord { udp_port: 30304, ..referred };
@@ -1175,6 +1192,6 @@ mod tests {
 
         let corrected = NodeRecord { tcp_port: 30303, ..referred };
         discovery.on_discv4_update(DiscoveryUpdate::Updated(corrected));
-        assert_eq!(discovery.queued_events.pop_front(), Some(added(corrected)));
+        assert_eq!(discovery.queued_events.pop_front(), Some(added(corrected, false)));
     }
 }

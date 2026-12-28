@@ -2,7 +2,7 @@
 
 use crate::{
     cache::LruCache,
-    discovery::Discovery,
+    discovery::{Discovery, QueuedDiscoveryEvent},
     fetch::{BlockResponseOutcome, FetchAction, NewPeerInfo, StateFetcher},
     message::{BlockRequest, NewBlockMessage, PeerResponse, PeerResponseResult},
     peers::{PeerAction, PeersManager},
@@ -348,13 +348,15 @@ impl<N: NetworkPrimitives> NetworkState<N> {
     }
 
     /// Event hook for events received from the discovery service.
-    fn on_discovery_event(&mut self, event: DiscoveryEvent) {
+    fn on_discovery_event(&mut self, event: QueuedDiscoveryEvent) {
+        let QueuedDiscoveryEvent { event, is_referred } = event;
         match event {
             DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued { peer_id, addr, fork_id }) => {
                 self.queued_messages.push_back(StateAction::DiscoveredNode {
                     peer_id,
                     addr,
                     fork_id,
+                    is_referred,
                 });
             }
             DiscoveryEvent::EnrForkId(record, fork_id) => {
@@ -682,7 +684,13 @@ pub(crate) enum StateAction<N: NetworkPrimitives> {
         fork_id: ForkId,
     },
     /// A new node was found through the discovery, possibly with a `ForkId`
-    DiscoveredNode { peer_id: PeerId, addr: PeerAddr, fork_id: Option<ForkId> },
+    DiscoveredNode {
+        peer_id: PeerId,
+        addr: PeerAddr,
+        fork_id: Option<ForkId>,
+        /// Whether the TCP port comes from a discv4 referral, so it may be forged.
+        is_referred: bool,
+    },
     /// A peer was added
     PeerAdded(PeerId),
     /// A peer was dropped
