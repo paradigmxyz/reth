@@ -47,8 +47,8 @@ use reth_rpc_eth_api::{
     AsEthApiError, BoundedCallMany, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore,
 };
 use reth_rpc_eth_types::{
-    cache::db::apply_block_overrides, utils::CallManyBudget, EthApiError, StateCacheDb,
-    TransactionSource,
+    cache::db::apply_block_overrides, simulate::SimulatedState, utils::CallManyBudget, EthApiError,
+    StateCacheDb, TransactionSource,
 };
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use reth_storage_api::{
@@ -59,8 +59,8 @@ use reth_storage_api::{
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard, Runtime};
 use reth_transaction_pool::TransactionPool;
 use reth_trie_common::{
-    root::storage_root_unsorted, updates::TrieUpdates, ExecutionWitnessMode, HashedPostState,
-    HashedStorage,
+    bundle_state::BundleState, root::storage_root_unsorted, updates::TrieUpdates,
+    ExecutionWitnessMode, HashedPostState, HashedStorage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -1133,7 +1133,7 @@ where
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
                 let _permit = permit;
                 let tx_count = block.body().transactions().len();
-                let mut state = eth_api.apply_pre_execution_changes(&block, &mut db)?;
+                let state = eth_api.apply_pre_execution_changes(&block, &mut db)?;
 
                 // the executor borrows the database, so collect each transaction's changes first
                 // and compute the roots once it is dropped
@@ -1157,23 +1157,8 @@ where
                 }
                 drop(executor);
 
-                let mut roots = Vec::with_capacity(tx_count);
-                for transaction_state in transaction_states {
-                    if is_cancelled() {
-                        return Err(EthApiError::InternalEthError.into())
-                    }
-                    state.extend(transaction_state);
-                    let hashed_state = db
-                        .db
-                        .inner()
-                        .hashed_post_state(&state)
-                        .map_err(Eth::Error::from_eth_err)?;
-                    let root =
-                        db.db.inner().state_root(hashed_state).map_err(Eth::Error::from_eth_err)?;
-                    roots.push(root);
-                }
-
-                Ok(roots)
+                intermediate_state_roots(&***db.db.inner(), &state, &transaction_states)
+                    .map_err(Eth::Error::from_eth_err)
             })
             .await
     }
@@ -1270,6 +1255,31 @@ fn send_trace(
     [head, logs, tail].into_iter().try_for_each(|part| {
         sink.send(part).map_err(|_| serde_json::Error::io(io::ErrorKind::BrokenPipe.into()))
     })
+}
+
+/// Computes the state root after each transaction of a block, on top of `provider`.
+///
+/// `pre_state` holds the pre-execution changes of the block and `transaction_states` the changes
+/// of each transaction. Each root reuses the trie nodes of the previous root and revisits only the
+/// paths that its transaction changed, so the cost of a root does not grow with its position in
+/// the block.
+fn intermediate_state_roots<P: StateRootProvider + HashedPostStateProvider>(
+    provider: &P,
+    pre_state: &BundleState,
+    transaction_states: &[BundleState],
+) -> Result<Vec<B256>, EthApiError> {
+    let mut state = SimulatedState::default();
+    state.extend(provider, pre_state)?;
+    let mut roots = Vec::with_capacity(transaction_states.len());
+    for transaction_state in transaction_states {
+        if is_cancelled() {
+            return Err(EthApiError::InternalEthError)
+        }
+        state.extend(provider, transaction_state)?;
+        let (root, _) = state.state_root_with_updates(provider)?;
+        roots.push(root);
+    }
+    Ok(roots)
 }
 
 impl<Eth> DebugApiServer<RpcTxReq<Eth::NetworkTypes>> for DebugApi<Eth>
@@ -2067,9 +2077,13 @@ mod tests {
         node::{RpcNodeCoreAdapter, RpcNodeCoreExt},
         EthApiServer,
     };
+    use reth_storage_api::{errors::provider::ProviderResult, StateProviderBox};
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::{testing_pool, TestPool};
-    use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
+    use reth_trie_common::{
+        bundle_state::{AccountStatus, BundleAccount, StorageSlot},
+        Nibbles, TrieInputSorted,
+    };
 
     #[reth_concurrency::test]
     async fn trace_call_out_of_range_block_error() {
@@ -2715,6 +2729,142 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response, expected);
+    }
+
+    /// Wraps a state provider and records the changed account paths of each incremental root.
+    struct RootRecorder {
+        inner: StateProviderBox,
+        account_prefixes: std::cell::RefCell<Vec<Vec<Nibbles>>>,
+    }
+
+    impl StateRootProvider for RootRecorder {
+        fn state_root(&self, hashed_state: HashedPostState) -> ProviderResult<B256> {
+            self.inner.state_root(hashed_state)
+        }
+
+        fn state_root_with_updates(
+            &self,
+            hashed_state: HashedPostState,
+        ) -> ProviderResult<(B256, TrieUpdates)> {
+            self.inner.state_root_with_updates(hashed_state)
+        }
+
+        fn state_root_from_nodes_with_updates(
+            &self,
+            input: TrieInputSorted,
+        ) -> ProviderResult<(B256, TrieUpdates)> {
+            let prefixes = input.prefix_sets.account_prefix_set.clone().freeze();
+            self.account_prefixes.borrow_mut().push(prefixes.slice().to_vec());
+            self.inner.state_root_from_nodes_with_updates(input)
+        }
+    }
+
+    impl HashedPostStateProvider for RootRecorder {
+        fn hashed_post_state(&self, bundle_state: &BundleState) -> ProviderResult<HashedPostState> {
+            self.inner.hashed_post_state(bundle_state)
+        }
+    }
+
+    /// Each intermediate root equals a full root over the cumulative changes, but revisits only
+    /// the accounts that its transaction changed.
+    #[reth_concurrency::test]
+    fn intermediate_state_roots_match_cumulative_roots() {
+        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(Address::with_last_byte);
+        let slot = U256::from;
+        let info =
+            |balance: u64| AccountInfo { balance: U256::from(balance), ..Default::default() };
+        let storage = |slots: &[(u64, u64)]| {
+            slots
+                .iter()
+                .map(|(slot, value)| {
+                    (B256::from(U256::from(*slot)), B256::from(U256::from(*value)))
+                })
+                .collect()
+        };
+        let genesis = Genesis::default().extend_accounts([
+            (
+                a,
+                GenesisAccount::default()
+                    .with_balance(U256::from(1))
+                    .with_storage(Some(storage(&[(1, 10), (2, 20)]))),
+            ),
+            (b, GenesisAccount::default().with_balance(U256::from(2))),
+            (
+                d,
+                GenesisAccount::default()
+                    .with_balance(U256::from(4))
+                    .with_storage(Some(storage(&[(1, 5)]))),
+            ),
+        ]);
+        let factory = create_test_provider_factory_with_chain_spec(Arc::new(
+            ChainSpecBuilder::mainnet().genesis(genesis).build(),
+        ));
+        init_genesis(&factory).unwrap();
+        let account = |original: Option<u64>,
+                       present: Option<u64>,
+                       slots: &[(u64, u64, u64)],
+                       status: AccountStatus| {
+            BundleAccount::new(
+                original.map(info),
+                present.map(info),
+                slots
+                    .iter()
+                    .map(|(key, from, to)| {
+                        (slot(*key), StorageSlot::new_changed(slot(*from), slot(*to)))
+                    })
+                    .collect(),
+                status,
+            )
+        };
+        let bundle = |accounts: Vec<(Address, BundleAccount)>| BundleState {
+            state: accounts.into_iter().collect(),
+            ..Default::default()
+        };
+        let pre_state =
+            bundle(vec![(c, account(None, Some(3), &[], AccountStatus::InMemoryChange))]);
+        let transaction_states = [
+            bundle(vec![
+                (a, account(Some(1), Some(1), &[(1, 10, 11)], AccountStatus::Changed)),
+                (e, account(None, Some(5), &[(1, 0, 1)], AccountStatus::InMemoryChange)),
+            ]),
+            bundle(vec![
+                (d, account(Some(4), Some(6), &[(3, 0, 7)], AccountStatus::DestroyedChanged)),
+                (b, account(Some(2), Some(7), &[], AccountStatus::Changed)),
+            ]),
+            bundle(vec![
+                (a, account(Some(1), Some(1), &[(2, 20, 0)], AccountStatus::Changed)),
+                (e, account(Some(5), None, &[], AccountStatus::Destroyed)),
+                (d, account(Some(6), Some(6), &[(3, 7, 8)], AccountStatus::Changed)),
+            ]),
+            bundle(vec![(b, account(Some(7), Some(8), &[], AccountStatus::Changed))]),
+        ];
+        let provider =
+            RootRecorder { inner: factory.latest().unwrap(), account_prefixes: Default::default() };
+
+        let mut cumulative = pre_state.clone();
+        let expected = transaction_states
+            .iter()
+            .map(|transaction_state| {
+                cumulative.extend(transaction_state.clone());
+                let hashed_state = provider.hashed_post_state(&cumulative).unwrap();
+                provider.state_root(hashed_state).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let roots = intermediate_state_roots(&provider, &pre_state, &transaction_states).unwrap();
+
+        assert_eq!(roots, expected);
+        let paths = |addresses: &[Address]| {
+            let mut paths = addresses
+                .iter()
+                .map(|address| Nibbles::unpack(keccak256(address)))
+                .collect::<Vec<_>>();
+            paths.sort_unstable();
+            paths
+        };
+        assert_eq!(
+            provider.account_prefixes.into_inner(),
+            [paths(&[a, c, e]), paths(&[b, d]), paths(&[a, d, e]), paths(&[b])]
+        );
     }
 
     /// `debug_executionWitness` moves its tracing permit into the blocking task that executes the
