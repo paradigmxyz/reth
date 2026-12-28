@@ -188,9 +188,9 @@ pub enum CatchUpStep {
         /// Blocks this request carried it past.
         blocks: usize,
     },
-    /// The peer held no list for the next block, so the state stays where it is.
+    /// No connected peer held a list for the next block, so the state stays where it is.
     Unavailable {
-        /// Peer that answered without it, so the retry can go elsewhere.
+        /// Last peer that answered without it.
         peer_id: PeerId,
     },
     /// Every block through the target is applied.

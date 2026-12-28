@@ -1,7 +1,8 @@
 use super::{
-    extract::{extract_archive_hashed, streaming_download_and_extract, CompressionFormat},
+    extract::{extract_archive_hashed, stream_archive, CompressionFormat},
     fetch::{
-        panic_payload_message, ArchiveAvailability, ArchiveAvailabilityReader, ArchiveFetcher,
+        check_total_size, panic_payload_message, ArchiveAvailability, ArchiveAvailabilityReader,
+        ArchiveFetcher,
     },
     manifest::SnapshotArchive,
     planning::{CheckedDownloads, PlannedArchive},
@@ -19,7 +20,7 @@ use reth_cli_util::cancellation::CancellationToken;
 use reth_fs_util as fs;
 use std::{
     collections::HashSet,
-    io::BufReader,
+    io::{BufReader, Read},
     panic::{self, AssertUnwindSafe},
     path::Path,
     sync::Arc,
@@ -35,16 +36,25 @@ const DOWNLOAD_CACHE_DIR: &str = ".download-cache";
 const EXTRACTION_READ_BUFFER_SIZE: usize = 1 << 20;
 
 /// Runs all planned modular archive downloads for one command invocation.
+///
+/// When `resumable` is true, archives download to the cache directory first. Otherwise they
+/// stream directly into the extractor.
 pub(crate) async fn run_modular_downloads(
     planned_downloads: CheckedDownloads,
     target_dir: &Path,
     static_files_dir: Option<&Path>,
+    resumable: bool,
     download_concurrency: usize,
     cancel_token: CancellationToken,
     retry_backoff: Option<Duration>,
 ) -> Result<()> {
-    let download_cache_dir = target_dir.join(DOWNLOAD_CACHE_DIR);
-    fs::create_dir_all(&download_cache_dir)?;
+    let download_cache_dir = if resumable {
+        let dir = target_dir.join(DOWNLOAD_CACHE_DIR);
+        fs::create_dir_all(&dir)?;
+        Some(dir)
+    } else {
+        None
+    };
 
     let shared = SharedProgress::new(
         planned_downloads.total_download_size,
@@ -61,7 +71,7 @@ pub(crate) async fn run_modular_downloads(
     let ctx = ArchiveProcessContext::new(
         target_dir.to_path_buf(),
         static_files_dir.map(Path::to_path_buf),
-        Some(download_cache_dir),
+        download_cache_dir,
         session,
     );
 
@@ -285,9 +295,11 @@ impl ArchiveProcessor {
                 let mut stopped_download = false;
                 // A panic must also stop the download instead of letting it run to completion.
                 let result = panic::catch_unwind(AssertUnwindSafe(|| {
-                    self.extract_cached_archive(&availability, format, || {
-                        stopped_download = availability.abort()
-                    })
+                    self.extract_manifest_archive(
+                        ArchiveAvailabilityReader::new(&availability),
+                        format,
+                        || stopped_download = availability.abort(),
+                    )
                 }))
                 .unwrap_or_else(|payload| {
                     Err(eyre::eyre!(
@@ -337,22 +349,34 @@ impl ArchiveProcessor {
     /// Streams the archive directly into extraction without keeping a cached copy.
     fn run_streaming_attempt(&self, format: CompressionFormat) -> Result<Option<ExtractedHashes>> {
         let _download_progress = ArchiveDownloadProgress::new(self.ctx.session().progress());
-        streaming_download_and_extract(
-            &self.archive().url,
-            format,
-            self.ctx.target_dir(),
-            self.ctx.static_files_dir(),
-            self.ctx.session(),
-        )?;
-        Ok(None)
+        let archive = self.archive();
+        stream_archive(&archive.url, self.ctx.session(), |reader, size| {
+            if let Some(size) = size {
+                check_total_size(archive.size, size)?;
+            }
+            let Some(expected) = archive.size else {
+                return self.extract_manifest_archive(reader, format, || {})
+            };
+            // A response without a content length must obey the same limit as a cached download.
+            let mut limited = reader.take(expected);
+            let hashes = self.extract_manifest_archive(&mut limited, format, || {})?;
+            // The decoder can stop before the end of the compressed stream.
+            let mut buf = [0; 8192];
+            while limited.read(&mut buf)? != 0 {}
+            check_total_size(archive.size, expected - limited.limit())?;
+            eyre::ensure!(
+                limited.into_inner().read(&mut [0])? == 0,
+                "Archive exceeds declared size of {expected} bytes"
+            );
+            Ok(hashes)
+        })
+        .map(Some)
     }
 
-    /// Extracts the cached archive as its download publishes it, while updating shared extraction
-    /// activity, and returns the hashes of the regular files it wrote. `on_unpack_error` runs as
-    /// described by [`extract_archive_hashed`].
-    fn extract_cached_archive(
+    /// Extracts the declared outputs and computes their hashes for either download mode.
+    fn extract_manifest_archive(
         &self,
-        availability: &ArchiveAvailability,
+        reader: impl Read + Send,
         format: CompressionFormat,
         on_unpack_error: impl FnOnce(),
     ) -> Result<ExtractedHashes> {
@@ -364,10 +388,7 @@ impl ArchiveProcessor {
             .map(|output| verifier.output_path(output))
             .collect::<Result<HashSet<_>>>()?;
         let mut extraction_progress = ArchiveExtractionProgress::new(self.ctx.session().progress());
-        let reader = BufReader::with_capacity(
-            EXTRACTION_READ_BUFFER_SIZE,
-            ArchiveAvailabilityReader::new(availability),
-        );
+        let reader = BufReader::with_capacity(EXTRACTION_READ_BUFFER_SIZE, reader);
         let result = extract_archive_hashed(
             reader,
             format,
@@ -433,5 +454,89 @@ impl ArchiveMode {
             Self::Cached => processor.run_cached_attempt(format),
             Self::Streaming => processor.run_streaming_attempt(format),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::{
+            fetch::tests::spawn_response_server,
+            manifest::{OutputFileChecksum, SnapshotComponentType},
+        },
+        *,
+    };
+
+    #[test]
+    fn streaming_manifest_outputs() -> Result<()> {
+        let target = tempfile::tempdir()?;
+        let path = target.path().join("state.tar.zst");
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(1);
+        for name in ["db/data", "db/extra"] {
+            tar.append_data(&mut header, name, &b"x"[..])?;
+        }
+        let bytes = zstd::encode_all(tar.into_inner()?.as_slice(), 0)?;
+        fs::write(&path, &bytes)?;
+        let archive = PlannedArchive {
+            ty: SnapshotComponentType::State,
+            component: "state".into(),
+            archive: SnapshotArchive {
+                url: url::Url::from_file_path(&path).unwrap().to_string(),
+                file_name: "state.tar.zst".into(),
+                size: Some(bytes.len() as u64),
+                blake3: None,
+                output_files: vec![OutputFileChecksum {
+                    path: "db/data".into(),
+                    size: 1,
+                    blake3: blake3::hash(b"x").to_hex().to_string(),
+                }],
+            },
+        };
+        let session = DownloadSession::new(None, None, CancellationToken::new())
+            .with_retry_backoff(Some(Duration::ZERO));
+        let ctx = ArchiveProcessContext::new(target.path().to_path_buf(), None, None, session);
+        let mut processor = ArchiveProcessor::new(archive, ctx);
+        processor.run_streaming_attempt(CompressionFormat::Zstd)?;
+        assert_eq!(fs::read(target.path().join("db/data"))?, b"x");
+        assert!(!target.path().join("db/extra").exists());
+        processor.archive.archive.size = Some(1);
+        let err = processor.run_streaming_attempt(CompressionFormat::Zstd).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Archive size mismatch: manifest declares 1 bytes, server reported {}",
+                bytes.len()
+            )
+        );
+        // A server can omit Content-Length. Check the actual length in both directions.
+        let size = bytes.len() as u64;
+        let response =
+            [b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".as_slice(), &bytes, b"!"].concat();
+        processor.archive.archive.url = spawn_response_server(vec![response.leak()]);
+        processor.archive.archive.size = Some(size);
+        let err = processor.run_streaming_attempt(CompressionFormat::Zstd).err().unwrap();
+        assert_eq!(err.to_string(), format!("Archive exceeds declared size of {size} bytes"));
+
+        let response =
+            [b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".as_slice(), &bytes].concat();
+        processor.archive.archive.url = spawn_response_server(vec![response.leak()]);
+        processor.archive.archive.size = Some(size + 1);
+        let err = processor.run_streaming_attempt(CompressionFormat::Zstd).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Archive size mismatch: manifest declares {} bytes, server reported {size}",
+                size + 1
+            )
+        );
+        for declared in [Some(size), None] {
+            processor.archive.archive.size = declared;
+            processor.run_streaming_attempt(CompressionFormat::Zstd)?;
+            assert!(!target.path().join("db/extra").exists());
+        }
+        Ok(())
     }
 }
