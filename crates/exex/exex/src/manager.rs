@@ -408,7 +408,7 @@ where
             // Check if hashes are canonical
             .map(|(exex_id, num_hash)| {
                 num_hash.map_or(Ok((exex_id, num_hash, false)), |num_hash| {
-                    self.is_canonical(num_hash)
+                    is_canonical(&self.provider, num_hash)
                         // Save the ExEx ID, finished height, and whether the hash is canonical
                         .map(|is_canonical| (exex_id, Some(num_hash), is_canonical))
                 })
@@ -465,16 +465,19 @@ where
 
         Ok(())
     }
+}
 
-    /// Returns `true` if the block is on the canonical chain.
-    ///
-    /// A reorged-out block stays on disk until persistence removes it, so a known header is not
-    /// enough. The block must not be above the canonical head, and the canonical hash at its
-    /// number must match.
-    fn is_canonical(&self, num_hash: BlockNumHash) -> ProviderResult<bool> {
-        Ok(num_hash.number <= self.provider.best_block_number()? &&
-            self.provider.block_hash(num_hash.number)? == Some(num_hash.hash))
-    }
+/// Returns `true` if the block is on the canonical chain.
+///
+/// A reorged-out block stays on disk until persistence removes it, so a known header is not
+/// enough. The block must not be above the canonical head, and the canonical hash at its
+/// number must match.
+pub(crate) fn is_canonical(
+    provider: &impl BlockNumReader,
+    num_hash: BlockNumHash,
+) -> ProviderResult<bool> {
+    Ok(num_hash.number <= provider.best_block_number()? &&
+        provider.block_hash(num_hash.number)? == Some(num_hash.hash))
 }
 
 impl<P, N> Future for ExExManager<P, N>
