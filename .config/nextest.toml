@@ -136,7 +136,11 @@ not (
     test(=client::tests::failed_sidecar_download_flushes_received_bytes) or
     test(=client::tests::file_list_refresh_updates_clones_and_preserves_lazy_errors) or
     test(=client::tests::lookups_without_fetch_use_existing_sidecars) or
-    test(=client::tests::test_get_rejects_http_error_status)
+    test(=client::tests::test_get_rejects_http_error_status) or
+    test(=client::tests::test_get_times_out_on_stalled_host::test_case_1_no_response) or
+    test(=client::tests::test_get_times_out_on_stalled_host::test_case_2_partial_body) or
+    test(=client::tests::test_late_poll_reads_arrived_response) or
+    test(=client::tests::test_late_poll_reads_buffered_body)
   )) or
   (binary_id(=reth-era-downloader::it) and (
     test(=checksums::test_invalid_checksum_returns_error::test_case_1_nimbus) or
