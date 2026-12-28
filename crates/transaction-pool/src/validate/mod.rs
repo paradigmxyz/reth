@@ -25,13 +25,8 @@ pub use task::{TransactionValidationTaskExecutor, ValidationTask};
 /// Validation constants.
 pub use constants::{DEFAULT_MAX_TX_INPUT_BYTES, TX_SLOT_BYTE_SIZE};
 
-/// Estimated heap bytes the pool keeps for each authority of a pooled EIP-7702 transaction.
-///
-/// Per authority the pool keeps a [`SenderId`] slot in
-/// [`ValidPoolTransaction::authority_ids`], two map entries in the pool's sender identifiers, and
-/// an entry with its own hash set in the pool's authority index. With hash table slack this is
-/// about 350 bytes. [`ValidPoolTransaction::size`] charges it, so subpool size limits bound this
-/// memory too.
+/// Estimated heap bytes the pool keeps per EIP-7702 authority: its sender id mappings and
+/// authority index entry, including hash table slack.
 pub(crate) const AUTHORITY_BOOKKEEPING_SIZE: usize = 352;
 
 /// A Result type returned after checking a transaction's validity.
