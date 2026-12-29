@@ -56,6 +56,7 @@ impl<B: Block, R> CachedTransaction<B, R> {
             block_number: self.block.number(),
             block_timestamp: self.block.timestamp(),
             base_fee: self.block.base_fee_per_gas(),
+            excess_blob_gas: self.block.header().excess_blob_gas(),
         })
     }
 
