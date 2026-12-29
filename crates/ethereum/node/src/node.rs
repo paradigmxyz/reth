@@ -51,7 +51,7 @@ use reth_rpc_eth_api::{
         config::{EthConfigApiServer, EthConfigHandler},
         pending_block::BuildPendingEnv,
     },
-    RpcConvert, RpcTypes, SignableTxRequest,
+    RpcConvert, RpcNodeCore, RpcNodeCoreExt, RpcTypes, SignableTxRequest,
 };
 use reth_rpc_eth_types::{error::FromEvmError, EthApiError};
 use reth_rpc_server_types::RethRpcModule;
@@ -326,6 +326,7 @@ where
         Evm: ConfigureEvm<NextBlockEnvCtx = NextBlockEnvAttributes>,
     >,
     EthB: EthApiBuilder<N>,
+    EthB::EthApi: RpcNodeCore<Primitives = EthPrimitives>,
     PVB: Send,
     EB: EngineApiBuilder<N>,
     EB::EngineApi: EngineSszApi,
@@ -376,7 +377,9 @@ where
             .launch_add_ons_with(ctx, move |container| {
                 container.modules.merge_if_module_configured(
                     RethRpcModule::Flashbots,
-                    validation_api.into_rpc(),
+                    validation_api
+                        .with_parent_bal_cache(container.registry.eth_api().cache().clone())
+                        .into_rpc(),
                 )?;
 
                 container
@@ -419,6 +422,7 @@ where
         Evm: ConfigureEvm<NextBlockEnvCtx = NextBlockEnvAttributes>,
     >,
     EthB: EthApiBuilder<N>,
+    EthB::EthApi: RpcNodeCore<Primitives = EthPrimitives>,
     PVB: PayloadValidatorBuilder<N>,
     EB: EngineApiBuilder<N>,
     EB::EngineApi: EngineSszApi,
