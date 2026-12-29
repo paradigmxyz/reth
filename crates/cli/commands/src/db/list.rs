@@ -124,19 +124,22 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
 
 
             let mut list_filter = self.args.list_filter()?;
+            let filtered = list_filter.has_search() || list_filter.min_row_size > 0 ||
+                list_filter.min_key_size > 0 || list_filter.min_value_size > 0;
 
-            if non_interactive {
-                let (list, count) = json(&list_filter)?;
-
-                if self.args.count {
-                    println!("{count} entries found.")
+            if self.args.count {
+                let count = if filtered {
+                    json(&list_filter)?.1
                 } else {
-                    println!("{list}");
-                }
+                    total_entries.saturating_sub(list_filter.skip)
+                };
+                println!("{count} entries found.");
+                Ok(())
+            } else if self.args.json {
+                let (list, _) = json(&list_filter)?;
+                println!("{list}");
                 Ok(())
             } else {
-                let filtered = list_filter.has_search() || list_filter.min_row_size > 0 ||
-                    list_filter.min_key_size > 0 || list_filter.min_value_size > 0;
                 let first = if total_entries == 0 {
                     Page::default()
                 } else {

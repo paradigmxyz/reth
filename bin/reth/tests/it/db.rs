@@ -278,6 +278,17 @@ fn db_list_empty_page() {
     let args = ["db", "--chain", "dev", "--datadir", datadir, "list", "HeaderNumbers", "--skip"];
     let list = |skip, mode| reth_ok(&[args.as_slice(), &[skip, mode]].concat());
     assert_eq!(list("0", "--count"), "1 entries found.\n");
+    for filter in [
+        ["--search", "missing"],
+        ["--min-key-size", "33"],
+        ["--min-value-size", "9"],
+        ["--min-row-size", "41"],
+    ] {
+        assert_eq!(
+            reth_ok(&[args.as_slice(), &["0", "--count"], &filter].concat()),
+            "0 entries found.\n"
+        );
+    }
     for skip in ["1", "2"] {
         assert_eq!(list(skip, "--json"), "[]\n");
         assert_eq!(list(skip, "--count"), "0 entries found.\n");
