@@ -582,10 +582,10 @@ pub(crate) struct QueuedDiscoveryEvent {
 pub(crate) enum AddrTrust {
     /// Nothing, because the TCP port may come from a discv4 referral and be forged.
     Referred,
-    /// The TCP port, which the node announced over discv4. Another host can relay the node's
-    /// signed packets, so they don't prove its IP.
+    /// The ports, which the node confirmed over discv4. Another host can relay the node's signed
+    /// packets, so they don't prove its IP.
     Port,
-    /// The IP and the TCP port, from a discv5 session or a signed DNS record.
+    /// The IP and the ports, from a discv5 session or a signed DNS record.
     Endpoint,
 }
 
