@@ -753,6 +753,10 @@ where
         block_number: BlockNumberOrTag,
     ) -> RpcResult<Option<RpcHeader<T::NetworkTypes>>> {
         trace!(target: "rpc::eth", ?block_number, "Serving eth_getHeaderByNumber");
+        // The spec requires null for the pending tag.
+        if block_number.is_pending() {
+            return Ok(None)
+        }
         Ok(EthBlocks::rpc_block_header(self, block_number.into()).await?)
     }
 
