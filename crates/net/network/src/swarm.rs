@@ -1,5 +1,6 @@
 use crate::{
     budget::DEFAULT_BUDGET_PRIORITIZED_EVENTS,
+    discovery::AddrTrust,
     listener::{ConnectionListener, ListenerEvent},
     message::PeerMessage,
     peers::{InboundConnectionError, PeersManager},
@@ -284,39 +285,26 @@ impl<N: NetworkPrimitives> Swarm<N> {
             }
             StateAction::PeerAdded(peer_id) => return Some(SwarmEvent::PeerAdded(peer_id)),
             StateAction::PeerRemoved(peer_id) => return Some(SwarmEvent::PeerRemoved(peer_id)),
-            StateAction::DiscoveredNode { peer_id, addr, fork_id, is_referred } => {
+            StateAction::DiscoveredNode { peer_id, addr, fork_id, trust } => {
                 if self.is_shutting_down() {
                     return None
                 }
 
-                // When `enforce_enr_fork_id` is enabled, peers discovered without a confirmed
-                // fork ID (via EIP-868 ENR) are deferred — they'll only be added once a
-                // `DiscoveredEnrForkId` event arrives with a validated fork ID.
-                //
-                // When disabled (default), peers without a fork ID are admitted immediately.
-                // Peers that *do* carry a fork ID are always validated against ours.
-                let enforce = self.peers().enforce_enr_fork_id();
-                let allow = match fork_id {
-                    Some(f) => self.sessions.is_valid_fork_id(f),
-                    None => !enforce,
-                };
-                if allow {
-                    if is_referred {
-                        self.peers_mut().add_referred_peer(peer_id, addr, fork_id);
-                    } else {
-                        self.peers_mut().add_peer(peer_id, addr, fork_id);
-                    }
-                } else if fork_id.is_none() && !is_referred {
-                    // A proven endpoint without a fork ID admits no peer here, but a known peer
-                    // still takes the address.
-                    self.peers_mut().update_known_peer_addr(peer_id, addr);
+                // Peers that carry a fork ID are always validated against ours.
+                if fork_id.is_none_or(|fork_id| self.sessions.is_valid_fork_id(fork_id)) {
+                    self.peers_mut().add_discovered_peer(peer_id, addr, fork_id, trust);
                 }
             }
             StateAction::DiscoveredEnrForkId { peer_id, addr, fork_id } => {
                 if self.sessions.is_valid_fork_id(fork_id) {
                     // The record's TCP port may still be a referred one if the ENR has no TCP
                     // key. A port taken from the ENR arrives as its own proven update.
-                    self.peers_mut().add_referred_peer(peer_id, addr, Some(fork_id));
+                    self.peers_mut().add_discovered_peer(
+                        peer_id,
+                        addr,
+                        Some(fork_id),
+                        AddrTrust::Referred,
+                    );
                 } else {
                     trace!(target: "net", ?peer_id, remote_fork_id=?fork_id, our_fork_id=?self.sessions.fork_id(), "fork id mismatch, removing peer");
                     self.peers_mut().remove_peer(peer_id);

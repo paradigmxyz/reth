@@ -2,7 +2,7 @@
 
 use crate::{
     cache::LruCache,
-    discovery::{Discovery, QueuedDiscoveryEvent},
+    discovery::{AddrTrust, Discovery, QueuedDiscoveryEvent},
     fetch::{BlockResponseOutcome, FetchAction, NewPeerInfo, StateFetcher},
     message::{BlockRequest, NewBlockMessage, PeerResponse, PeerResponseResult},
     peers::{PeerAction, PeersManager},
@@ -349,14 +349,14 @@ impl<N: NetworkPrimitives> NetworkState<N> {
 
     /// Event hook for events received from the discovery service.
     fn on_discovery_event(&mut self, event: QueuedDiscoveryEvent) {
-        let QueuedDiscoveryEvent { event, is_referred } = event;
+        let QueuedDiscoveryEvent { event, trust } = event;
         match event {
             DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued { peer_id, addr, fork_id }) => {
                 self.queued_messages.push_back(StateAction::DiscoveredNode {
                     peer_id,
                     addr,
                     fork_id,
-                    is_referred,
+                    trust,
                 });
             }
             DiscoveryEvent::EnrForkId(record, fork_id) => {
@@ -688,8 +688,8 @@ pub(crate) enum StateAction<N: NetworkPrimitives> {
         peer_id: PeerId,
         addr: PeerAddr,
         fork_id: Option<ForkId>,
-        /// Whether the TCP port comes from a discv4 referral, so it may be forged.
-        is_referred: bool,
+        /// How much of `addr` may replace the one of a known peer.
+        trust: AddrTrust,
     },
     /// A peer was added
     PeerAdded(PeerId),

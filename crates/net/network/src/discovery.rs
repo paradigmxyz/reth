@@ -49,9 +49,8 @@ const RESOLVE_EXTERNAL_IP_INTERVAL: Duration = Duration::from_secs(60 * 5);
 pub struct Discovery {
     /// All nodes discovered via discovery protocol.
     ///
-    /// These nodes can be ephemeral and are updated via the discovery protocol. The flag marks an
-    /// address that comes from a discv4 referral, so its TCP port is not proven.
-    discovered_nodes: LruMap<PeerId, (PeerAddr, bool)>,
+    /// These nodes can be ephemeral and are updated via the discovery protocol.
+    discovered_nodes: LruMap<PeerId, (PeerAddr, AddrTrust)>,
     /// Local ENR of the discovery v4 service (discv5 ENR has same [`PeerId`]).
     local_enr: NodeRecord,
     /// Handler to interact with the Discovery v4 service
@@ -397,7 +396,7 @@ impl Discovery {
         &mut self,
         record: NodeRecord,
         fork_id: Option<ForkId>,
-        is_referred: bool,
+        trust: AddrTrust,
     ) {
         let peer_id = record.id;
         let tcp_addr = record.tcp_addr();
@@ -407,20 +406,19 @@ impl Discovery {
         }
         let udp_addr = record.udp_addr();
         let addr = PeerAddr::new(tcp_addr, Some(udp_addr));
-        // Forward again only if the TCP endpoint changed, not just the UDP port. A proven record
-        // is also forwarded over a referred one, because the peers manager ignores a referral for
-        // a peer it already knows.
-        if let Some((known, known_is_referred)) = self.discovered_nodes.get(&peer_id) &&
-            (is_referred || !*known_is_referred) &&
+        // Forward again only if the TCP endpoint changed, not just the UDP port, or if it is now
+        // trusted more, because the peers manager may have ignored it before.
+        if let Some((known, known_trust)) = self.discovered_nodes.get(&peer_id) &&
+            trust <= *known_trust &&
             known.tcp().port() == tcp_addr.port() &&
             known.tcp().ip().to_canonical() == tcp_addr.ip().to_canonical()
         {
             return
         }
-        self.discovered_nodes.insert(peer_id, (addr, is_referred));
+        self.discovered_nodes.insert(peer_id, (addr, trust));
         self.queued_events.push_back(QueuedDiscoveryEvent {
             event: DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued { peer_id, addr, fork_id }),
-            is_referred,
+            trust,
         });
     }
 
@@ -428,7 +426,7 @@ impl Discovery {
     /// forged. The peers manager also keeps the address of a peer it already knows.
     fn on_referred_node_record(&mut self, record: NodeRecord) {
         if self.discovered_nodes.get(&record.id).is_none() {
-            self.on_node_record_update(record, None, true);
+            self.on_node_record_update(record, None, AddrTrust::Referred);
         }
     }
 
@@ -438,12 +436,12 @@ impl Discovery {
                 self.on_referred_node_record(record);
             }
             DiscoveryUpdate::Updated(record) => {
-                self.on_node_record_update(record, None, false);
+                self.on_node_record_update(record, None, AddrTrust::Port);
             }
             DiscoveryUpdate::EnrForkId(node, fork_id) => {
                 self.queued_events.push_back(QueuedDiscoveryEvent {
                     event: DiscoveryEvent::EnrForkId(node, fork_id),
-                    is_referred: false,
+                    trust: AddrTrust::Referred,
                 })
             }
             DiscoveryUpdate::Removed(peer_id) => {
@@ -480,7 +478,7 @@ impl Discovery {
                     let Some(DiscoveredPeer { node_record, fork_id }) =
                         discv5.on_discv5_update(update)
                 {
-                    self.on_node_record_update(node_record, fork_id, false);
+                    self.on_node_record_update(node_record, fork_id, AddrTrust::Endpoint);
                 }
             }
 
@@ -495,7 +493,7 @@ impl Discovery {
                         "failed adding node discovered by dns to discv5"
                     );
                 }
-                self.on_node_record_update(update.node_record, update.fork_id, false);
+                self.on_node_record_update(update.node_record, update.fork_id, AddrTrust::Endpoint);
             }
 
             while let Some(Poll::Ready(ip)) =
@@ -575,8 +573,20 @@ impl Stream for Discovery {
 pub(crate) struct QueuedDiscoveryEvent {
     /// The event.
     pub(crate) event: DiscoveryEvent,
-    /// Whether the event's TCP port comes from a discv4 referral, so it may be forged.
-    pub(crate) is_referred: bool,
+    /// How much of the event's address may replace the one of a known peer.
+    pub(crate) trust: AddrTrust,
+}
+
+/// How much of a discovered address may replace the one of a known peer, from least to most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AddrTrust {
+    /// Nothing, because the TCP port may come from a discv4 referral and be forged.
+    Referred,
+    /// The TCP port, which the node announced over discv4. Another host can relay the node's
+    /// signed packets, so they don't prove its IP.
+    Port,
+    /// The IP and the TCP port, from a discv5 session or a signed DNS record.
+    Endpoint,
 }
 
 #[cfg(test)]
@@ -1177,27 +1187,29 @@ mod tests {
             tcp_port: 9,
             id: PeerId::random(),
         };
-        let added = |record: NodeRecord, is_referred| QueuedDiscoveryEvent {
+        let added = |record: NodeRecord, trust| QueuedDiscoveryEvent {
             event: DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
                 peer_id: record.id,
                 addr: PeerAddr::new(record.tcp_addr(), Some(record.udp_addr())),
                 fork_id: None,
             }),
-            is_referred,
+            trust,
         };
 
         discovery.on_discv4_update(DiscoveryUpdate::Added(referred));
-        assert_eq!(discovery.queued_events.pop_front(), Some(added(referred, true)));
+        assert_eq!(discovery.queued_events.pop_front(), Some(added(referred, AddrTrust::Referred)));
 
-        // A discv5 or DNS record proves the referred endpoint, so it is forwarded once.
-        discovery.on_node_record_update(referred, None, false);
-        assert_eq!(discovery.queued_events.pop_front(), Some(added(referred, false)));
-        discovery.on_node_record_update(referred, None, false);
-        assert!(discovery.queued_events.is_empty());
+        // The same endpoint is forwarded once more each time it is trusted more.
+        for trust in [AddrTrust::Port, AddrTrust::Endpoint] {
+            discovery.on_node_record_update(referred, None, trust);
+            assert_eq!(discovery.queued_events.pop_front(), Some(added(referred, trust)));
+            discovery.on_node_record_update(referred, None, trust);
+            assert!(discovery.queued_events.is_empty());
+        }
 
         let corrected = NodeRecord { tcp_port: 30303, ..referred };
         discovery.on_discv4_update(DiscoveryUpdate::Updated(corrected));
-        assert_eq!(discovery.queued_events.pop_front(), Some(added(corrected, false)));
+        assert_eq!(discovery.queued_events.pop_front(), Some(added(corrected, AddrTrust::Port)));
 
         // A repeat of the same proven endpoint is not forwarded again, so it can't re-add a peer
         // that the peers manager removed.
