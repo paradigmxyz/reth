@@ -108,20 +108,20 @@ pub trait EthState: LoadState + SpawnBlocking {
 
     /// Returns values from multiple storage positions across multiple addresses.
     ///
-    /// Enforces a cap on total slot count (sum of all slot arrays) and returns an error if
-    /// exceeded.
+    /// Returns an error if no slots are requested, or if the total slot count (sum of all slot
+    /// arrays) exceeds the cap.
     fn storage_values(
         &self,
         requests: HashMap<Address, Vec<JsonStorageKey>>,
         block_id: Option<BlockId>,
     ) -> impl Future<Output = Result<HashMap<Address, Vec<B256>>, Self::Error>> + Send {
         async move {
-            if requests.is_empty() {
+            let total_slots: usize = requests.values().map(|slots| slots.len()).sum();
+            if total_slots == 0 {
                 return Err(Self::Error::from_eth_err(EthApiError::InvalidParams(
                     "empty request".to_string(),
                 )));
             }
-            let total_slots: usize = requests.values().map(|slots| slots.len()).sum();
             if total_slots > DEFAULT_MAX_STORAGE_VALUES_SLOTS {
                 return Err(Self::Error::from_eth_err(EthApiError::InvalidParams(
                     format!(
