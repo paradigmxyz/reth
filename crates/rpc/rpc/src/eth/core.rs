@@ -2869,7 +2869,7 @@ mod tests {
                 ..Default::default()
             });
         let mut parent = init_genesis_with_settings(&factory, StorageSettings::v1()).unwrap();
-        let blocks = (1..=2)
+        let blocks = (1..=3)
             .map(|number| {
                 let block = random_block(
                     &mut rng,
@@ -2911,8 +2911,8 @@ mod tests {
                 Default::default(),
             )
             .unwrap();
-        // Prune the receipts of block 1, whose transactions are numbered 0 to 2.
-        for tx_number in 0..3 {
+        // Prune block 1 (transactions 0 to 2) and stop inside block 2 (transactions 3 to 5).
+        for tx_number in 0..5 {
             provider_rw.tx_ref().delete::<tables::Receipts>(tx_number, None).unwrap();
         }
         provider_rw
@@ -2920,12 +2920,12 @@ mod tests {
                 PruneSegment::Receipts,
                 PruneCheckpoint {
                     block_number: Some(1),
-                    tx_number: Some(2),
+                    tx_number: Some(4),
                     prune_mode: PruneMode::Before(2),
                 },
             )
             .unwrap();
-        provider_rw.update_pipeline_stages(2, false).unwrap();
+        provider_rw.update_pipeline_stages(3, false).unwrap();
         provider_rw.commit().unwrap();
 
         let api = build_test_eth_api(BlockchainProvider::new(factory).unwrap());
@@ -2935,8 +2935,11 @@ mod tests {
 
         let err = receipt(*blocks[0].body().transactions[0].tx_hash()).await.unwrap_err();
         assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
-        assert_eq!(err.message(), "pruned history unavailable: requested 1, earliest available 2");
-        assert!(receipt(*blocks[1].body().transactions[0].tx_hash()).await.unwrap().is_some());
+        assert_eq!(err.message(), "pruned history unavailable: requested 1, earliest available 3");
+        let err = receipt(*blocks[1].body().transactions[0].tx_hash()).await.unwrap_err();
+        assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+        assert_eq!(err.message(), "pruned history unavailable: requested 2, earliest available 3");
+        assert!(receipt(*blocks[2].body().transactions[0].tx_hash()).await.unwrap().is_some());
         assert_eq!(receipt(B256::random()).await.unwrap(), None);
     }
 
