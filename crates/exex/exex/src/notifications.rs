@@ -566,6 +566,8 @@ where
 
         // The reverted blocks form one chain, so the ExEx has none of them if it can't have the
         // first: it is above the head, or the head is canonical and the first is not.
+        // If the head is no longer canonical, the ExEx may get a revert of blocks it never had and
+        // commits it already has, which is safer than missing a reorg it needs.
         let first_reverted = reverted.first().num_hash();
         let has_reverted_blocks = first_reverted.number <= head.number &&
             !(self.provider.is_canonical(head)? &&
