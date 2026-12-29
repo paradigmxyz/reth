@@ -1152,8 +1152,11 @@ impl Discv4Service {
             BucketEntry::Present(mut entry, old_status) => {
                 let node = entry.value_mut();
                 node.establish_proof();
-                node.update_with_enr(last_enr_seq);
+                let old = node.update_with_enr(last_enr_seq);
                 if old_status.is_connected() {
+                    if last_enr_seq > old {
+                        self.send_enr_request(record);
+                    }
                     return
                 }
                 let info = (node.tcp_announced && node.record == record, node.fork_id);
@@ -1163,8 +1166,11 @@ impl Discv4Service {
             BucketEntry::Pending(mut entry, mut status) => {
                 let node = entry.value_mut();
                 node.establish_proof();
-                node.update_with_enr(last_enr_seq);
+                let old = node.update_with_enr(last_enr_seq);
                 if status.is_connected() {
+                    if last_enr_seq > old {
+                        self.send_enr_request(record);
+                    }
                     return
                 }
                 let info = (node.tcp_announced && node.record == record, node.fork_id);
@@ -1316,39 +1322,26 @@ impl Discv4Service {
         let mut is_proven = false;
         let mut corrected_record = None;
 
+        let mut update_node = |node: &mut NodeEntry| {
+            if node.is_expired() {
+                needs_bond = true;
+            } else {
+                is_proven = node.has_endpoint_proof;
+            }
+            let old = node.update_with_enr(ping.enr_sq);
+            if needs_bond && ping.enr_sq > old {
+                // Defer the ENR request until the pong proves the endpoint.
+                node.last_enr_seq = None;
+            }
+            if is_proven {
+                corrected_record =
+                    node.update_tcp_port(&record).map(|record| (record, node.fork_id));
+            }
+            old
+        };
         let old_enr = match self.kbuckets.entry(&key) {
-            BucketEntry::Present(mut entry, _) => {
-                if entry.value().is_expired() {
-                    // If no communication with the sender has occurred within the last 12h, a ping
-                    // should be sent in addition to pong in order to receive an endpoint proof.
-                    needs_bond = true;
-                } else {
-                    is_proven = entry.value().has_endpoint_proof;
-                }
-                if is_proven {
-                    corrected_record = entry
-                        .value_mut()
-                        .update_tcp_port(&record)
-                        .map(|record| (record, entry.value().fork_id));
-                }
-                entry.value_mut().update_with_enr(ping.enr_sq)
-            }
-            BucketEntry::Pending(mut entry, _) => {
-                if entry.value().is_expired() {
-                    // If no communication with the sender has occurred within the last 12h, a ping
-                    // should be sent in addition to pong in order to receive an endpoint proof.
-                    needs_bond = true;
-                } else {
-                    is_proven = entry.value().has_endpoint_proof;
-                }
-                if is_proven {
-                    corrected_record = entry
-                        .value_mut()
-                        .update_tcp_port(&record)
-                        .map(|record| (record, entry.value().fork_id));
-                }
-                entry.value_mut().update_with_enr(ping.enr_sq)
-            }
+            BucketEntry::Present(mut entry, _) => update_node(entry.value_mut()),
+            BucketEntry::Pending(mut entry, _) => update_node(entry.value_mut()),
             BucketEntry::Absent(entry) => {
                 let mut node = NodeEntry::new(record);
                 node.tcp_announced = record.tcp_port != 0;
@@ -2870,6 +2863,10 @@ impl NodeEntry {
 
     /// Updates the last timestamp and sets the enr seq
     fn update_with_enr(&mut self, last_enr_seq: Option<u64>) -> Option<u64> {
+        // A newer ENR can change the fork ID even when only the port appears to change.
+        if last_enr_seq > self.last_enr_seq {
+            self.fork_id = None;
+        }
         self.update_now(|s| std::mem::replace(&mut s.last_enr_seq, last_enr_seq))
     }
 
@@ -4590,6 +4587,66 @@ mod tests {
                 assert_eq!(found_fork_id, fork_id);
             }
         );
+    }
+
+    #[reth_concurrency::test]
+    async fn test_ping_new_enr_defers_fork_id_until_response() {
+        let fork_id = ForkId { hash: ForkHash([1, 2, 3, 4]), next: 0 };
+        let mut config = Discv4Config::default();
+        config.add_eip868_pair("eth", EnrForkIdEntry::from(fork_id));
+        let (_remote, mut remote) = create_discv4_with_config(config).await;
+        let old_seq = remote.enr_seq();
+        remote.local_eip_868_enr.set_tcp4(30303, &remote.secret_key).unwrap();
+        for renew_bond in [false, true] {
+            let (_discv4, mut service) = create_discv4().await;
+            let record = NodeRecord { tcp_port: 30303, ..remote.local_node_record };
+            let id = record.id;
+            insert_proven_node(&mut service, NodeRecord { tcp_port: 9, ..record });
+            if renew_bond {
+                service.received_pongs = PongTable::default();
+            }
+            let key = kad_key(id);
+            let BucketEntry::Present(mut entry, _) = service.kbuckets.entry(&key) else {
+                panic!("missing proven node")
+            };
+            entry.value_mut().last_enr_seq = old_seq;
+            entry.value_mut().fork_id = Some(fork_id);
+            let mut updates = service.update_stream().into_inner();
+
+            service.on_ping(
+                Ping {
+                    from: record.into(),
+                    to: service.local_node_record.into(),
+                    expire: service.ping_expiration(),
+                    enr_sq: remote.enr_seq(),
+                },
+                record.udp_addr(),
+                id,
+                B256::random(),
+            );
+            assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Updated(r)) if r == record));
+            assert!(updates.try_recv().is_err());
+            assert_eq!(service.on_entry(id, |entry| entry.fork_id), Some(None));
+
+            if renew_bond {
+                assert!(!service.pending_enr_requests.contains_key(&id));
+                let mut pong = make_pong(&service, service.pending_pings[&id].echo_hash);
+                pong.enr_sq = remote.enr_seq();
+                service.on_pong(pong, record.udp_addr(), id);
+            }
+
+            // Even an unchanged fork ID must be announced once the new ENR confirms it.
+            let request_hash = service.pending_enr_requests[&id].echo_hash;
+            service.on_enr_response(
+                EnrResponse { request_hash, enr: remote.local_eip_868_enr.clone() },
+                record.udp_addr(),
+                id,
+            );
+            assert!(matches!(
+                updates.try_recv(),
+                Ok(DiscoveryUpdate::EnrForkId(r, fork)) if r == record && fork == fork_id
+            ));
+        }
     }
 
     #[reth_concurrency::test]
