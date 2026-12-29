@@ -4256,7 +4256,7 @@ mod tests {
         let peer = PeerId::random();
         peers.add_discovered_peer(peer, real, None, AddrTrust::Port);
         assert!(!peers.peers.contains_key(&peer));
-        peers.add_discovered_peer(peer, real, Some(fork_id), AddrTrust::Port);
+        peers.add_discovered_peer(peer, real, Some(fork_id), AddrTrust::Referred);
         peers.add_discovered_peer(peer, new_port, None, AddrTrust::Port);
         assert_eq!(peers.peers[&peer].addr, new_port);
         assert_eq!(peers.peers[&peer].fork_id.as_deref(), Some(&fork_id));
