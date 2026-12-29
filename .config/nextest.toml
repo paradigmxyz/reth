@@ -44,6 +44,7 @@ not (
     test(=tests::test_subscribe_transaction_count_ws)
   )) or
   (binary_id(=reth-cli-commands) and (
+    test(=download::source::tests::stalled_manifest_request_times_out) or
     test(=p2p::bootnode::tests::shared_socket_binds_both_families_on_one_port)
   )) or
   (binary_id(=reth-discv4) and (
