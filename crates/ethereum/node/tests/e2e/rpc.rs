@@ -1650,3 +1650,46 @@ async fn debug_trace_call_rejects_withdrawals() -> eyre::Result<()> {
     }
     Ok(())
 }
+
+#[reth_concurrency::test]
+async fn eth_get_storage_values_with_slot_returns_value() -> eyre::Result<()> {
+    let (node, _) =
+        EthereumNode::test_setup_for(EthereumHardfork::Amsterdam).build_single().await?;
+    let provider = node.rpc_provider();
+
+    let key1 = Address::with_last_byte(1);
+    let key2 = Address::with_last_byte(2);
+    let result = provider
+        .raw_request::<_, serde_json::Value>(
+            "eth_getStorageValues".into(),
+            (serde_json::json!({ key1.to_string(): ["0x0"], key2.to_string(): [] }), "latest"),
+        )
+        .await?;
+
+    assert_eq!(
+        result,
+        serde_json::json!({ key1.to_string(): [B256::ZERO.to_string()], key2.to_string(): [] })
+    );
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
+async fn eth_get_storage_values_without_keys_or_slots_returns_error() -> eyre::Result<()> {
+    let (node, _) =
+        EthereumNode::test_setup_for(EthereumHardfork::Amsterdam).build_single().await?;
+    let provider = node.rpc_provider();
+
+    for request in [serde_json::json!({}), serde_json::json!({ Address::ZERO.to_string(): [] })] {
+        let err = provider
+            .raw_request::<_, serde_json::Value>("eth_getStorageValues".into(), (request, "latest"))
+            .await
+            .unwrap_err();
+        let err = err.as_error_resp().unwrap();
+
+        assert_eq!(err.code, -32602);
+        assert_eq!(err.message, "empty request");
+    }
+
+    Ok(())
+}
