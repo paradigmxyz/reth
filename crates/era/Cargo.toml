@@ -32,7 +32,9 @@ sha2.workspace = true
 reth-concurrency = { workspace = true, features = ["async-test"] }
 eyre.workspace = true
 reqwest.workspace = true
+reth-chainspec.workspace = true
 reth-era-downloader.workspace = true
+reth-era-utils.workspace = true
 reth-ethereum-primitives.workspace = true
 tempfile.workspace = true
 test-case.workspace = true
