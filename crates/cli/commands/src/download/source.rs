@@ -100,8 +100,11 @@ where
 }
 
 /// Bound stalled metadata requests without limiting the total transfer time of large manifests.
+///
+/// The read timer starts when the request is sent and does not restart before the response
+/// headers arrive, so it also covers connecting and redirects.
 pub(super) fn metadata_client() -> reqwest::Result<Client> {
-    const TIMEOUT: Duration = Duration::from_secs(30);
+    const TIMEOUT: Duration = Duration::from_secs(60);
     Client::builder().connect_timeout(TIMEOUT).read_timeout(TIMEOUT).build()
 }
 
@@ -293,7 +296,7 @@ mod tests {
     async fn stalled_manifest_request_times_out() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/manifest.json", listener.local_addr().unwrap());
-        let err = timeout(Duration::from_secs(60), read_manifest_source(&url))
+        let err = timeout(Duration::from_secs(120), read_manifest_source(&url))
             .await
             .expect("manifest request stalled")
             .unwrap_err();
