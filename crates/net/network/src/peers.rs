@@ -1014,6 +1014,39 @@ impl PeersManager {
         self.add_peer_kind(peer_id, None, addr, fork_id)
     }
 
+    /// Called for a peer whose TCP port the node did not prove itself, such as a peer that another
+    /// discv4 node referred.
+    ///
+    /// The TCP port may be forged, so keep any known dial address. An inbound-only peer
+    /// has just the source port of its connection until discovery supplies a dial address.
+    pub(crate) fn add_referred_peer(
+        &mut self,
+        peer_id: PeerId,
+        addr: PeerAddr,
+        fork_id: Option<ForkId>,
+    ) {
+        match self.peers.get_mut(&peer_id) {
+            Some(peer) if !(peer.state.is_incoming() && peer.remove_after_disconnect) => {
+                if let Some(fork_id) = fork_id {
+                    peer.fork_id = Some(Box::new(fork_id));
+                }
+            }
+            _ => self.add_peer(peer_id, addr, fork_id),
+        }
+    }
+
+    /// Called for an endpoint the node proved itself, when the record may not add a peer.
+    ///
+    /// Updates the address of a known peer. An unknown peer is not added, and a peer known only
+    /// from its incoming session is not kept.
+    pub(crate) fn update_known_peer_addr(&mut self, peer_id: PeerId, addr: PeerAddr) {
+        if let Some(peer) = self.peers.get(&peer_id) &&
+            !(peer.state.is_incoming() && peer.remove_after_disconnect)
+        {
+            self.add_peer(peer_id, addr, None);
+        }
+    }
+
     /// Marks the given peer as trusted.
     pub(crate) fn add_trusted_peer_id(&mut self, peer_id: PeerId) {
         self.trusted_peer_ids.insert(peer_id);
@@ -4174,6 +4207,54 @@ mod tests {
         let peer = &peers.peers[&peer_id];
         assert_eq!(peer.addr, new);
         assert_eq!(peer.fork_id.as_deref(), Some(&fork_id));
+    }
+
+    #[reth_concurrency::test]
+    async fn test_add_referred_peer_keeps_known_addr() {
+        let mut peers = PeersManager::default();
+        let known = PeerId::random();
+        let real = PeerAddr::from_tcp(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 30303));
+        let forged = PeerAddr::from_tcp(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9));
+        peers.add_peer_kind(known, Some(PeerKind::Static), real, None);
+
+        // A referral may name a forged TCP port, so it only adds unknown peers.
+        peers.add_referred_peer(known, forged, None);
+        let unknown = PeerId::random();
+        peers.add_referred_peer(unknown, forged, None);
+
+        assert_eq!(peers.peers[&known].addr, real);
+        assert_eq!(peers.peers[&unknown].addr, forged);
+
+        // An ENR fork ID update for a known peer sets the fork ID and keeps the address.
+        let fork_id = ForkId { hash: ForkHash([0xaa, 0xbb, 0xcc, 0xdd]), next: 0 };
+        peers.add_referred_peer(known, forged, Some(fork_id));
+        assert_eq!(peers.peers[&known].addr, real);
+        assert_eq!(peers.peers[&known].fork_id.as_deref(), Some(&fork_id));
+
+        // A referral supplies the first dial address for an inbound-only peer.
+        let inbound = PeerId::random();
+        peers.on_incoming_pending_session(forged.tcp().ip()).unwrap();
+        peers.on_incoming_session_established(inbound, forged.tcp());
+        peers.add_referred_peer(inbound, real, None);
+        peers.add_referred_peer(inbound, forged, None);
+        peers.on_active_session_gracefully_closed(inbound);
+        assert_eq!(peers.peers[&inbound].addr, real);
+
+        // A proven endpoint that may not add a peer still updates a known one.
+        let moved = PeerAddr::from_tcp(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 30304));
+        let other = PeerId::random();
+        peers.update_known_peer_addr(known, moved);
+        peers.update_known_peer_addr(other, moved);
+        assert_eq!(peers.peers[&known].addr, moved);
+        assert_eq!(peers.peers[&known].fork_id.as_deref(), Some(&fork_id));
+        assert!(!peers.peers.contains_key(&other));
+
+        // It does not keep an inbound-only peer, which is removed after its session.
+        peers.on_incoming_pending_session(forged.tcp().ip()).unwrap();
+        peers.on_incoming_session_established(other, forged.tcp());
+        peers.update_known_peer_addr(other, moved);
+        peers.on_active_session_gracefully_closed(other);
+        assert!(!peers.peers.contains_key(&other));
     }
 
     #[reth_concurrency::test]

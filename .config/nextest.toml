@@ -66,6 +66,8 @@ not (
     test(=tests::test_check_ping_pong) or
     test(=tests::test_check_wrong_to) or
     test(=tests::test_configured_enr_forkid_entry) or
+    test(=tests::test_enr_response_corrects_referred_tcp_port) or
+    test(=tests::test_enr_response_announces_confirmed_tcp_port) or
     test(=tests::test_enr_response_preserves_pending_request) or
     test(=tests::test_external_ip_completes_unspecified_enr_endpoint) or
     test(=tests::test_failed_ping_to_other_endpoint_evicts_unproven_node) or
@@ -90,6 +92,7 @@ not (
     test(=tests::test_ping_at_capacity_announced_after_pong) or
     test(=tests::test_ping_establishes_bond_per_ip) or
     test(=tests::test_ping_from_stored_endpoint_corrects_referred_tcp_port) or
+    test(=tests::test_ping_new_enr_defers_fork_id_until_response) or
     test(=tests::test_ping_without_endpoint_proof_keeps_tcp_port) or
     test(=tests::test_pong_from_unpinged_ip_does_not_establish_bond) or
     test(=tests::test_random_lookup) or
