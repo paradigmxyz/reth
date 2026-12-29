@@ -4,7 +4,7 @@ use alloy_consensus::{
 };
 use alloy_eips::{eip2718::Encodable2718, BlockId, BlockNumberOrTag};
 use alloy_genesis::ChainConfig;
-use alloy_primitives::{bytes, hex::decode, uint, Address, Bytes, B256, U256, U64};
+use alloy_primitives::{bytes, hex::decode, uint, Address, BlockNumber, Bytes, B256, U256, U64};
 use alloy_rlp::{Decodable, Encodable};
 use alloy_rpc_types::BlockTransactionsKind;
 use alloy_rpc_types_debug::ExecutionWitness;
@@ -40,6 +40,7 @@ use reth_primitives_traits::{
     constants::GAS_LIMIT_BOUND_DIVISOR, Block as BlockTrait, BlockBody, BlockTy, ReceiptWithBloom,
     Recovered, RecoveredBlock, SealedBlock,
 };
+use reth_prune_types::PruneSegment;
 use reth_rpc_api::DebugApiServer;
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
@@ -52,9 +53,9 @@ use reth_rpc_eth_types::{
 };
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use reth_storage_api::{
-    BlockIdReader, BlockReaderIdExt, HashedPostStateProvider, HeaderProvider, ProviderBlock,
-    ProviderHeader, ReceiptProviderIdExt, StateProviderFactory, StateRootProvider,
-    StorageRootProvider, TransactionVariant,
+    BlockBodyIndicesProvider, BlockIdReader, BlockReaderIdExt, HashedPostStateProvider,
+    HeaderProvider, ProviderBlock, ProviderHeader, PruneCheckpointReader, ReceiptProviderIdExt,
+    StateProviderFactory, StateRootProvider, StorageRootProvider, TransactionVariant,
 };
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard, Runtime};
 use reth_transaction_pool::TransactionPool;
@@ -140,7 +141,7 @@ where
     /// Keep the IO permit with the blocking task even if the caller drops the request.
     async fn read_raw_blocking<R: Send + 'static>(
         &self,
-        read: impl FnOnce(&Eth::Provider) -> reth_errors::ProviderResult<R> + Send + 'static,
+        read: impl FnOnce(&Eth::Provider) -> Result<R, EthApiError> + Send + 'static,
     ) -> RpcResult<R> {
         let eth = self.eth_api();
         let permit =
@@ -149,7 +150,7 @@ where
             let _permit = permit;
             Ok(read(eth.provider()))
         });
-        task.await.map_err(Into::into)?.to_rpc_result()
+        task.await.map_err(Into::into)?.map_err(Into::into)
     }
 
     /// Traces every transaction of a block through the block executor, see
@@ -1342,12 +1343,17 @@ where
     /// Handler for `debug_getRawReceipts`
     async fn raw_receipts(&self, block_id: BlockId) -> RpcResult<Vec<Bytes>> {
         self.read_raw_blocking(move |provider| {
-            let receipts = provider.receipts_by_block_id(block_id)?;
+            let Some(receipts) = provider.receipts_by_block_id(block_id)? else {
+                // Receipts missing below the prune checkpoint are pruned history.
+                if let Some(number) = provider.block_number_for_id(block_id)? {
+                    ensure_receipts_not_pruned(provider, number)?;
+                }
+                return Err(EthApiError::HeaderNotFound(block_id))
+            };
             let encode = |receipt| ReceiptWithBloom::from(receipt).encoded_2718().into();
-            Ok(receipts.map(|receipts| receipts.into_iter().map(encode).collect()))
+            Ok(receipts.into_iter().map(encode).collect())
         })
-        .await?
-        .ok_or_else(|| EthApiError::HeaderNotFound(block_id).into())
+        .await
     }
 
     /// Handler for `debug_getBadBlocks`
@@ -1863,6 +1869,33 @@ struct DebugApiInner<Eth: RpcNodeCore> {
     bad_block_store: BadBlockStore<BlockTy<Eth::Primitives>>,
 }
 
+/// Returns [`EthApiError::PrunedHistoryUnavailable`] if the receipts of `number` are pruned.
+fn ensure_receipts_not_pruned(
+    provider: &(impl PruneCheckpointReader + BlockBodyIndicesProvider),
+    number: BlockNumber,
+) -> Result<(), EthApiError> {
+    let Some((_, checkpoint)) = provider
+        .get_prune_checkpoints_for_availability()?
+        .into_iter()
+        .find(|(segment, _)| *segment == PruneSegment::Receipts)
+    else {
+        return Ok(())
+    };
+    let mut earliest_available = checkpoint.block_number.map_or(0, |block| block + 1);
+    // An interrupted pruner saves the previous block, leaving this block partly pruned.
+    if let Some(tx_number) = checkpoint.tx_number &&
+        provider
+            .block_body_indices(earliest_available)?
+            .is_some_and(|indices| indices.tx_num_range().contains(&tx_number))
+    {
+        earliest_available += 1;
+    }
+    if number < earliest_available {
+        return Err(EthApiError::PrunedHistoryUnavailable { requested: number, earliest_available })
+    }
+    Ok(())
+}
+
 /// A bounded, deduplicating store of recently observed bad blocks.
 #[derive(Clone, Debug)]
 struct BadBlockStore<B: BlockTrait> {
@@ -2044,30 +2077,40 @@ mod tests {
     use alloy_consensus::{Header, TxLegacy};
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_primitives::{bytes, keccak256, Signature, TxKind, U256};
-    use alloy_rpc_types_eth::TransactionRequest;
+    use alloy_rpc_types_eth::{error::EthRpcErrorCode, TransactionRequest};
     use alloy_rpc_types_trace::geth::{CallConfig, GethTrace};
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
     use evm2_inspectors::tracing::RawDefaultFrame;
     use jsonrpsee::{types::ErrorCode, RpcModule};
     use reth_chainspec::{ChainSpec, ChainSpecBuilder};
     use reth_db_api::{tables, transaction::DbTxMut};
-    use reth_db_common::init::init_genesis;
+    use reth_db_common::init::{init_genesis, init_genesis_with_settings};
     use reth_ethereum_primitives::{
         Block, BlockBody, EthPrimitives, Transaction, TransactionSigned,
     };
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::StorageEntry;
-    use reth_provider::test_utils::{
-        create_test_provider_factory, create_test_provider_factory_with_chain_spec,
-        ExtendedAccount, MockEthProvider, NoopProvider,
+    use reth_provider::{
+        providers::BlockchainProvider,
+        static_file::{SegmentHeader, SegmentRangeInclusive},
+        test_utils::{
+            create_test_provider_factory, create_test_provider_factory_with_chain_spec,
+            ExtendedAccount, MockEthProvider, MockNodeTypesWithDB, NoopProvider,
+        },
+        BlockWriter, ExecutionOutcome, ProviderFactory, PruneCheckpointWriter,
+        StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
     };
+    use reth_prune_types::{PruneCheckpoint, PruneMode, PruneModes};
     use reth_rpc_eth_api::{
         helpers::GetBlockAccessList,
         node::{RpcNodeCoreAdapter, RpcNodeCoreExt},
         EthApiServer,
     };
-    use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
+    use reth_storage_api::StorageSettings;
+    use reth_testing_utils::generators::{
+        self, generate_key, random_block, random_receipt, sign_tx_with_key_pair, BlockParams,
+    };
     use reth_transaction_pool::test_utils::{testing_pool, TestPool};
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
 
@@ -2838,6 +2881,163 @@ mod tests {
 
         guard.close();
         assert_eq!(api.raw_block(id).await.unwrap_err(), EthApiError::InternalEthError.into());
+    }
+
+    type DatabaseDebugApi = DebugApi<
+        EthApi<
+            RpcNodeCoreAdapter<
+                BlockchainProvider<MockNodeTypesWithDB>,
+                TestPool,
+                NoopNetwork,
+                EthEvmConfig,
+            >,
+            EthRpcConverter<ChainSpec>,
+        >,
+    >;
+
+    /// Builds a debug API over a database provider.
+    fn database_debug_api(factory: ProviderFactory<MockNodeTypesWithDB>) -> DatabaseDebugApi {
+        let provider = BlockchainProvider::new(factory).unwrap();
+        let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        DebugApi::new(
+            eth_api,
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::empty(),
+        )
+    }
+
+    #[reth_concurrency::test]
+    async fn raw_receipts_reports_pruned_receipts() {
+        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(Genesis::default()).build());
+        let mut rng = generators::rng();
+        // Receipts pruning keeps v1 receipts in the database.
+        let factory =
+            create_test_provider_factory_with_chain_spec(chain_spec).with_prune_modes(PruneModes {
+                receipts: Some(PruneMode::Before(3)),
+                ..Default::default()
+            });
+        let mut parent = init_genesis_with_settings(&factory, StorageSettings::v1()).unwrap();
+        let blocks = (1..=3)
+            .map(|number| {
+                let block = random_block(
+                    &mut rng,
+                    number,
+                    BlockParams {
+                        parent: Some(parent),
+                        tx_count: Some(3),
+                        ommers_count: Some(0),
+                        ..Default::default()
+                    },
+                );
+                parent = block.hash();
+                block.try_recover().unwrap()
+            })
+            .collect::<Vec<_>>();
+        let receipts = blocks
+            .iter()
+            .map(|block| {
+                block
+                    .body()
+                    .transactions
+                    .iter()
+                    .map(|tx| random_receipt(&mut rng, tx, Some(2), None))
+                    .collect()
+            })
+            .collect();
+
+        let provider_rw = factory.provider_rw().unwrap();
+        provider_rw
+            .append_blocks_with_state(
+                blocks,
+                &ExecutionOutcome { first_block: 1, receipts, ..Default::default() },
+                Default::default(),
+            )
+            .unwrap();
+        // The pruner stopped inside block 2: it removed transactions 0 to 3 and saved block 1.
+        for tx_number in 0..4 {
+            provider_rw.tx_ref().delete::<tables::Receipts>(tx_number, None).unwrap();
+        }
+        provider_rw
+            .save_prune_checkpoint(
+                PruneSegment::Receipts,
+                PruneCheckpoint {
+                    block_number: Some(1),
+                    tx_number: Some(3),
+                    prune_mode: PruneMode::Before(3),
+                },
+            )
+            .unwrap();
+        provider_rw.update_pipeline_stages(3, false).unwrap();
+        provider_rw.commit().unwrap();
+
+        let api = database_debug_api(factory);
+        for number in [1, 2] {
+            let err = api.raw_receipts(BlockId::number(number)).await.unwrap_err();
+            assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+            assert_eq!(
+                err.message(),
+                format!("pruned history unavailable: requested {number}, earliest available 3")
+            );
+        }
+        assert_eq!(api.raw_receipts(BlockId::number(3)).await.unwrap().len(), 3);
+        let err = api.raw_receipts(BlockId::number(4)).await.unwrap_err();
+        assert_eq!(err.code(), EthRpcErrorCode::ResourceNotFound.code());
+    }
+
+    #[reth_concurrency::test]
+    async fn raw_block_reports_expired_history() {
+        let factory = create_test_provider_factory();
+        let mut rng = generators::rng();
+        let provider_rw = factory.provider_rw().unwrap();
+        let mut parent = None;
+        for number in 0..4 {
+            let block = random_block(
+                &mut rng,
+                number,
+                BlockParams { parent, tx_count: Some(1), ..Default::default() },
+            );
+            parent = Some(block.hash());
+            provider_rw.insert_block(&block.try_recover().unwrap()).unwrap();
+        }
+        provider_rw.update_pipeline_stages(3, false).unwrap();
+        provider_rw.commit().unwrap();
+
+        // The history below block 2 has expired.
+        let static_provider = factory.static_file_provider();
+        {
+            let mut writer =
+                static_provider.latest_writer(StaticFileSegment::Transactions).unwrap();
+            let header = writer.user_header().clone();
+            *writer.user_header_mut() = SegmentHeader::new(
+                header.expected_block_range(),
+                Some(SegmentRangeInclusive::new(2, 3)),
+                header.tx_range(),
+                StaticFileSegment::Transactions,
+            );
+            writer.inner().set_dirty();
+            writer.commit().unwrap();
+        }
+        static_provider.initialize_index().unwrap();
+
+        let api = database_debug_api(factory);
+        let id = BlockId::number(1);
+        for err in
+            [api.raw_block(id).await.unwrap_err(), api.raw_transactions(id).await.unwrap_err()]
+        {
+            assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+            assert_eq!(
+                err.message(),
+                "pruned history unavailable: requested 1, earliest available 2"
+            );
+        }
+        assert!(api.raw_block(BlockId::number(2)).await.is_ok());
     }
 
     #[reth_concurrency::test]
