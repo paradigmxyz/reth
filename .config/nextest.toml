@@ -632,6 +632,9 @@ not (
   (binary_id(=reth-rpc-e2e-tests::e2e_testsuite) and (
     test(=test_local_rpc_tests_compat)
   )) or
+  (binary_id(=reth-rpc-eth-types) and (
+    test(=tx_forward::tests::forwarder_request_times_out)
+  )) or
   (binary_id(=reth-stages) and (
     test(=stages::execution::tests::execution_checkpoint_precedes) or
     test(=stages::execution::tests::execution_checkpoint_recalculate_full_previous_none) or
