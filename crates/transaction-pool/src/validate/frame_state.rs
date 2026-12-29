@@ -269,7 +269,10 @@ impl FrameReservations {
             if let Some(v) = self.accounts.get(a) {
                 out.extend(v.iter().copied())
             }
-            if let Some(v) = self.code.get(a) {
+            // Validation reads only the code of these accounts, so other changes don't affect it.
+            if let Some(v) = self.code.get(a) &&
+                state.is_none_or(|state| code_may_have_changed(state, a))
+            {
                 out.extend(v.iter().copied())
             }
             if let Some(v) = self.storage_address.get(a) {
@@ -297,12 +300,12 @@ impl FrameReservations {
 fn signer_permission_may_have_changed(state: &evm2::block::BundleState, address: &Address) -> bool {
     use alloy_eips::eip7702::constants::EIP7702_DELEGATION_DESIGNATOR;
     use evm2::{constants::EIP7702_BYTECODE_LEN, evm::AccountInfo};
+    if !code_may_have_changed(state, address) {
+        return false
+    }
     let Some(account) = state.account(address) else { return true };
     let old = account.original_info.as_ref();
     let new = account.info.as_ref();
-    if old.map(|info| info.code_hash) == new.map(|info| info.code_hash) {
-        return false
-    }
     let permitted = |info: Option<&AccountInfo>| {
         let Some(info) = info.filter(|info| !info.is_empty_code_hash()) else { return Some(true) };
         let code = info.code.as_ref().or_else(|| state.contracts.get(&info.code_hash))?;
@@ -314,6 +317,14 @@ fn signer_permission_may_have_changed(state: &evm2::block::BundleState, address:
         )
     };
     !matches!((permitted(old), permitted(new)), (Some(old), Some(new)) if old == new)
+}
+
+// Returns false only if `state` shows the code hash of `address` unchanged.
+fn code_may_have_changed(state: &evm2::block::BundleState, address: &Address) -> bool {
+    state.account(address).is_none_or(|account| {
+        account.original_info.as_ref().map(|info| info.code_hash) !=
+            account.info.as_ref().map(|info| info.code_hash)
+    })
 }
 
 // Removes `hash` from the set indexed under each key, dropping sets that become empty.
@@ -634,5 +645,51 @@ mod tests {
             );
         }
         assert!(reservations.affected(&changes, 0).contains(&B256::repeat_byte(1)));
+    }
+
+    #[test]
+    fn code_revalidation_tracks_code_hash() {
+        use evm2::{
+            block::{
+                bundle_state::{AccountStatus, BundleAccount},
+                BundleState,
+            },
+            bytecode::Bytecode,
+            evm::AccountInfo,
+        };
+
+        let target = Address::repeat_byte(0xf0);
+        let mut reservations = FrameReservations::default();
+        let mut metadata = m(1, 0, 1, 1);
+        metadata.dependencies.code.push(target);
+        put(&mut reservations, 1, metadata).unwrap();
+        let changes = FrameDependencies { accounts: vec![target], ..Default::default() };
+        let contract = AccountInfo::empty().with_code(Bytecode::new_legacy(vec![0x00].into()));
+        let funded = AccountInfo { balance: U256::from(1), ..contract.clone() };
+        let other = AccountInfo::empty().with_code(Bytecode::new_legacy(vec![0x01].into()));
+
+        for (old, new, affected) in [
+            (Some(contract.clone()), Some(funded), false),
+            (Some(contract.clone()), Some(other), true),
+            (Some(contract.clone()), None, true),
+            (None, Some(contract), true),
+        ] {
+            let mut state = BundleState::default();
+            state.state.insert(
+                target,
+                BundleAccount::new(old, new, Default::default(), AccountStatus::Changed),
+            );
+            assert_eq!(
+                reservations
+                    .affected_with_state(&changes, 0, Some(&state))
+                    .contains(&B256::repeat_byte(1)),
+                affected
+            );
+        }
+        // Without the block state any change of the account counts.
+        assert!(reservations.affected(&changes, 0).contains(&B256::repeat_byte(1)));
+        assert!(reservations
+            .affected_with_state(&changes, 0, Some(&BundleState::default()))
+            .contains(&B256::repeat_byte(1)));
     }
 }

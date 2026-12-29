@@ -281,6 +281,10 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             0xf0 | 0xf5 | 0xf6 if !deploying => {
                 self.reject("code installation outside deploy frame")
             }
+            // A creation that fails its balance or nonce check never reaches `create`.
+            0xf0 | 0xf5 | 0xf6 => {
+                self.accounts.insert(address);
+            }
             0x54 | 0x55 => {
                 if address != self.sender {
                     self.reject("validation accessed storage outside sender")
@@ -514,9 +518,21 @@ mod tests {
         let factory = Address::repeat_byte(2);
         let sender = factory.create(0);
         let helper = Address::with_last_byte(0x42);
+        let creator = Address::with_last_byte(0x43);
         let mut db = InMemoryDB::default();
-        // Store the three-byte initcode at offset 29 and deploy the sender with CREATE.
+        // Call the unfunded creator, whose 1 wei CREATE fails before the `create` hook. Then store
+        // the three-byte initcode at offset 29 and deploy the sender with CREATE.
         let code = [
+            op::PUSH0,
+            op::PUSH0,
+            op::PUSH0,
+            op::PUSH0,
+            op::PUSH0,
+            op::PUSH1,
+            0x43,
+            op::GAS,
+            op::CALL,
+            op::POP,
             op::PUSH3,
             op::PUSH1,
             0x42,
@@ -539,6 +555,12 @@ mod tests {
             &helper,
             AccountInfo::default()
                 .with_code(Bytecode::new_legacy(alloy_primitives::bytes!("60035f5faa"))),
+        );
+        db.insert_account_info(
+            &creator,
+            AccountInfo::default().with_code(Bytecode::new_legacy(
+                [op::PUSH0, op::PUSH0, op::PUSH1, 1, op::CREATE, op::STOP].into(),
+            )),
         );
         let payload = TxEip8141 {
             chain_id: 1,
@@ -576,6 +598,7 @@ mod tests {
         let deps = inspector.dependencies();
         assert!(deps.accounts.contains(&factory));
         assert!(deps.accounts.contains(&sender));
+        assert!(deps.accounts.contains(&creator));
         assert!(deps.code.contains(&helper));
     }
 
