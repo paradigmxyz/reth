@@ -3070,6 +3070,8 @@ proptest! {
         for (index, xor) in mutations {
             *index.get_mut(&mut bytes) ^= xor;
         }
+        // Mutations of the same byte can cancel out.
+        prop_assume!(bytes != sent.bytes);
         let receiver = net.nodes.iter_mut().find(|node| node.addr == sent.to).unwrap();
         receiver.service.on_datagram(net.now, sent.from, &mut bytes);
         let outbox = receiver.service.outbox();
