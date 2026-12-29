@@ -7,8 +7,12 @@ use reth_concurrency::_async::time::interval;
 use reth_node_api::ExecutionPayload;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::MissedTickBehavior};
 use tracing::{debug, warn};
+
+/// Upper bound for one Etherscan request, so a server that accepts the connection and never
+/// answers cannot stall block following.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Block provider that fetches new blocks from Etherscan API.
 #[derive(derive_more::Debug)]
@@ -34,7 +38,10 @@ where
         convert: impl Fn(RpcBlock) -> ExecutionData + Send + Sync + 'static,
     ) -> Self {
         Self {
-            http_client: Client::new(),
+            http_client: Client::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .build()
+                .expect("failed to build HTTP client"),
             base_url,
             api_key,
             chain_id,
@@ -102,6 +109,8 @@ where
     async fn subscribe_payloads(&self, tx: mpsc::Sender<Self::ExecutionData>) {
         let mut last_block_number: Option<u64> = None;
         let mut interval = interval(self.interval);
+        // A request can now take longer than the interval. Do not send the missed ticks at once.
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
             let payload = match self.load_payload(BlockNumberOrTag::Latest).await {
@@ -163,10 +172,46 @@ fn fetch_block<'a>(
             req = req.query(&[("chainid", &chain_id.to_string())]);
         }
 
-        let resp = req.send().await?.text().await?;
+        // The URL holds the API key, so keep it out of the error that callers log.
+        let resp = req
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?
+            .text()
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         debug!(target: "etherscan", %tag, response_bytes = resp.len(), "fetched block from etherscan");
 
         Ok(resp)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_concurrency::_async::time::timeout;
+    use std::net::TcpListener;
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn stalled_request_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let provider = EtherscanBlockProvider::<(), ()>::new(url, String::new(), 1, |()| ());
+        let err = timeout(
+            REQUEST_TIMEOUT * 2,
+            fetch_block(
+                &provider.http_client,
+                &provider.base_url,
+                &provider.api_key,
+                provider.chain_id,
+                BlockNumberOrTag::Latest,
+            ),
+        )
+        .await
+        .expect("request stalled")
+        .unwrap_err();
+        let err = err.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(err.is_timeout() && err.url().is_none());
+    }
 }
