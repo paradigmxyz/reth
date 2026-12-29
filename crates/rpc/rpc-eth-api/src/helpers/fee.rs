@@ -222,11 +222,10 @@ pub trait EthFees:
                     let mut stream =
                         futures::stream::iter(hashes)
                             .map(|hash| self.cache().get_block_and_receipts(hash))
-                            .buffered(4);
-                    let mut header_idx = 0;
-                    while let Some(result) = stream.next().await {
+                            .buffered(4)
+                            .enumerate();
+                    while let Some((header_idx, result)) = stream.next().await {
                         let header = &headers[header_idx];
-                        header_idx += 1;
                         let (block, receipts) = result
                             .map_err(Self::Error::from_eth_err)?
                             .ok_or(EthApiError::InvalidBlockRange)?;
@@ -234,6 +233,7 @@ pub trait EthFees:
                             calculate_reward_percentiles_for_block(
                                 percentiles,
                                 header.base_fee_per_gas().unwrap_or_default(),
+                                base_fee_per_blob_gas[header_idx],
                                 block.body().transactions(),
                                 &receipts,
                             )
