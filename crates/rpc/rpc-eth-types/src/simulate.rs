@@ -765,9 +765,10 @@ where
         calls.push(call);
     }
 
+    let excess_blob_gas = block.header().excess_blob_gas();
     let block = block.into_rpc_block(
         txs_kind,
-        |tx, tx_info| converter.fill(tx, tx_info),
+        |tx, tx_info| converter.fill_with_excess_blob_gas(tx, tx_info, excess_blob_gas),
         |header, block_size| converter.convert_header(header, Some(block_size)),
     )?;
     Ok(SimulatedBlock { inner: block, calls })

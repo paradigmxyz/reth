@@ -39,7 +39,9 @@ pub struct ConvertReceiptInput<'a, N: NodePrimitives> {
 }
 
 /// A type that knows how to convert primitive receipts to RPC representations.
-pub trait ReceiptConverter<N: NodePrimitives>: Debug + 'static {
+pub trait ReceiptConverter<N: NodePrimitives, RpcTx = alloy_rpc_types_eth::Transaction>:
+    Debug + 'static
+{
     /// RPC receipt representation.
     type RpcReceipt;
 
@@ -48,6 +50,10 @@ pub trait ReceiptConverter<N: NodePrimitives>: Debug + 'static {
 
     /// Error that may occur during conversion.
     type Error;
+
+    /// Accounts for the block's blob charge in the transaction's execution price after conversion.
+    /// Networks without shared fee budgets can leave the original price unchanged.
+    fn apply_blob_charge(&self, _tx: &mut RpcTx, _info: &TransactionInfo, _excess_blob_gas: u64) {}
 
     /// Converts an RPC log using its primitive receipt and block header.
     fn convert_log(
@@ -162,6 +168,17 @@ pub trait RpcConvert: Send + Sync + Unpin + Debug + DynClone + 'static {
         tx: Recovered<TxTy<Self::Primitives>>,
         tx_info: TransactionInfo,
     ) -> Result<RpcTransaction<Self::Network>, Self::Error>;
+
+    /// Fills a transaction with the block's excess blob gas for shared fee budgets.
+    /// Without blob context this is equivalent to [`Self::fill`].
+    fn fill_with_excess_blob_gas(
+        &self,
+        tx: Recovered<TxTy<Self::Primitives>>,
+        tx_info: TransactionInfo,
+        _excess_blob_gas: Option<u64>,
+    ) -> Result<RpcTransaction<Self::Network>, Self::Error> {
+        self.fill(tx, tx_info)
+    }
 
     /// Builds a fake transaction from a transaction request for inclusion into block built in
     /// `eth_simulateV1`.
@@ -952,6 +969,7 @@ where
     Evm: ConfigureEvm<Primitives = N> + 'static,
     Receipt: ReceiptConverter<
             N,
+            Network::TransactionResponse,
             RpcReceipt = RpcReceipt<Network>,
             RpcLog = RpcLog<Network>,
             Error: From<TransactionConversionError>
@@ -989,6 +1007,19 @@ where
         let tx_info = self.mapper.try_map(&tx, tx_info)?;
 
         self.rpc_tx_converter.convert_rpc_tx(tx, signer, tx_info).map_err(Into::into)
+    }
+
+    fn fill_with_excess_blob_gas(
+        &self,
+        tx: Recovered<TxTy<N>>,
+        tx_info: TransactionInfo,
+        excess_blob_gas: Option<u64>,
+    ) -> Result<Network::TransactionResponse, Self::Error> {
+        let mut rpc_tx = self.fill(tx, tx_info)?;
+        if let Some(excess) = excess_blob_gas {
+            self.receipt_converter.apply_blob_charge(&mut rpc_tx, &tx_info, excess);
+        }
+        Ok(rpc_tx)
     }
 
     fn build_simulate_v1_transaction(

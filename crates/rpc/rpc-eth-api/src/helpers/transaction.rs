@@ -401,9 +401,11 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                         index: Some(index as u64),
                     };
 
-                    return Ok(Some(
-                        self.converter().fill(tx.clone().with_signer(*signer), tx_info)?,
-                    ))
+                    return Ok(Some(self.converter().fill_with_excess_blob_gas(
+                        tx.clone().with_signer(*signer),
+                        tx_info,
+                        block.header().excess_blob_gas(),
+                    )?))
                 }
             }
 
@@ -479,7 +481,11 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                         base_fee: base_fee_per_gas,
                         index: Some(index as u64),
                     };
-                    Ok(self.converter().fill(tx.clone().with_signer(*signer), tx_info)?)
+                    Ok(self.converter().fill_with_excess_blob_gas(
+                        tx.clone().with_signer(*signer),
+                        tx_info,
+                        block.header().excess_blob_gas(),
+                    )?)
                 })
                 .transpose()
         }
@@ -1005,6 +1011,7 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
                     block_number: meta.block_number,
                     block_timestamp: meta.timestamp,
                     base_fee: meta.base_fee,
+                    excess_blob_gas: meta.excess_blob_gas,
                 }));
             }
 

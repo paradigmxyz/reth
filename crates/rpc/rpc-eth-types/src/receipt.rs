@@ -4,7 +4,9 @@ use crate::EthApiError;
 use alloy_consensus::{ReceiptEnvelope, Transaction};
 use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{Address, TxKind, U256};
-use alloy_rpc_types_eth::{Log, TransactionReceipt};
+use alloy_rpc_types_eth::{
+    Log, Transaction as RpcTransaction, TransactionInfo, TransactionReceipt,
+};
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_primitives::Receipt;
 use reth_evm::execute::frame_transaction_gas_price;
@@ -121,15 +123,36 @@ impl<ChainSpec> EthReceiptConverter<ChainSpec> {
     }
 }
 
-impl<N, ChainSpec, Builder, Rpc> ReceiptConverter<N> for EthReceiptConverter<ChainSpec, Builder>
+impl<N, ChainSpec, Builder, Rpc, T> ReceiptConverter<N, RpcTransaction<T>>
+    for EthReceiptConverter<ChainSpec, Builder>
 where
     N: NodePrimitives,
+    T: Transaction,
     ChainSpec: EthChainSpec + 'static,
     Builder: Fn(N::Receipt, usize, TransactionMeta) -> Rpc + 'static,
 {
     type RpcReceipt = TransactionReceipt<Rpc>;
     type RpcLog = Log;
     type Error = EthApiError;
+
+    fn apply_blob_charge(
+        &self,
+        tx: &mut RpcTransaction<T>,
+        info: &TransactionInfo,
+        excess_blob_gas: u64,
+    ) {
+        // Alloy's gas price estimate cannot account for the blob charge in a shared fee budget.
+        if let Some(frame) = tx.inner.frame_transaction() &&
+            let Some(blob_gas) = frame.blob_gas_used().filter(|gas| *gas > 0) &&
+            let (Some(base_fee), Some(timestamp)) = (info.base_fee, info.block_timestamp) &&
+            let Some(params) = self.chain_spec.blob_params_at_timestamp(timestamp)
+        {
+            let blob_charge =
+                U256::from(blob_gas) * U256::from(params.calc_blob_fee(excess_blob_gas));
+            tx.effective_gas_price =
+                Some(frame_transaction_gas_price(frame, base_fee, blob_charge));
+        }
+    }
 
     fn convert_log(
         &self,
