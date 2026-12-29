@@ -176,6 +176,17 @@ impl Peer {
     pub const fn is_temporary(&self) -> bool {
         self.remove_after_disconnect && !self.is_trusted()
     }
+
+    /// Returns whether the last dials of this basic peer failed, so its address may be outdated.
+    ///
+    /// An outbound session proves the address, and the operator picks the ones of static and
+    /// trusted peers.
+    pub const fn may_have_moved(&self) -> bool {
+        !self.is_trusted() &&
+            !self.is_static() &&
+            !matches!(self.state, PeerConnectionState::Out) &&
+            (self.severe_backoff_counter > 0 || self.unauthenticated_dial_failures > 0)
+    }
 }
 
 /// Peer info persisted to disk.

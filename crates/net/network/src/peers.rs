@@ -1013,7 +1013,8 @@ impl PeersManager {
     /// Called for a peer found through discovery.
     ///
     /// If `enforce_enr_fork_id` is set, an unknown peer is only added once a record carries its
-    /// `fork_id`. A known peer keeps the parts of its dial address that `trust` doesn't cover.
+    /// `fork_id`. A known peer keeps the parts of its dial address that `trust` doesn't cover,
+    /// unless its dials fail.
     pub(crate) fn add_discovered_peer(
         &mut self,
         peer_id: PeerId,
@@ -1022,17 +1023,17 @@ impl PeersManager {
         trust: AddrTrust,
     ) {
         // An inbound-only peer has just the source port of its connection, so no dial address.
-        let known_addr = self
+        let known = self
             .peers
             .get(&peer_id)
-            .filter(|peer| !(peer.state.is_incoming() && peer.remove_after_disconnect))
-            .map(|peer| peer.addr);
-        let addr = match (known_addr, trust) {
-            (Some(known), AddrTrust::Referred) => known,
-            (Some(known), AddrTrust::Port)
-                if known.tcp().ip().to_canonical() != addr.tcp().ip().to_canonical() =>
+            .filter(|peer| !(peer.state.is_incoming() && peer.remove_after_disconnect));
+        let addr = match (known, trust) {
+            (Some(peer), AddrTrust::Referred) => peer.addr,
+            (Some(peer), AddrTrust::Port)
+                if !peer.may_have_moved() &&
+                    peer.addr.tcp().ip().to_canonical() != addr.tcp().ip().to_canonical() =>
             {
-                known
+                peer.addr
             }
             (None, _) if self.enforce_enr_fork_id && fork_id.is_none() => return,
             _ => addr,
@@ -4243,6 +4244,35 @@ mod tests {
         peers.add_discovered_peer(inbound, forged, None, AddrTrust::Referred);
         peers.on_active_session_gracefully_closed(inbound);
         assert_eq!(peers.peers[&inbound].addr, real);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_port_update_moves_only_failing_basic_peer() {
+        let mut peers = PeersManager::default();
+        let old = PeerAddr::from_tcp("10.0.0.1:30303".parse().unwrap());
+        let new = PeerAddr::from_tcp("10.0.0.2:30303".parse().unwrap());
+
+        for (kind, state, severe_backoffs, dial_failures, expected) in [
+            (PeerKind::Basic, PeerConnectionState::Idle, 0, 0, old),
+            (PeerKind::Basic, PeerConnectionState::Idle, 1, 0, new),
+            (PeerKind::Basic, PeerConnectionState::Idle, 0, 1, new),
+            (PeerKind::Basic, PeerConnectionState::Out, 1, 0, old),
+            (PeerKind::Static, PeerConnectionState::Idle, 1, 0, old),
+            (PeerKind::Trusted, PeerConnectionState::Idle, 1, 0, old),
+        ] {
+            let peer_id = PeerId::random();
+            let mut peer = Peer::with_kind(old, kind);
+            peer.state = state;
+            peer.severe_backoff_counter = severe_backoffs;
+            peer.unauthenticated_dial_failures = dial_failures;
+            peers.peers.insert(peer_id, peer);
+
+            peers.add_discovered_peer(peer_id, new, None, AddrTrust::Port);
+            assert_eq!(
+                peers.peers[&peer_id].addr, expected,
+                "{kind:?} {state:?} {severe_backoffs} {dial_failures}"
+            );
+        }
     }
 
     #[reth_concurrency::test]
