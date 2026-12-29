@@ -5,7 +5,10 @@ use eyre::{Result, WrapErr};
 use reqwest::Client;
 use reth_fs_util as fs;
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tracing::info;
 use url::Url;
 
@@ -96,11 +99,17 @@ where
     }
 }
 
+/// Bound stalled metadata requests without limiting the total transfer time of large manifests.
+pub(super) fn metadata_client() -> reqwest::Result<Client> {
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    Client::builder().connect_timeout(TIMEOUT).read_timeout(TIMEOUT).build()
+}
+
 /// Fetches the full snapshot listing from the snapshots API, filtered by chain ID.
 pub(crate) async fn fetch_snapshot_api_entries(chain_id: u64) -> Result<Vec<SnapshotApiEntry>> {
     let api_url = &*DownloadDefaults::get_global().snapshot_api_url;
 
-    let entries: Vec<SnapshotApiEntry> = Client::new()
+    let entries: Vec<SnapshotApiEntry> = metadata_client()?
         .get(api_url)
         .send()
         .await
@@ -164,7 +173,7 @@ async fn read_manifest_source(source: &str) -> Result<SnapshotManifest> {
     if let Ok(parsed) = Url::parse(source) {
         return match parsed.scheme() {
             "http" | "https" => {
-                let response = Client::new()
+                let response = metadata_client()?
                     .get(source)
                     .send()
                     .await
@@ -258,6 +267,8 @@ pub(crate) fn resolve_manifest_base_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reth_concurrency::_async::time::timeout;
+    use std::net::TcpListener;
 
     #[test]
     fn strip_control_chars_removes_terminal_escapes() {
@@ -276,5 +287,17 @@ mod tests {
         assert_eq!(entry.date.as_deref(), Some("2026-01-01"));
         assert_eq!(entry.profile.as_deref(), Some("x]0;titley"));
         assert_eq!(entry.metadata_url, "https://example.com/[2Jmanifest.json");
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn stalled_manifest_request_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/manifest.json", listener.local_addr().unwrap());
+        let err = timeout(Duration::from_secs(60), read_manifest_source(&url))
+            .await
+            .expect("manifest request stalled")
+            .unwrap_err();
+        let err = err.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(err.is_timeout() && !err.is_connect());
     }
 }
