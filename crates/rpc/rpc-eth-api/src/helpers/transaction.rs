@@ -1,7 +1,10 @@
 //! Database access for `eth_` transaction RPC methods. Loads transaction and receipt data w.r.t.
 //! network.
 
-use super::{EthApiSpec, EthSigner, LoadBlock, LoadFee, LoadReceipt, LoadState, SpawnBlocking};
+use super::{
+    bal::can_trace_with_bal, EthApiSpec, EthSigner, LoadBlock, LoadFee, LoadReceipt, LoadState,
+    SpawnBlocking,
+};
 use crate::{
     helpers::{estimate::EstimateCall, spec::SignersForRpc},
     FromEthApiError, FullEthApiTypes, IntoEthApiError, RpcNodeCore, RpcNodeCoreExt, RpcReceipt,
@@ -20,6 +23,7 @@ use alloy_rpc_types_eth::{state::EvmOverrides, TransactionInfo, TransactionReque
 use evm2::evm::Bal as EvmBal;
 use futures::{Future, StreamExt};
 use reth_chain_state::CanonStateSubscriptions;
+use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_network_api::NetworkInfo;
 use reth_primitives_traits::{
     BlockBody, Recovered, RecoveredBlock, SignedTransaction, TxTy, WithEncoded,
@@ -438,11 +442,13 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 return Ok(None);
             }
 
+            // The genesis block, which is not always block 0, contains no transactions.
+            let low = self.provider().chain_spec().genesis_header().number() + 1;
             let high = self.provider().best_block_number().map_err(Self::Error::from_eth_err)?;
 
             // Perform a binary search over the block range to find the block in which the sender's
             // nonce reached the requested nonce.
-            let num = binary_search::<_, _, Self::Error>(1, high, |mid| async move {
+            let num = binary_search::<_, _, Self::Error>(low, high, |mid| async move {
                 let mid_nonce =
                     self.transaction_count(sender, Some(mid.into())).await?.saturating_to::<u64>();
 
@@ -931,6 +937,7 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
     /// block access list, if any.
     ///
     /// The BAL is only returned if it is already cached, it is never fetched from the BAL store.
+    /// It is also not returned for blocks before Cancun, because traces can't start from it.
     #[expect(clippy::type_complexity)]
     fn transaction_and_block_and_maybe_bal(
         &self,
@@ -961,7 +968,10 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
                 .get_recovered_block_and_maybe_bal(block_hash)
                 .await
                 .map_err(Self::Error::from_eth_err)?;
-            Ok(block_and_bal.map(|(block, bal)| (transaction, block, bal)))
+            Ok(block_and_bal.map(|(block, bal)| {
+                let bal = bal.filter(|_| can_trace_with_bal(self.provider(), block.timestamp()));
+                (transaction, block, bal)
+            }))
         }
     }
 }

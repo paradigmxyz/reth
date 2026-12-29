@@ -876,6 +876,40 @@ fn forged_handshake_keeps_the_challenge() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn forged_handshakes_drop_the_challenge() {
+    let mut net = Net::new(2);
+    let (a, b) = (net.nodes[0].addr, net.nodes[1].addr);
+    // Node 1 challenges node 0, whose handshake never reaches node 1.
+    net.unreachable.insert(a);
+    let mut ping = net.ping(0, 1);
+    net.unreachable.clear();
+    net.unreachable.insert(b);
+    let mut challenge = net.log[1].bytes.clone();
+    net.deliver(b, a, &mut challenge);
+    net.run();
+    net.unreachable.clear();
+    let mut handshake = net.log.last().unwrap().bytes.clone();
+    let key = session_key(&net, 0);
+
+    let mut forged = handshake.clone();
+    forged[MASKING_IV_SIZE + STATIC_HEADER_SIZE + 32 + 2] ^= 1;
+    for failures in 1..=MAX_HANDSHAKE_FAILURES {
+        net.deliver(a, b, &mut forged.clone());
+        net.run();
+        let challenge = net.nodes[1].service.challenges.peek(&key).map(|c| c.failures);
+        let expected = (failures < MAX_HANDSHAKE_FAILURES).then_some(failures);
+        assert_eq!(challenge, expected);
+    }
+
+    // The genuine handshake finds no challenge any more and gets no answer.
+    net.deliver(a, b, &mut handshake);
+    net.run();
+    assert_eq!(ping.try_recv(), Err(TryRecvError::Empty));
+    assert!(net.nodes[1].service.sessions.peek(&key).is_none());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn handshake_without_record_needs_a_known_record() {
     // Node 1 knows node 0's record with the current sequence number, so node 0 leaves it out.
     let mut net = Net::new(2);

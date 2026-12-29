@@ -244,9 +244,8 @@ where
     let mut cumulative_tx_gas_used = 0u64;
     let mut block_regular_gas_used = 0u64;
     let mut block_state_gas_used = 0u64;
-    // initialize empty blob sidecars at first. If cancun is active then this will be populated by
-    // blob sidecars if any.
-    let mut blob_sidecars = BlobSidecars::Empty;
+    // Keep sidecars shared to avoid copying blobs for discarded payloads.
+    let mut pending_sidecars = Vec::new();
     let mut block_blob_count = 0;
     let mut block_transactions_rlp_length = 0;
     let protocol_max_blob_count =
@@ -436,9 +435,8 @@ where
         block_regular_gas_used += gas_output.regular_gas_used();
         block_state_gas_used += gas_output.state_gas_used();
 
-        // Add blob tx sidecar to the payload.
         if let Some(sidecar) = blob_tx_sidecar {
-            blob_sidecars.push_sidecar_variant(sidecar.as_ref().clone());
+            pending_sidecars.push(sidecar);
         }
     }
 
@@ -503,6 +501,11 @@ where
             rlp_length: block.rlp_length(),
             max_rlp_length: MAX_RLP_BLOCK_SIZE,
         }));
+    }
+
+    let mut blob_sidecars = BlobSidecars::Empty;
+    for sidecar in pending_sidecars {
+        blob_sidecars.push_sidecar_variant(Arc::unwrap_or_clone(sidecar));
     }
 
     let block_access_list = block_access_list.map(|bal| bal.split().1);

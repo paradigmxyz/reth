@@ -18,8 +18,10 @@ use reth_storage_api::BalProvider;
 use reth_transaction_pool::TransactionPool;
 use tokio::sync::mpsc;
 
-/// We set the max channel capacity of the `EthRequestHandler` to 256
-/// 256 requests with malicious 10MB body requests is 2.6GB which can be absorbed by the node.
+/// We set the max channel capacity of the `EthRequestHandler` to 256.
+///
+/// The hashes of a malicious 10MB body request take 16MB once decoded, so 256 of them are 4GB which
+/// can be absorbed by the node. The handler trims the requests it takes from the channel.
 pub(crate) const ETH_REQUEST_CHANNEL_CAPACITY: usize = 256;
 
 /// A builder that can configure all components of the network.

@@ -170,22 +170,7 @@ impl SessionError for EthStreamError {
                         P2PStreamError::MismatchedProtocolVersion { .. }
                 )
             }
-            Self::EthHandshakeError(err) => {
-                #[expect(clippy::match_same_arms)]
-                match err {
-                    EthHandshakeError::NoResponse => {
-                        // this happens when the conn simply stalled
-                        false
-                    }
-                    EthHandshakeError::InvalidFork(_) => {
-                        // this can occur when the remote or our node is running an outdated client,
-                        // we shouldn't treat this as fatal, because the node can come back online
-                        // with an updated version any time
-                        false
-                    }
-                    _ => true,
-                }
-            }
+            Self::EthHandshakeError(_) => self.merits_discovery_ban(),
             _ => false,
         }
     }
@@ -283,17 +268,7 @@ impl SessionError for PendingSessionHandshakeError {
                 eth.is_fatal_protocol_error() ||
                     eth.as_disconnected() == Some(DisconnectReason::UselessPeer)
             }
-            Self::Ecies(err) => matches!(
-                err.inner(),
-                ECIESErrorImpl::TagCheckDecryptFailed |
-                    ECIESErrorImpl::TagCheckHeaderFailed |
-                    ECIESErrorImpl::TagCheckBodyFailed |
-                    ECIESErrorImpl::InvalidAuthData |
-                    ECIESErrorImpl::InvalidAckData |
-                    ECIESErrorImpl::InvalidHeader |
-                    ECIESErrorImpl::Secp256k1(_) |
-                    ECIESErrorImpl::InvalidHandshake { .. }
-            ),
+            Self::Ecies(_) => self.merits_discovery_ban(),
             Self::Timeout => false,
             Self::UnsupportedExtraCapability | Self::UnexpectedHandshakeIdentity(_) => true,
         }

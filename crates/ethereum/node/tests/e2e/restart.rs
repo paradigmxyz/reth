@@ -77,6 +77,9 @@ async fn restart_keeps_persisted_chain() -> eyre::Result<()> {
         assert_eq!(block.number(), 3);
         assert_eq!(block.parent_hash(), head);
         assert!(block.body().transactions().any(|tx| *tx.hash() == pending_tx_hash));
+
+        // Close the database first: the process can crash if it exits while RocksDB is in use.
+        node.stop().await?;
     }
 
     Ok(())
@@ -170,6 +173,7 @@ async fn stop_fails_while_transaction_is_open() -> eyre::Result<()> {
         .build_single()
         .await?;
 
+    let data_dir = node.inner.data_dir.data_dir().to_path_buf();
     let provider = node.inner.provider.database_provider_ro()?;
     let err = node.stop().await.unwrap_err();
     assert_eq!(
@@ -178,6 +182,7 @@ async fn stop_fails_while_transaction_is_open() -> eyre::Result<()> {
          node, e.g. providers of `database_provider_ro`, before stopping it"
     );
     assert_eq!(provider.best_block_number()?, 0);
+    assert!(!data_dir.exists());
 
     Ok(())
 }

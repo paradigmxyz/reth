@@ -52,6 +52,8 @@ fn spawn_dev() -> (alloy_node_bindings::RethInstance, tempfile::TempDir) {
         .disable_discovery()
         .data_dir(datadir.path())
         .args(["--max-outbound-peers", "0", "--max-inbound-peers", "0"])
+        // Stopping a node waits for its KZG setup to load, which takes seconds.
+        .args(["--debug.lazy-kzg-settings"])
         .spawn();
 
     // Return the TempDir alongside the instance so it lives as long as the node.
@@ -537,6 +539,33 @@ fn import_strict_unwinds_when_receipts_lag() {
 fn import_era_help() {
     let stdout = reth_ok(&["import-era", "--help"]);
     assert!(stdout.contains("--chain"), "stdout: {stdout}");
+}
+
+#[test]
+fn import_era_requires_checksums_unless_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().to_str().unwrap();
+    let files = dir.path().join("ere-export");
+    let common = ["--chain", "dev", "--datadir", datadir];
+    reth_ok(&[&["init"][..], &common].concat());
+    // `export-era` writes no `checksums.txt`.
+    reth_ok(&[&["export-era", "--file-type", "ere"][..], &common].concat());
+
+    let import = [&["import-era", "--path", files.to_str().unwrap()][..], &common].concat();
+    let output = Command::new(RETH).env("RUST_LOG", "off").args(&import).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("Missing file `checksums.txt` in the `dir`"), "stderr: {stderr}");
+
+    let import = [&import[..], &["--skip-checksums"]].concat();
+    reth_ok(&import);
+
+    let file = std::fs::read_dir(&files).unwrap().next().unwrap().unwrap().path();
+    std::fs::write(&file, []).unwrap();
+    let output = Command::new(RETH).env("RUST_LOG", "off").args(&import).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains(&format!("Empty ERA file {}", file.display())), "stderr: {stderr}");
 }
 
 #[test]

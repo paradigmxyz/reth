@@ -6,6 +6,7 @@ use alloy_rpc_types_engine::{ForkchoiceState, PayloadStatusEnum};
 use futures::StreamExt;
 use rand::{rngs::StdRng, seq::IndexedRandom, Rng, SeedableRng};
 use reth_chainspec::EthereumHardfork;
+use reth_concurrency::_async::time;
 use reth_e2e_test_utils::{
     test_chain_spec, transaction::TransactionTestContext, wait::poll_until, E2ETestSetupExt,
 };
@@ -368,13 +369,13 @@ async fn test_stalled_backfill_moves_to_new_finalized_block() -> eyre::Result<()
         .await?;
 
     // Forkchoice updates with a served finalized block let the stalled run move to it.
-    syncing_node
-        .sync_to_forkchoice(ForkchoiceState {
-            head_block_hash: head,
-            safe_block_hash: head,
-            finalized_block_hash: finalized,
-        })
-        .await?;
+    let served = ForkchoiceState { finalized_block_hash: finalized, ..unserved };
+    syncing_node.engine.forkchoice_updated(served).await?;
+    // The run only moves after 30 seconds without a header, so skip them.
+    time::pause();
+    time::advance(Duration::from_secs(30)).await;
+    time::resume();
+    syncing_node.sync_to_forkchoice(served).await?;
 
     // The run stopped at the finalized block, not the head: live sync added the blocks above it,
     // and too few to be persisted, which would move the checkpoint.

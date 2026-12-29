@@ -434,13 +434,15 @@ where
         })?;
 
         // The transfer tracer keeps the transaction's logs, with the synthetic transfer logs
-        // among them, outside the EVM's own logs.
+        // among them, outside the EVM's own logs. It misses the rollback of a failed batch, so a
+        // failed transaction keeps the EVM's logs.
         // SAFETY: `TransferInspector` has no lifetime parameters.
         if let Some(logs) = unsafe {
             builder
                 .evm_mut()
                 .with_inspector(|inspector: &mut TransferInspector| inspector.take_logs())
-        } && let Some(result) = results.last_mut()
+        } && let Some(result) = results.last_mut() &&
+            result.status
         {
             result.logs = logs;
         }
@@ -639,29 +641,28 @@ where
     for (index, (result, tx)) in results.into_iter().zip(block.body().transactions()).enumerate() {
         let gas_used = result.tx_gas_used();
         let max_used_gas = Some(result.total_gas_spent.max(result.floor_gas));
+        // A failed call returns the logs that survive its failure, as its receipt does.
+        let map_log = |log| {
+            let current_index = log_index;
+            log_index += 1;
+            alloy_rpc_types_eth::Log {
+                inner: log,
+                log_index: Some(current_index),
+                transaction_index: Some(index as u64),
+                transaction_hash: Some(*tx.tx_hash()),
+                block_hash: Some(block.hash()),
+                block_number: Some(block.header().number()),
+                block_timestamp: Some(block.header().timestamp()),
+                ..Default::default()
+            }
+        };
         let call = if result.status {
             SimCallResult {
                 return_data: result.output,
                 error: None,
                 gas_used,
                 max_used_gas,
-                logs: result
-                    .logs
-                    .into_iter()
-                    .map(|log| {
-                        log_index += 1;
-                        alloy_rpc_types_eth::Log {
-                            inner: log,
-                            log_index: Some(log_index - 1),
-                            transaction_index: Some(index as u64),
-                            transaction_hash: Some(*tx.tx_hash()),
-                            block_hash: Some(block.hash()),
-                            block_number: Some(block.header().number()),
-                            block_timestamp: Some(block.header().timestamp()),
-                            ..Default::default()
-                        }
-                    })
-                    .collect(),
+                logs: result.logs.into_iter().map(map_log).collect(),
                 status: true,
             }
         } else if result.stop == InstrStop::Revert {
@@ -676,7 +677,7 @@ where
                 gas_used,
                 max_used_gas,
                 status: false,
-                logs: Vec::new(),
+                logs: result.logs.into_iter().map(map_log).collect(),
             }
         } else {
             let error = Err::from_evm_halt(result.stop, tx.gas_limit());
@@ -689,7 +690,7 @@ where
                 }),
                 gas_used,
                 max_used_gas,
-                logs: Vec::new(),
+                logs: result.logs.into_iter().map(map_log).collect(),
                 status: false,
             }
         };

@@ -10,7 +10,7 @@ use alloy_primitives::{
     B256,
 };
 use alloy_rlp::Decodable;
-use futures::{stream::BoxStream, SinkExt, StreamExt};
+use futures::{stream::BoxStream, SinkExt, StreamExt, TryStreamExt};
 use rand::Rng;
 use reth_chainspec::MAINNET;
 use reth_ecies::ECIESErrorImpl;
@@ -473,6 +473,7 @@ fn session_manager_with(
         p2p_max_payload_size,
         rlpx_frame_size_width,
         false,
+        true,
     )
 }
 
@@ -575,6 +576,39 @@ async fn cancellation_interrupts_stalled_ecies() {
     assert!(matches!(
         rx.recv().await.unwrap(),
         PendingSessionEvent::Disconnected { error: None, .. }
+    ));
+}
+
+// A dial to the wrong identity fails the ECIES handshake on both ends.
+#[reth_concurrency::test]
+async fn ecies_failure_closes_pending_session() {
+    let (mut incoming, mut outgoing) = (session_manager(), session_manager());
+    let (_, wrong_id) = new_peer();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    outgoing.dial_outbound(listener.local_addr().unwrap(), wrong_id);
+    let (stream, addr) = listener.accept().await.unwrap();
+    incoming.on_incoming(stream, addr).unwrap();
+
+    let closed = futures::future::join(
+        futures::future::poll_fn(|cx| incoming.poll(cx, |_| None)),
+        futures::future::poll_fn(|cx| outgoing.poll(cx, |_| None)),
+    );
+    let (incoming, outgoing) =
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), closed).await.unwrap();
+    assert!(matches!(
+        incoming,
+        SessionEvent::IncomingPendingSessionClosed {
+            error: Some(PendingSessionHandshakeError::Ecies(err)),
+            ..
+        } if matches!(err.inner(), ECIESErrorImpl::TagCheckDecryptFailed)
+    ));
+    assert!(matches!(
+        outgoing,
+        SessionEvent::OutgoingPendingSessionClosed {
+            peer_id,
+            error: Some(PendingSessionHandshakeError::Ecies(_)),
+            ..
+        } if peer_id == wrong_id
     ));
 }
 
@@ -788,12 +822,13 @@ async fn wide_frame_size_carries_frame_over_16_mib() {
     message[0] = MAX_RESERVED_MESSAGE_ID + 1;
     rand::rng().fill(&mut message[1..]);
     let message = Bytes::from(message);
-    let (sent, received) = futures::join!(
-        conn.send(message.clone()),
-        reth_concurrency::_async::time::timeout(Duration::from_secs(30), remote.next()),
-    );
-    sent.unwrap();
-    assert_eq!(received.unwrap().unwrap().unwrap(), message);
+    // The send only completes while the remote reads, so the timeout covers both.
+    let transfer = futures::future::try_join(conn.send(message.clone()), remote.try_next());
+    let ((), received) = reth_concurrency::_async::time::timeout(Duration::from_secs(30), transfer)
+        .await
+        .expect("timed out carrying the frame")
+        .unwrap();
+    assert_eq!(received.unwrap(), message);
 }
 
 /// A rejected inbound connection receives its disconnect reason in frames of the configured

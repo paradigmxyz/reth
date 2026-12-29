@@ -1,12 +1,18 @@
 use alloy_primitives::{hex, hex::ToHexExt};
 use bytes::Bytes;
 use eyre::{eyre, OptionExt};
-use futures_util::{stream::StreamExt, Stream, TryStreamExt};
+use futures_util::{
+    stream::{self, StreamExt},
+    Stream,
+};
 use reqwest::{Client, IntoUrl, Url};
+use reth_concurrency::_async::{spawn, time, util::task::AbortOnDropHandle};
 use reth_era::common::file_ops::EraFileType;
 use reth_fs_util::FsPathError;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, future::Future, path::Path, str::FromStr, sync::Arc};
+use std::{
+    collections::HashMap, future::Future, path::Path, str::FromStr, sync::Arc, time::Duration,
+};
 use tokio::{
     fs::{self, File},
     io::{self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -20,6 +26,12 @@ const INDEX_HTML_FILE: &str = "index.html";
 /// Write buffer for downloads, batching small HTTP chunks into fewer file writes.
 const DOWNLOAD_WRITE_BUFFER_SIZE: usize = 64 * 1024;
 
+/// Maximum time to wait for the response, including the connection, and then for each chunk of its
+/// body. There is no limit on the whole request, because ERA files are large and a slow download is
+/// not a failure. A late poll still returns data that already arrived, and fails only if there is
+/// none.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Accesses the network over HTTP.
 pub trait HttpClient {
     /// Makes an HTTP GET request to `url`. Returns a stream of response body bytes.
@@ -32,14 +44,13 @@ pub trait HttpClient {
            + Sync;
 }
 
+/// Needs a Tokio runtime with the time driver enabled, because a stalled host is timed out.
 impl HttpClient for Client {
     async fn get<U: IntoUrl + Send + Sync>(
         &self,
         url: U,
     ) -> eyre::Result<impl Stream<Item = eyre::Result<Bytes>> + Unpin> {
-        let response = Self::get(self, url).send().await?;
-
-        Ok(response.bytes_stream().map_err(|e| eyre::Error::new(e)))
+        get_with_timeout(self, url, READ_TIMEOUT).await
     }
 }
 
@@ -51,7 +62,9 @@ pub struct EraClient<Http> {
     url: Url,
     folder: Box<Path>,
     era_type: EraFileType,
-    file_lists: Arc<Mutex<HashMap<EraFileType, FileList>>>,
+    verify_checksums: bool,
+    // Keyed by archive type and whether checksums are verified.
+    file_lists: Arc<Mutex<HashMap<(EraFileType, bool), FileList>>>,
 }
 
 impl<Http: HttpClient + Clone> EraClient<Http> {
@@ -63,12 +76,27 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
     /// [`with_era_type`](Self::with_era_type) to override.
     pub fn new(client: Http, url: Url, folder: impl Into<Box<Path>>) -> Self {
         let era_type = EraFileType::from_url(url.as_str());
-        Self { client, url, folder: folder.into(), era_type, file_lists: Default::default() }
+        Self {
+            client,
+            url,
+            folder: folder.into(),
+            era_type,
+            verify_checksums: true,
+            file_lists: Default::default(),
+        }
     }
 
     /// Override the auto-detected [`EraFileType`].
     pub const fn with_era_type(mut self, era_type: EraFileType) -> Self {
         self.era_type = era_type;
+        self
+    }
+
+    /// Sets whether `era1` and `ere` files are verified against the host's `checksums.txt`.
+    ///
+    /// Enabled by default. When disabled, `checksums.txt` is not requested at all.
+    pub const fn with_checksum_verification(mut self, verify_checksums: bool) -> Self {
+        self.verify_checksums = verify_checksums;
         self
     }
 
@@ -119,13 +147,17 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
                 }
             }
 
-            if self.era_type.has_checksums() {
+            if self.verifies_checksums() {
                 self.assert_checksum(number, actual_checksum?)
                     .await
                     .map_err(|e| eyre!("{e} for {file_name} at {}", path.display()))?;
             } else {
                 // No checksum to validate against; surface a failed download before renaming.
                 actual_checksum?;
+                // An empty body would read as a file without blocks.
+                if fs::metadata(&tmp_path).await?.len() == 0 {
+                    return Err(eyre!("Empty ERA file {file_name} from {url}"));
+                }
             }
 
             fs::rename(&tmp_path, &path).await?;
@@ -200,20 +232,21 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
     /// Fetches the list of ERA1/ERA files from `url` and stores it in a file located within
     /// `folder`.
     /// For era files, checksum.txt file does not exist, so the checksum verification is
-    /// skipped.
+    /// skipped. It is also skipped if disabled by
+    /// [`with_checksum_verification`](Self::with_checksum_verification).
     ///
     /// A successful fetch replaces the filename and checksum snapshot shared with this client's
     /// clones. Later lookups use that snapshot until the next successful fetch; changes made to
     /// sidecar files externally are not observed until then. Failed refreshes retain the last
-    /// successful snapshot. Archive types have separate snapshots. Refreshes are serialized across
-    /// clones, and lookups wait until an ongoing refresh finishes.
+    /// successful snapshot. Archive types and checksum settings have separate snapshots. Refreshes
+    /// are serialized across clones, and lookups wait until an ongoing refresh finishes.
     pub async fn fetch_file_list(&self) -> eyre::Result<()> {
         let mut file_lists = self.file_lists.lock().await;
         let index_path = self.folder.to_path_buf().join(INDEX_HTML_FILE);
         let checksums_path = self.folder.to_path_buf().join(Self::CHECKSUMS);
 
-        // Only for files that ship checksums (era1, ere) we also download the checksums file.
-        if self.era_type.has_checksums() {
+        // Only for files verified by checksum (era1, ere) we also download the checksums file.
+        if self.verifies_checksums() {
             let checksums_url = self.url.join(Self::CHECKSUMS)?;
             try_join!(
                 self.download_file_to_path(self.url.clone(), &index_path),
@@ -226,7 +259,7 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
 
         // Parse and extract era filenames from index.html
         let file_names = self.extract_era_filenames(&index_path).await?;
-        let checksums = if self.era_type.has_checksums() {
+        let checksums = if self.verifies_checksums() {
             fs::read(&checksums_path)
                 .await
                 .map_err(|error| FsPathError::read(error, &checksums_path))?
@@ -243,7 +276,8 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
         } else {
             Vec::new()
         };
-        file_lists.insert(self.era_type, FileList { file_names, checksums });
+        file_lists
+            .insert((self.era_type, self.verify_checksums), FileList { file_names, checksums });
         Ok(())
     }
 
@@ -293,7 +327,9 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
 
     /// Returns ERA1/ERA file name that is ordered at `number`.
     pub async fn number_to_file_name(&self, number: usize) -> eyre::Result<Option<String>> {
-        if let Some(file_list) = self.file_lists.lock().await.get(&self.era_type) {
+        if let Some(file_list) =
+            self.file_lists.lock().await.get(&(self.era_type, self.verify_checksums))
+        {
             return Ok(file_list.file_names.get(number).cloned());
         }
         let path = self.folder.to_path_buf().join("index");
@@ -312,7 +348,7 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
 
         match File::open(path).await {
             Ok(file) => {
-                if self.era_type.has_checksums() {
+                if self.verifies_checksums() {
                     let number = self
                         .file_name_to_number(name)
                         .ok_or_else(|| eyre!("Cannot parse ERA number from {name}"))?;
@@ -326,7 +362,7 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
 
                     Ok(is_verified)
                 } else {
-                    // For era files there is no checksums.txt, so verification is skipped.
+                    // Without checksums any completed download is accepted.
                     Ok(true)
                 }
             }
@@ -365,7 +401,9 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
     ///
     /// [file list]: Self::fetch_file_list
     async fn expected_checksum(&self, number: usize) -> eyre::Result<Vec<u8>> {
-        if let Some(file_list) = self.file_lists.lock().await.get(&self.era_type) {
+        if let Some(file_list) =
+            self.file_lists.lock().await.get(&(self.era_type, self.verify_checksums))
+        {
             let checksum = file_list
                 .checksums
                 .get(number)
@@ -390,6 +428,11 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
         file_name.split('-').nth(1).and_then(|v| usize::from_str(v).ok())
     }
 
+    // Whether files of the configured type are checked against `checksums.txt`.
+    pub(crate) const fn verifies_checksums(&self) -> bool {
+        self.verify_checksums && self.era_type.has_checksums()
+    }
+
     /// Whether `file_name` is a downloaded ERA file of this client's configured type.
     ///
     /// Excludes partial (`*.tmp`) and sidecar files that share the `<network>-<number>-...` stem,
@@ -409,10 +452,16 @@ struct FileList {
 /// Extracts an era filename ending in one of `extensions` from a single index line.
 ///
 /// `extensions` are tried in order; pass them longest-first so `.ere` never matches inside `.erae`.
+/// Names that continue after the extension, such as unfinished `.ere.tmp` uploads, are ignored.
 fn extract_era_filename<'a>(line: &'a str, extensions: &[&str]) -> Option<&'a str> {
     for ext in extensions {
+        // An absolute link can also contain the extension in its host, as in
+        // `hoodi.ere.nimbus.team`.
+        let end = line.match_indices(ext).map(|(j, _)| j).find(|j| {
+            !line[j + ext.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '.')
+        });
         // The separator can be multibyte, so the name starts after its full UTF-8 width.
-        if let Some(j) = line.find(ext) &&
+        if let Some(j) = end &&
             let Some((i, sep)) =
                 line[..j].char_indices().rfind(|&(_, c)| !c.is_alphanumeric() && c != '-')
         {
@@ -420,6 +469,27 @@ fn extract_era_filename<'a>(line: &'a str, extensions: &[&str]) -> Option<&'a st
         }
     }
     None
+}
+
+/// Makes an HTTP GET request that fails if the host sends nothing for `read_timeout`.
+///
+/// This does not use [`reqwest::ClientBuilder::read_timeout`], which fails a late poll even if data
+/// is buffered. The ERA stage does not poll its downloads while it imports a file, so the request
+/// also runs in its own task, where it connects without being polled by the caller.
+async fn get_with_timeout<U: IntoUrl>(
+    client: &Client,
+    url: U,
+    read_timeout: Duration,
+) -> eyre::Result<impl Stream<Item = eyre::Result<Bytes>> + Unpin> {
+    let stalled = move |_| eyre!("ERA host sent no data for {read_timeout:?}");
+    let request = AbortOnDropHandle::new(spawn(client.get(url).send()));
+    let response =
+        time::timeout(read_timeout, request).await.map_err(stalled)???.error_for_status()?;
+
+    Ok(Box::pin(stream::try_unfold(response.bytes_stream(), move |mut body| async move {
+        let chunk = time::timeout(read_timeout, body.next()).await.map_err(stalled)?.transpose()?;
+        Ok(chunk.map(|chunk| (chunk, body)))
+    })))
 }
 
 async fn checksum(mut reader: impl AsyncRead + Unpin) -> eyre::Result<Vec<u8>> {
@@ -448,11 +518,16 @@ async fn checksum(mut reader: impl AsyncRead + Unpin) -> eyre::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::TryStreamExt;
+    use reqwest::StatusCode;
     use std::{
+        io::{Read, Write},
+        net::TcpStream,
         path::PathBuf,
+        pin::pin,
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
-            Arc,
+            mpsc, Arc,
         },
     };
     use test_case::test_case;
@@ -490,11 +565,116 @@ mod tests {
     )]
     #[test_case("<a href=\"checksums.txt\">", &[".erae", ".ere"], None; "no era file on line")]
     #[test_case(
+        "<a href=\"hoodi-00520-9c90e16e.ere.tmp\">", &[".erae", ".ere"],
+        None; "unfinished ere upload"
+    )]
+    #[test_case(
+        "<a href=\"mainnet-00000-a6860fef.erae.tmp\">", &[".erae", ".ere"],
+        None; "unfinished erae upload"
+    )]
+    #[test_case(
+        "<a href=\"https://hoodi.ere.nimbus.team/hoodi-00000-6fac6299.ere\">", &[".erae", ".ere"],
+        Some("hoodi-00000-6fac6299.ere"); "absolute link with extension in host"
+    )]
+    #[test_case(
         "<a href=\"\u{2026}mainnet-00000-a81ae85f.era1\">", &[".era1"],
         Some("mainnet-00000-a81ae85f.era1"); "multibyte separator before name"
     )]
     fn test_extract_era_filename(line: &str, exts: &[&str], expected: Option<&str>) {
         assert_eq!(extract_era_filename(line, exts), expected);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_get_rejects_http_error_status() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\n\r\nbusy")
+                .unwrap();
+        });
+
+        let err = HttpClient::get(&Client::new(), url).await.err().unwrap();
+        assert_eq!(
+            err.downcast_ref::<reqwest::Error>().unwrap().status(),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    /// Accepts one connection, reads the request and passes the socket to `respond`.
+    fn serve_once(respond: impl FnOnce(TcpStream) + Send + 'static) -> Url {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            respond(stream);
+        });
+        url
+    }
+
+    #[test_case(b""; "no response")]
+    #[test_case(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nst"; "partial body")]
+    #[reth_concurrency::test]
+    async fn test_get_times_out_on_stalled_host(sent: &'static [u8]) {
+        // Keeps the server from closing the socket until the test ends.
+        let (_done, wait_done) = mpsc::channel::<()>();
+        let url = serve_once(move |mut stream| {
+            stream.write_all(sent).unwrap();
+            let _ = wait_done.recv();
+        });
+
+        let client = Client::new();
+        let download = async {
+            get_with_timeout(&client, url, Duration::from_millis(100))
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        };
+        let err = time::timeout(Duration::from_secs(5), download)
+            .await
+            .expect("stalled host must time out")
+            .unwrap_err();
+        assert_eq!(err.to_string(), "ERA host sent no data for 100ms");
+    }
+
+    #[reth_concurrency::test]
+    async fn test_late_poll_reads_buffered_body() {
+        let (send_rest, wait_send_rest) = mpsc::channel();
+        let url = serve_once(move |mut stream| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nst").unwrap();
+            wait_send_rest.recv().unwrap();
+            stream.write_all(b"op").unwrap();
+        });
+
+        let client = Client::new();
+        let mut body = get_with_timeout(&client, url, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(body.next().await.unwrap().unwrap(), "st");
+
+        // Start the timer, then let it expire without a poll while the rest arrives.
+        assert!(futures_util::poll!(body.next()).is_pending());
+        send_rest.send(()).unwrap();
+        time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(body.next().await.unwrap().unwrap(), "op");
+        assert!(body.next().await.is_none());
+    }
+
+    #[reth_concurrency::test]
+    async fn test_late_poll_reads_arrived_response() {
+        let url = serve_once(|mut stream| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nstop").unwrap();
+        });
+
+        let client = Client::new();
+        let mut request = pin!(get_with_timeout(&client, url, Duration::from_secs(1)));
+
+        // Start the timer, then let it expire without a poll. The client has not connected yet.
+        assert!(futures_util::poll!(&mut request).is_pending());
+        time::sleep(Duration::from_millis(1500)).await;
+        let mut body = request.await.unwrap();
+        assert_eq!(body.next().await.unwrap().unwrap(), "stop");
     }
 
     #[test]
@@ -628,6 +808,36 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn disabled_verification_downloads_without_checksums() {
+        let folder = tempfile::tempdir().unwrap();
+        let http = ListingClient::default();
+        let name = "hoodi-00000-6fac6299.ere";
+        *http.index.lock().await = format!("<a href=\"{name}\">\n");
+        *http.checksums.lock().await = b"00\n".to_vec();
+        let url = Url::parse("https://example.com/ere/").unwrap();
+        let client = EraClient::new(http.clone(), url.clone(), folder.path());
+        client.fetch_file_list().await.unwrap();
+        let mut unverified = client.clone().with_checksum_verification(false);
+
+        unverified.fetch_file_list().await.unwrap();
+        assert_eq!(http.calls.load(Ordering::Relaxed), 3, "checksums must not be requested");
+        let path = unverified.download_to_file(url.join(name).unwrap()).await.unwrap();
+        assert_eq!(path, folder.path().join(name).into_boxed_path());
+        assert!(unverified.is_downloaded(name, &path).await.unwrap());
+
+        // The verified client keeps its own checksums and rejects the file.
+        assert!(!client.is_downloaded(name, &path).await.unwrap());
+
+        http.index.lock().await.clear();
+        let name = "hoodi-00001-b6d99f37.ere";
+        assert_eq!(
+            unverified.download_to_file(url.join(name).unwrap()).await.unwrap_err().to_string(),
+            "Empty ERA file hoodi-00001-b6d99f37.ere from https://example.com/ere/hoodi-00001-b6d99f37.ere"
+        );
+        assert!(!folder.path().join(name).exists());
+    }
+
+    #[reth_concurrency::test]
     async fn lookups_without_fetch_use_existing_sidecars() {
         let folder = tempfile::tempdir().unwrap();
         reth_fs_util::write(folder.path().join("index"), b"first\nsecond-longer-name\n").unwrap();
@@ -662,22 +872,26 @@ mod tests {
             folder.path(),
         );
         let clone = client.clone();
+        let unverified = client.clone().with_checksum_verification(false);
         let index_guard = http.index.lock().await;
         let mut first = Box::pin(client.fetch_file_list());
         assert!(futures::poll!(&mut first).is_pending());
         assert_eq!(http.calls.load(Ordering::Relaxed), 2);
         let mut second = Box::pin(clone.fetch_file_list());
         assert!(futures::poll!(&mut second).is_pending());
+        let mut third = Box::pin(unverified.fetch_file_list());
+        assert!(futures::poll!(&mut third).is_pending());
         assert_eq!(
             http.calls.load(Ordering::Relaxed),
             2,
-            "second refresh must wait before downloading sidecars"
+            "later refreshes must wait before downloading sidecars"
         );
         drop(index_guard);
-        let (first, second) = tokio::join!(first, second);
+        let (first, second, third) = tokio::join!(first, second, third);
         first.unwrap();
         second.unwrap();
-        assert_eq!(http.calls.load(Ordering::Relaxed), 4);
+        third.unwrap();
+        assert_eq!(http.calls.load(Ordering::Relaxed), 5);
         assert_eq!(clone.expected_checksum(0).await.unwrap(), vec![0]);
     }
 

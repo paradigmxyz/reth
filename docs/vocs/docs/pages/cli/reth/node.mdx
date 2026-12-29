@@ -223,9 +223,9 @@ Networking:
       --max-seen-tx-history <COUNT>
           Max number of seen transactions to remember per peer.
 
-          Default is 320 transaction hashes.
+          Default is 4096 transaction hashes.
 
-          [default: 320]
+          [default: 4096]
 
       --max-pending-imports <COUNT>
           Max number of transactions to import concurrently.
@@ -616,7 +616,7 @@ RPC State Cache:
           [default: 1h]
 
       --rpc-cache.cache-computed-bals
-          Cache block access lists computed by RPC requests for transaction tracing
+          Cache block access lists computed by RPC requests for transaction tracing. Traces of blocks before Cancun do not use them
 
       --rpc-cache.prewarm-bals[=<BLOCKS>]
           Replay new canonical blocks to cache block access lists until native BAL support.
@@ -1263,6 +1263,13 @@ ERA:
 
           The ERA1 files are read from the remote host using HTTP GET requests parsing headers
           and bodies.
+
+      --era.skip-checksums
+          Import `.era1` and `.ere` files without verifying them against `checksums.txt`.
+
+          Needed for hosts and directories that provide no checksums. The import does not fully
+          validate blocks, so only use this with a source you trust. `.era` files never have
+          checksums.
 
 Static Files:
       --static-files.blocks-per-file.headers <BLOCKS_PER_FILE_HEADERS>
