@@ -1904,6 +1904,7 @@ mod tests {
             testing_pool, MockOrdering, MockTransaction, MockTransactionFactory, OkValidator,
             TestPool, TestPoolBuilder,
         },
+        validate::AUTHORITY_BOOKKEEPING_SIZE,
         CoinbaseTipOrdering, EthPooledTransaction, SubPoolLimit, TransactionPool,
         TransactionPoolExt,
     };
@@ -1921,7 +1922,7 @@ mod tests {
     use alloy_primitives::{Signature, U256};
     use futures_util::{FutureExt, StreamExt};
     use reth_ethereum_primitives::PooledTransactionVariant;
-    use reth_primitives_traits::transaction::error::InvalidTransactionError;
+    use reth_primitives_traits::{transaction::error::InvalidTransactionError, InMemorySize};
     use tokio::sync::mpsc::error::TryRecvError;
 
     /// Inserts a transaction with an explicit validator snapshot, without running maintenance.
@@ -2271,6 +2272,44 @@ mod tests {
 
         let identifiers = test_pool.identifiers.read();
         assert_eq!(identifiers.sender_id(&auth), Some(SenderId::from(1)));
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn subpool_size_charges_authority_bookkeeping() {
+        let pool = testing_pool();
+        let test_pool = &pool.pool;
+        let tx = MockTransaction::eip7702();
+        let hash = *tx.hash();
+        let tx_size = tx.size();
+        let authorities = (1..=3).map(Address::with_last_byte).collect::<Vec<_>>();
+
+        test_pool
+            .add_transactions(
+                TransactionOrigin::External,
+                [TransactionValidationOutcome::Valid {
+                    balance: U256::MAX,
+                    state_nonce: 0,
+                    bytecode_hash: None,
+                    transaction: ValidTransaction::Valid(tx),
+                    propagate: true,
+                    authorities: Some(authorities),
+                }],
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+
+        let size = test_pool.size();
+        assert_eq!(size.total, 1);
+        assert_eq!(
+            size.pending_size + size.basefee_size + size.queued_size + size.blob_size,
+            tx_size + 3 * AUTHORITY_BOOKKEEPING_SIZE
+        );
+
+        test_pool.remove_transactions(vec![hash]);
+        let size = test_pool.size();
+        assert_eq!(size.pending_size + size.basefee_size + size.queued_size + size.blob_size, 0);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
