@@ -158,15 +158,26 @@ mod tests {
 
     #[test]
     fn proof_frames_must_target_protocol_verifiers() {
-        for (target, expected) in [
-            (SECP256K1_VERIFIER, Ok(2)),
-            (LEANSPHINCS_VERIFIER, Ok(2)),
-            (Address::repeat_byte(0x22), Err("proof frame must target a protocol verifier")),
+        let contract = Address::repeat_byte(0x22);
+        let not_protocol = Err("proof frame must target a protocol verifier");
+        for (targets, expected) in [
+            (vec![SECP256K1_VERIFIER], Ok(2)),
+            (vec![LEANSPHINCS_VERIFIER], Ok(2)),
+            (vec![SECP256K1_VERIFIER, LEANSPHINCS_VERIFIER], Ok(3)),
+            (vec![contract], not_protocol),
+            (vec![SECP256K1_VERIFIER, contract], not_protocol),
         ] {
-            let mut proof = frame(FrameMode::Proof, 0, target.into());
-            proof.limits.state = 0;
-            proof.data = Bytes::from([&[32, 32][..], &[1; 64]].concat());
-            let t = tx(vec![proof, frame(FrameMode::Verify, 3, sender())]);
+            let mut frames = targets
+                .into_iter()
+                .map(|target| {
+                    let mut proof = frame(FrameMode::Proof, 0, target.into());
+                    proof.limits.state = 0;
+                    proof.data = Bytes::from([&[32, 32][..], &[1; 64]].concat());
+                    proof
+                })
+                .collect::<Vec<_>>();
+            frames.push(frame(FrameMode::Verify, 3, sender()));
+            let t = tx(frames);
             assert_eq!(FrameValidationPolicy::new(&t).map(|p| p.prefix_end), expected);
         }
     }
