@@ -201,15 +201,16 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                         evm_env.block_env_mut().blob_basefee = U256::ZERO;
                     }
 
+                    let is_paris_active = this
+                        .provider()
+                        .chain_spec()
+                        .is_paris_active_at_block(evm_env.block_env().number.to());
+
                     // Set prevrandao to zero for simulated blocks by default,
                     // matching spec behavior where MixDigest is zero-initialized.
                     // If user provides an override, it will be applied by apply_block_overrides.
                     evm_env.block_env_mut().prevrandao = U256::ZERO;
-                    if !this
-                        .provider()
-                        .chain_spec()
-                        .is_paris_active_at_block(evm_env.block_env().number.to())
-                    {
+                    if !is_paris_active {
                         evm_env.block_env_mut().difficulty = parent.difficulty();
                     }
 
@@ -221,6 +222,15 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                         {
                             return Err(EthApiError::other(EthSimulateError::GasLimitReached).into())
                         }
+
+                        if is_paris_active && block_overrides.difficulty.is_some() {
+                            return Err(EthApiError::InvalidParams(format!(
+                                "block {}: difficulty override is not allowed after the merge",
+                                evm_env.block_env().number
+                            ))
+                            .into());
+                        }
+
                         apply_block_overrides(block_overrides, &mut db, &mut evm_env);
                     }
                     if let Some(ref state_overrides) = state_overrides {
