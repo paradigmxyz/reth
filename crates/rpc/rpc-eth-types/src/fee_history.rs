@@ -8,6 +8,7 @@ use std::{
 
 use alloy_consensus::{BlockHeader, Header, Transaction, TxReceipt};
 use alloy_eips::eip7840::BlobParams;
+use alloy_primitives::U256;
 use alloy_rpc_types_eth::TxGasAndReward;
 use futures::{
     future::{Fuse, FusedFuture},
@@ -16,6 +17,7 @@ use futures::{
 use metrics::atomics::AtomicU64;
 use reth_chain_state::CanonStateNotification;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
+use reth_evm::execute::frame_transaction_tip;
 use reth_primitives_traits::{Block, BlockBody, NodePrimitives, SealedBlock};
 use reth_rpc_server_types::constants::gas_oracle::MAX_HEADER_HISTORY;
 use reth_storage_api::BlockReaderIdExt;
@@ -94,6 +96,7 @@ where
             fee_history_entry.rewards = calculate_reward_percentiles_for_block(
                 &percentiles,
                 fee_history_entry.header.base_fee_per_gas().unwrap_or_default(),
+                fee_history_entry.base_fee_per_blob_gas.unwrap_or_default(),
                 block.body().transactions(),
                 receipts,
             )
@@ -280,6 +283,7 @@ pub async fn fee_history_cache_new_blocks_task<St, Provider, N>(
 pub fn calculate_reward_percentiles_for_block<T, R>(
     percentiles: &[f64],
     base_fee_per_gas: u64,
+    base_fee_per_blob_gas: u128,
     transactions: &[T],
     receipts: &[R],
 ) -> Result<Vec<u128>, EthApiError>
@@ -300,10 +304,18 @@ where
             let gas_used = receipt.cumulative_gas_used() - *previous_gas;
             *previous_gas = receipt.cumulative_gas_used();
 
-            Some(TxGasAndReward {
-                gas_used,
-                reward: tx.effective_tip_per_gas(base_fee_per_gas).unwrap_or_default(),
-            })
+            let reward = if let Some(frame) = tx.frame_transaction() {
+                // EIP-8141 settles the tip against actual gas used after reserving the blob charge.
+                let blob_charge = U256::from(tx.blob_gas_used().unwrap_or_default()) *
+                    U256::from(base_fee_per_blob_gas);
+                frame_transaction_tip(frame, gas_used, base_fee_per_gas, blob_charge, None)
+                    .checked_div(U256::from(gas_used))
+                    .unwrap_or_default()
+                    .saturating_to()
+            } else {
+                tx.effective_tip_per_gas(base_fee_per_gas).unwrap_or_default()
+            };
+            Some(TxGasAndReward { gas_used, reward })
         })
         .collect::<Vec<_>>();
 
@@ -410,9 +422,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{TxEip1559, TxType};
-    use alloy_primitives::Signature;
-    use reth_ethereum_primitives::{Receipt, Transaction as EthTransaction, TransactionSigned};
+    use alloy_consensus::{ReceiptEnvelope, TxEip1559, TxEip8141, TxType};
+    use alloy_eips::{
+        eip4844::DATA_GAS_PER_BLOB,
+        eip8141::{Frame, FrameLimits, FrameMode, FrameReceiptPayload},
+    };
+    use alloy_primitives::{Sealable, Signature, B256};
+    use reth_chainspec::ChainSpecBuilder;
+    use reth_ethereum_primitives::{
+        Block, BlockBody, Receipt, Transaction as EthTransaction, TransactionSigned,
+    };
 
     #[reth_concurrency::test]
     fn reward_percentiles_use_receipt_gas_weight_for_eip8037() {
@@ -427,10 +446,65 @@ mod tests {
         let receipts = [receipt(LOW_GAS), receipt(LOW_GAS + HIGH_GAS)];
 
         let rewards =
-            calculate_reward_percentiles_for_block(&[50.0], BASE_FEE, &transactions, &receipts)
+            calculate_reward_percentiles_for_block(&[50.0], BASE_FEE, 0, &transactions, &receipts)
                 .unwrap();
 
         assert_eq!(rewards, vec![low_tip]);
+    }
+
+    #[reth_concurrency::test]
+    async fn frame_rewards_use_settled_tip_and_exclude_blob_charge() {
+        let mut frame = TxEip8141 {
+            frames: vec![Frame {
+                mode: FrameMode::Verify,
+                flags: 3,
+                limits: FrameLimits { execution: 80_000, state: 0 },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let reserved = frame.calculate_gas_limit();
+        frame.fees.max_priority_fee_per_gas = U256::from(2);
+        frame.fees.max_fee = U256::from(reserved * 11);
+        // At base fee 10 the budget allows a tip of 1 per reserved gas, but 2 per gas used.
+        let mut blob_frame = frame.clone();
+        blob_frame.nonce = 1;
+        blob_frame.blob_versioned_hashes = vec![B256::repeat_byte(1)];
+        blob_frame.fees.max_fee += U256::from(DATA_GAS_PER_BLOB);
+        let transactions = vec![
+            TransactionSigned::Eip8141(frame.seal_slow()),
+            TransactionSigned::Eip8141(blob_frame.seal_slow()),
+        ];
+        let receipts = [reserved / 2, reserved / 2 + reserved].map(|cumulative_gas_used| {
+            Receipt::from(ReceiptEnvelope::Eip8141(
+                FrameReceiptPayload {
+                    cumulative_gas_used,
+                    payer: Default::default(),
+                    frame_receipts: vec![],
+                }
+                .into(),
+            ))
+        });
+
+        let block = SealedBlock::new_unhashed(Block {
+            header: Header {
+                number: 1,
+                gas_limit: 30_000_000,
+                gas_used: reserved / 2 + reserved,
+                base_fee_per_gas: Some(10),
+                excess_blob_gas: Some(0),
+                blob_gas_used: Some(DATA_GAS_PER_BLOB),
+                ..Default::default()
+            },
+            body: BlockBody { transactions, ..Default::default() },
+        });
+        let spec = ChainSpecBuilder::mainnet().bogota_activated().build();
+        let cache =
+            FeeHistoryCache::new(FeeHistoryCacheConfig { resolution: 1, ..Default::default() });
+        cache.insert_blocks([(&block, receipts.as_slice())], &spec).await;
+        let entries = cache.get_history(1, 1).await.unwrap();
+        let rewards = &entries[0].rewards;
+        assert_eq!([rewards[0], rewards[50], rewards[100]], [1, 1, 2]);
     }
 
     fn eip1559_transaction(tip: u128, base_fee: u64) -> TransactionSigned {
