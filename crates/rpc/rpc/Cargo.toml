@@ -97,6 +97,7 @@ reth-transaction-pool = { workspace = true, features = ["test-utils"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-db-api.workspace = true
 reth-db-common.workspace = true
+reth-prune-types.workspace = true
 
 alloy-serde.workspace = true
 rand.workspace = true
