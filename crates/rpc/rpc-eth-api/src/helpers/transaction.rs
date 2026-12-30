@@ -1,7 +1,10 @@
 //! Database access for `eth_` transaction RPC methods. Loads transaction and receipt data w.r.t.
 //! network.
 
-use super::{EthApiSpec, EthSigner, LoadBlock, LoadFee, LoadReceipt, LoadState, SpawnBlocking};
+use super::{
+    bal::can_trace_with_bal, EthApiSpec, EthSigner, LoadBlock, LoadFee, LoadReceipt, LoadState,
+    SpawnBlocking,
+};
 use crate::{
     helpers::{estimate::EstimateCall, spec::SignersForRpc},
     FromEthApiError, FullEthApiTypes, IntoEthApiError, RpcNodeCore, RpcNodeCoreExt, RpcReceipt,
@@ -25,6 +28,7 @@ use reth_network_api::NetworkInfo;
 use reth_primitives_traits::{
     BlockBody, Recovered, RecoveredBlock, SignedTransaction, TxTy, WithEncoded,
 };
+use reth_prune_types::PruneSegment;
 use reth_rpc_convert::{transaction::RpcConvert, RpcTxReq, TransactionConversionError};
 use reth_rpc_eth_types::{
     block::convert_transaction_receipt,
@@ -33,8 +37,8 @@ use reth_rpc_eth_types::{
     EthResult, FillTransaction, SignError, TransactionSource,
 };
 use reth_storage_api::{
-    BlockNumReader, BlockReaderIdExt, ProviderBlock, ProviderReceipt, ProviderTx,
-    TransactionsProvider,
+    BlockBodyIndicesProvider, BlockNumReader, BlockReaderIdExt, ProviderBlock, ProviderReceipt,
+    ProviderTx, PruneCheckpointReader, TransactionsProvider,
 };
 use reth_transaction_pool::{
     AddedTransactionOutcome, PoolPooledTx, PoolTransaction, PoolTx, TransactionOrigin,
@@ -278,6 +282,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
     ///
     /// Returns None if the transaction does not exist or is pending
     /// Note: The tx receipt is not available for pending transactions.
+    ///
+    /// Returns [`EthApiError::PrunedHistoryUnavailable`] if the receipt has been pruned.
     fn transaction_receipt(
         &self,
         hash: B256,
@@ -355,16 +361,51 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
 
             // Take the receipt from the block's receipts, which `build_transaction_receipt` needs
             // for gas accounting anyway. They are missing if pruned.
-            let Some(all_receipts) = self
+            let all_receipts = self
                 .cache()
                 .get_receipts(meta.block_hash)
                 .await
-                .map_err(Self::Error::from_eth_err)?
-            else {
-                return Ok(None);
-            };
-            let Some(receipt) = all_receipts.get(meta.index as usize).cloned() else {
-                return Ok(None);
+                .map_err(Self::Error::from_eth_err)?;
+            let Some((receipt, all_receipts)) = all_receipts.and_then(|all_receipts| {
+                Some((all_receipts.get(meta.index as usize).cloned()?, all_receipts))
+            }) else {
+                // A mined transaction up to the receipts prune checkpoint has pruned history
+                let block_number = meta.block_number;
+                return self
+                    .spawn_blocking_io(move |this| {
+                        let provider = this.provider();
+                        // Same checkpoints as `eth_capabilities`, adjusted for retained receipts
+                        let checkpoint = provider
+                            .get_prune_checkpoints_for_availability()
+                            .map_err(Self::Error::from_eth_err)?
+                            .into_iter()
+                            .find_map(|(segment, checkpoint)| {
+                                (segment == PruneSegment::Receipts).then_some(checkpoint)
+                            });
+                        let Some(checkpoint) = checkpoint else { return Ok(None) };
+                        // First block whose receipts the checkpoint does not fully cover
+                        let mut earliest_available =
+                            checkpoint.block_number.map_or(0, |number| number + 1);
+                        // A pruner run that stops inside a block leaves that block partially pruned
+                        if let Some(tx_number) = checkpoint.tx_number &&
+                            provider
+                                .block_body_indices(earliest_available)
+                                .map_err(Self::Error::from_eth_err)?
+                                .is_some_and(|indices| indices.contains_tx(tx_number))
+                        {
+                            earliest_available += 1;
+                        }
+                        if block_number < earliest_available {
+                            return Err(Self::Error::from_eth_err(
+                                EthApiError::PrunedHistoryUnavailable {
+                                    requested: block_number,
+                                    earliest_available,
+                                },
+                            ))
+                        }
+                        Ok(None)
+                    })
+                    .await;
             };
 
             Ok(Some((tx, meta, receipt, Some(all_receipts), None)))
@@ -934,6 +975,7 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
     /// block access list, if any.
     ///
     /// The BAL is only returned if it is already cached, it is never fetched from the BAL store.
+    /// It is also not returned for blocks before Cancun, because traces can't start from it.
     #[expect(clippy::type_complexity)]
     fn transaction_and_block_and_maybe_bal(
         &self,
@@ -964,7 +1006,10 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
                 .get_recovered_block_and_maybe_bal(block_hash)
                 .await
                 .map_err(Self::Error::from_eth_err)?;
-            Ok(block_and_bal.map(|(block, bal)| (transaction, block, bal)))
+            Ok(block_and_bal.map(|(block, bal)| {
+                let bal = bal.filter(|_| can_trace_with_bal(self.provider(), block.timestamp()));
+                (transaction, block, bal)
+            }))
         }
     }
 }

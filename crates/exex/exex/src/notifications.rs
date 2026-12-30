@@ -564,17 +564,17 @@ where
             return Ok(true)
         }
 
-        let is_canonical = |block: BlockNumHash| -> ProviderResult<bool> {
-            Ok(self.provider.block_hash(block.number)? == Some(block.hash))
-        };
         // The reverted blocks form one chain, so the ExEx has none of them if it can't have the
         // first: it is above the head, or the head is canonical and the first is not.
+        // If the head is no longer canonical, the ExEx may get a revert of blocks it never had and
+        // commits it already has, which is safer than missing a reorg it needs.
         let first_reverted = reverted.first().num_hash();
         let has_reverted_blocks = first_reverted.number <= head.number &&
-            !(is_canonical(head)? && !is_canonical(first_reverted)?);
+            !(self.provider.is_canonical(head)? &&
+                !self.provider.is_canonical(first_reverted)?);
         // A canonical tip at or below the head is on the head's chain whenever the head is
         // canonical. Otherwise the reverted blocks are above the head, which the ExEx can't have.
-        if !has_reverted_blocks && tip.number <= head.number && is_canonical(tip)? {
+        if !has_reverted_blocks && tip.number <= head.number && self.provider.is_canonical(tip)? {
             return Ok(false)
         }
 
@@ -749,7 +749,7 @@ mod tests {
     use eyre::OptionExt;
     use futures::{StreamExt, TryStreamExt};
     use rand::Rng;
-    use reth_chain_state::CanonicalInMemoryStateWriter;
+    use reth_chain_state::{CanonicalInMemoryStateWriter, ExecutedBlock, NewCanonicalChain};
     use reth_chainspec::MAINNET;
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::Block;
@@ -761,7 +761,7 @@ mod tests {
             create_test_provider_factory, create_test_provider_factory_with_in_memory_state_writer,
             MockNodeTypesWithDB,
         },
-        BlockWriter, Chain, DBProvider, DatabaseProviderFactory,
+        BlockWriter, Chain, DBProvider, DatabaseProviderFactory, ProviderFactory,
     };
     use reth_testing_utils::generators::{self, random_block, BlockParams};
     use std::collections::BTreeMap;
@@ -1015,7 +1015,7 @@ mod tests {
 
         let mut notifications = ExExNotificationsWithoutHead::new(
             node_head,
-            provider,
+            BlockchainProvider::new(provider)?,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
@@ -1060,7 +1060,7 @@ mod tests {
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let mut notifications = ExExNotificationsWithoutHead::new(
             a2.num_hash(),
-            provider,
+            BlockchainProvider::new(provider)?,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
@@ -1119,7 +1119,7 @@ mod tests {
             let (events_tx, mut events_rx) = mpsc::unbounded_channel();
             let mut notifications = ExExNotifications::new(
                 a2.num_hash(),
-                provider,
+                BlockchainProvider::new(provider)?,
                 EthEvmConfig::mainnet(),
                 notifications_rx,
                 wal.handle(),
@@ -1175,14 +1175,13 @@ mod tests {
     /// Inserts a block at height 1 as the node and ExEx head, and returns the head block with a
     /// sibling block at the same height.
     fn same_head_setup() -> eyre::Result<(
-        BlockchainProvider<MockNodeTypesWithDB>,
+        ProviderFactory<MockNodeTypesWithDB>,
         RecoveredBlock<Block>,
         RecoveredBlock<Block>,
     )> {
         let mut rng = generators::rng();
-        let provider_factory = create_test_provider_factory();
-        let genesis_hash = init_genesis(&provider_factory)?;
-        let provider = BlockchainProvider::new(provider_factory)?;
+        let provider = create_test_provider_factory();
+        let genesis_hash = init_genesis(&provider)?;
 
         let mut block = || {
             let block_params =
@@ -1212,7 +1211,7 @@ mod tests {
 
     /// Writes `blocks` to the database of `provider`, which makes them canonical.
     fn insert(
-        provider: &BlockchainProvider<MockNodeTypesWithDB>,
+        provider: &ProviderFactory<MockNodeTypesWithDB>,
         blocks: &[&RecoveredBlock<Block>],
     ) -> eyre::Result<()> {
         let provider_rw = provider.database_provider_rw()?;
@@ -1226,7 +1225,7 @@ mod tests {
     /// Runs a stream with `exex_head` over `notifications` until they run out, and returns what
     /// it yields and the number of revert receipts it sends.
     async fn run_with_head(
-        provider: BlockchainProvider<MockNodeTypesWithDB>,
+        provider: ProviderFactory<MockNodeTypesWithDB>,
         node_head: BlockNumHash,
         exex_head: BlockNumHash,
         notifications: Vec<ExExNotification>,
@@ -1242,7 +1241,7 @@ mod tests {
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let mut stream = ExExNotificationsWithoutHead::new(
             node_head,
-            provider,
+            BlockchainProvider::new(provider)?,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
@@ -1399,6 +1398,56 @@ mod tests {
         Ok(())
     }
 
+    /// After a reorg to a shorter chain, the old ExEx head is still on disk above the canonical
+    /// head. The ExEx has the reverted blocks, so the reorg must be delivered.
+    #[reth_concurrency::test]
+    async fn exex_notifications_deliver_reorg_to_shorter_chain() -> eyre::Result<()> {
+        let mut rng = generators::rng();
+        let (provider_factory, in_memory_state_writer) =
+            create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
+        let genesis_hash = init_genesis(&provider_factory)?;
+        let a1 = block(&mut rng, 1, genesis_hash)?;
+        let a2 = block(&mut rng, 2, a1.hash())?;
+        let b1 = block(&mut rng, 1, genesis_hash)?;
+        insert(&provider_factory, &[&a1, &a2])?;
+
+        let mut state = CanonicalInMemoryStateWriter::new(
+            provider_factory.chain_info_headers()?,
+            in_memory_state_writer,
+        );
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
+            provider_factory,
+            state.canonical_in_memory_state().clone(),
+        );
+        state.update_chain(NewCanonicalChain::Commit {
+            new: vec![ExecutedBlock {
+                recovered_block: Arc::new(b1.clone()),
+                ..Default::default()
+            }],
+        });
+
+        let head = a2.num_hash();
+        let reorg =
+            ExExNotification::ChainReorged { old: chain(vec![a1, a2]), new: chain(vec![b1]) };
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+        let (notifications_tx, notifications_rx) = mpsc::channel(1);
+        notifications_tx.send(reorg.clone()).await?;
+        drop(notifications_tx);
+
+        let mut notifications = ExExNotificationsWithoutHead::new(
+            head,
+            provider,
+            EthEvmConfig::mainnet(),
+            notifications_rx,
+            wal.handle(),
+        )
+        .with_head(ExExHead { block: head });
+        assert_eq!(notifications.next().await.transpose()?, Some(reorg));
+
+        Ok(())
+    }
+
     /// A reorg whose canonical new chain ends above the ExEx head must be delivered, even though
     /// the ExEx has none of the reverted blocks.
     #[reth_concurrency::test]
@@ -1485,7 +1534,7 @@ mod tests {
 
         let mut notifications = ExExNotificationsWithoutHead::new(
             head,
-            provider,
+            BlockchainProvider::new(provider)?,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
@@ -1519,7 +1568,7 @@ mod tests {
 
         let mut notifications = ExExNotificationsWithoutHead::new(
             head,
-            provider,
+            BlockchainProvider::new(provider)?,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),

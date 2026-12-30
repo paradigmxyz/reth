@@ -15,6 +15,7 @@ use alloy_consensus::{BlockHeader, Sealable};
 use alloy_primitives::{BlockNumber, B256, U256};
 use alloy_rlp::Encodable;
 use eyre::{eyre, Result};
+use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_concurrency::sync::time::Instant;
 use reth_era::era1::types::execution::MAX_BLOCKS_PER_ERA1;
 use reth_fs_util as fs;
@@ -118,6 +119,7 @@ pub trait EraBlockWriter {
     /// `max_blocks_per_file` is the configured per-file ceiling; a writer compares it against its
     /// own format limit to decide whether the filename carries an era-count segment.
     fn write_file<H, B, R>(
+        chain_spec: &impl EthereumHardforks,
         network: &str,
         max_blocks_per_file: u64,
         blocks: &[ExportBlock<H, B, R>],
@@ -165,7 +167,7 @@ type BodyOf<P> = <<P as BlockReader>::Block as Block>::Body;
 pub fn export<W, P>(provider: &P, config: &ExportConfig) -> Result<Vec<PathBuf>>
 where
     W: EraBlockWriter,
-    P: BlockReader,
+    P: BlockReader + ChainSpecProvider<ChainSpec: EthereumHardforks>,
     P::Header: BlockHeader + Sealable + Encodable,
     BodyOf<P>: Encodable,
     P::Receipt: Receipt,
@@ -209,8 +211,13 @@ where
             continue;
         }
 
-        let file_path =
-            W::write_file(&config.network, config.max_blocks_per_file, &blocks, &config.dir)?;
+        let file_path = W::write_file(
+            &provider.chain_spec(),
+            &config.network,
+            config.max_blocks_per_file,
+            &blocks,
+            &config.dir,
+        )?;
 
         info!(target: "era::history::export", "Wrote ERA file: {file_path:?} with {} blocks", blocks.len());
         created_files.push(file_path);

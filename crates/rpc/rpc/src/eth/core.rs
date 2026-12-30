@@ -560,13 +560,13 @@ mod tests {
         error::EthRpcErrorCode,
         simulate::{SimBlock, SimulatePayload},
         state::{AccountOverride, EvmOverrides, StateOverride},
-        AccessListResult, BlockOverrides, Bundle, TransactionRequest,
+        AccessList, AccessListItem, AccessListResult, BlockOverrides, Bundle, TransactionRequest,
     };
     use alloy_rpc_types_mev::{
         BundleItem, EthCallBundle, Inclusion, MevSendBundle, ProtocolVersion, SimBundleOverrides,
     };
     use alloy_rpc_types_trace::{parity::TraceType, tracerequest::TraceCallRequest};
-    use evm2::{evm::CacheDB, AccountInfo};
+    use evm2::{evm::CacheDB, interpreter::opcode::op, AccountInfo};
     use jsonrpsee_types::error::{INTERNAL_ERROR_CODE, INVALID_PARAMS_CODE, SERVER_IS_BUSY_CODE};
     use rand::Rng;
     use reth_chain_state::CanonStateSubscriptions;
@@ -586,9 +586,11 @@ mod tests {
             create_test_provider_factory_with_chain_spec, ExtendedAccount, MockEthProvider,
             NoopProvider,
         },
-        BlockWriter, ExecutionOutcome, PruneCheckpointReader, StageCheckpointReader,
-        StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
+        BlockWriter, ExecutionOutcome, PruneCheckpointReader, PruneCheckpointWriter,
+        StageCheckpointReader, StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment,
+        StaticFileWriter,
     };
+    use reth_prune_types::{PruneCheckpoint, PruneMode, PruneModes, PruneSegment};
     use reth_rpc_api::MevSimApiServer;
     use reth_rpc_convert::{EthTxEnvError, TryIntoTxEnv};
     use reth_rpc_eth_api::{
@@ -2229,9 +2231,17 @@ mod tests {
         }
     }
 
-    // These fixtures touch the same accounts and slots with and without the generated list.
     async fn create_access_list_for_code(
         code: &'static [u8],
+        gas_limit: u64,
+    ) -> Result<AccessListResult, EthApiError> {
+        create_access_list_for_contracts([(Address::repeat_byte(0xaa), code)], gas_limit).await
+    }
+
+    // Calls the first contract, then sends the generated list back and checks that the result stays
+    // the same.
+    async fn create_access_list_for_contracts<const N: usize>(
+        contracts: [(Address, &'static [u8]); N],
         gas_limit: u64,
     ) -> Result<AccessListResult, EthApiError> {
         let provider = MockEthProvider::default()
@@ -2245,15 +2255,16 @@ mod tests {
         );
         let sender = Address::repeat_byte(0x11);
         provider.add_account(sender, ExtendedAccount::new(7, U256::MAX));
-        let contract = Address::repeat_byte(0xaa);
-        let state_override = StateOverride::from_iter([(
-            contract,
-            AccountOverride { code: Some(Bytes::from_static(code)), ..Default::default() },
-        )]);
+        let state_override = StateOverride::from_iter(contracts.map(|(address, code)| {
+            (
+                address,
+                AccountOverride { code: Some(Bytes::from_static(code)), ..Default::default() },
+            )
+        }));
         let api = build_test_eth_api_with_gas_cap(provider, 30_000);
         let mut request = TransactionRequest::default()
             .with_from(sender)
-            .with_to(contract)
+            .with_to(contracts[0].0)
             .with_gas_limit(gas_limit);
         let at = BlockId::latest();
         let result = EthCall::create_access_list_at(
@@ -2309,7 +2320,10 @@ mod tests {
         let err = create_access_list_for_code(code, 24_000).await.unwrap_err();
         assert!(matches!(
             err,
-            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow)
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow {
+                required: 25_300,
+                got: 24_000
+            })
         ));
     }
 
@@ -2326,6 +2340,270 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn create_access_list_reruns_until_stable() {
+        // BALANCE(0x20); if gasleft() > 6400 { SLOAD(1) }. Only the run with 0x20 listed takes
+        // the branch, so the second run finds slot 1 and the third run settles the list.
+        let code = &[
+            op::PUSH1,
+            0x20,
+            op::BALANCE,
+            op::POP,
+            op::GAS,
+            op::PUSH3,
+            0x00,
+            0x19,
+            0x00,
+            op::SWAP1,
+            op::GT,
+            op::PUSH1,
+            0x0f,
+            op::JUMPI,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::STOP,
+        ];
+        let result = create_access_list_for_code(code, 30_000).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![
+                AccessListItem { address: Address::with_last_byte(0x20), storage_keys: vec![] },
+                AccessListItem {
+                    address: Address::repeat_byte(0xaa),
+                    storage_keys: vec![B256::with_last_byte(1)],
+                },
+            ])
+        );
+        assert_eq!(result.gas_used, U256::from(21_000 + 2 * 2_400 + 1_900 + 129));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_drops_slots_a_rerun_skips() {
+        // if gasleft() > 6000 { SLOAD(1) } else if gasleft() > 3500 { SLOAD(2) } else { REVERT }.
+        // The second run skips slot 1 for slot 2, and listing both would reach the revert.
+        let code = &[
+            op::GAS,
+            op::PUSH2,
+            0x17,
+            0x70,
+            op::LT,
+            op::PUSH1,
+            0x15,
+            op::JUMPI,
+            op::GAS,
+            op::PUSH2,
+            0x0d,
+            0xac,
+            op::LT,
+            op::PUSH1,
+            0x1a,
+            op::JUMPI,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::REVERT,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::STOP,
+        ];
+        let result = create_access_list_for_code(code, 30_000).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![AccessListItem {
+                address: Address::repeat_byte(0xaa),
+                storage_keys: vec![B256::with_last_byte(2)],
+            }])
+        );
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 146));
+
+        // The same code behind a call that forwards all gas and reverts if it fails.
+        let nested = Address::with_last_byte(0x20);
+        let caller = &[
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x20,
+            op::GAS,
+            op::CALL,
+            op::PUSH1,
+            0x16,
+            op::JUMPI,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::REVERT,
+            op::JUMPDEST,
+            op::STOP,
+        ];
+        let result = create_access_list_for_contracts(
+            [(Address::repeat_byte(0xaa), caller), (nested, code)],
+            30_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![AccessListItem {
+                address: nested,
+                storage_keys: vec![B256::with_last_byte(2)],
+            }])
+        );
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 120 + 146 + 14));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_keeps_successful_rerun() {
+        // if gasleft() > 8000 { SLOAD(1); SLOAD(2) } else if gasleft() > 3500 { REVERT } else {
+        // SLOAD(3) }. The third run only lists slot 3 and reverts.
+        let reverts: &[u8] = &[
+            op::GAS,
+            op::PUSH2,
+            0x1f,
+            0x40,
+            op::LT,
+            op::PUSH1,
+            0x14,
+            op::JUMPI,
+            op::GAS,
+            op::PUSH2,
+            0x0d,
+            0xac,
+            op::LT,
+            op::PUSH1,
+            0x1c,
+            op::JUMPI,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::REVERT,
+        ];
+        // BALANCE(0x20); if gasleft() > 6400 { SLOAD(1); SLOAD(2); SLOAD(3) }. The third run's
+        // list costs more than the gas limit.
+        let exceeds_gas_limit: &[u8] = &[
+            op::PUSH1,
+            0x20,
+            op::BALANCE,
+            op::POP,
+            op::GAS,
+            op::PUSH2,
+            0x19,
+            0x00,
+            op::LT,
+            op::PUSH1,
+            0x0d,
+            op::JUMPI,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::STOP,
+        ];
+        let contract = Address::repeat_byte(0xaa);
+        for (code, address, slots, gas_used) in [
+            (
+                reverts,
+                contract,
+                vec![B256::with_last_byte(1), B256::with_last_byte(2)],
+                21_000 + 2_400 + 2 * 1_900 + 2_100 + 45,
+            ),
+            (
+                exceeds_gas_limit,
+                Address::with_last_byte(0x20),
+                vec![],
+                21_000 + 2_400 + 100 + 3 * 2_100 + 36,
+            ),
+        ] {
+            let result = create_access_list_for_code(code, 30_000).await.unwrap();
+            assert_eq!(result.error, None);
+            assert_eq!(
+                result.access_list,
+                AccessList(vec![AccessListItem { address, storage_keys: slots }])
+            );
+            assert_eq!(result.gas_used, U256::from(gas_used));
+        }
+
+        // The same code, but the branch reverts. Neither the first run, which had no list, nor the
+        // reverted second run may hide the error.
+        let code = &[
+            op::PUSH1,
+            0x20,
+            op::BALANCE,
+            op::POP,
+            op::GAS,
+            op::PUSH2,
+            0x19,
+            0x00,
+            op::LT,
+            op::PUSH1,
+            0x0d,
+            op::JUMPI,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::REVERT,
+        ];
+        let err = create_access_list_for_code(code, 30_000).await.unwrap_err();
+        assert!(matches!(
+            err,
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow {
+                required: 31_500,
+                got: 30_000
+            })
+        ));
+    }
+
+    #[reth_concurrency::test]
     async fn create_access_list_preserves_gas_cap_on_revert() {
         // Four cold SLOADs followed by REVERT cost 29,418 gas. With the list the intrinsic
         // cost alone is 31,000, above the RPC cap of 30,000 but below the requested 100,000.
@@ -2336,7 +2614,10 @@ mod tests {
         let err = create_access_list_for_code(code, 100_000).await.unwrap_err();
         assert!(matches!(
             err,
-            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow)
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow {
+                required: 31_000,
+                got: 30_000
+            })
         ));
     }
 
@@ -2711,6 +2992,91 @@ mod tests {
             .unwrap()
             .is_some());
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn transaction_receipt_reports_pruned_receipts() {
+        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(Genesis::default()).build());
+        let mut rng = generators::rng();
+        // Receipts pruning keeps v1 receipts in the database.
+        let factory =
+            create_test_provider_factory_with_chain_spec(chain_spec).with_prune_modes(PruneModes {
+                receipts: Some(PruneMode::Before(2)),
+                ..Default::default()
+            });
+        let mut parent = init_genesis_with_settings(&factory, StorageSettings::v1()).unwrap();
+        let blocks = (1..=3)
+            .map(|number| {
+                let block = random_block(
+                    &mut rng,
+                    number,
+                    BlockParams {
+                        parent: Some(parent),
+                        tx_count: Some(3),
+                        ommers_count: Some(0),
+                        ..Default::default()
+                    },
+                );
+                parent = block.hash();
+                block.try_recover().unwrap()
+            })
+            .collect::<Vec<_>>();
+        let receipts = blocks
+            .iter()
+            .map(|block| {
+                let mut cumulative_gas_used = 0;
+                block
+                    .body()
+                    .transactions
+                    .iter()
+                    .map(|tx| {
+                        let mut receipt = random_receipt(&mut rng, tx, Some(2), None);
+                        cumulative_gas_used += receipt.cumulative_gas_used;
+                        receipt.cumulative_gas_used = cumulative_gas_used;
+                        receipt
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let provider_rw = factory.provider_rw().unwrap();
+        provider_rw
+            .append_blocks_with_state(
+                blocks.clone(),
+                &ExecutionOutcome { first_block: 1, receipts, ..Default::default() },
+                Default::default(),
+            )
+            .unwrap();
+        // Prune block 1 (transactions 0 to 2) and stop inside block 2 (transactions 3 to 5).
+        for tx_number in 0..5 {
+            provider_rw.tx_ref().delete::<tables::Receipts>(tx_number, None).unwrap();
+        }
+        provider_rw
+            .save_prune_checkpoint(
+                PruneSegment::Receipts,
+                PruneCheckpoint {
+                    block_number: Some(1),
+                    tx_number: Some(4),
+                    prune_mode: PruneMode::Before(2),
+                },
+            )
+            .unwrap();
+        provider_rw.update_pipeline_stages(3, false).unwrap();
+        provider_rw.commit().unwrap();
+
+        let api = build_test_eth_api(BlockchainProvider::new(factory).unwrap());
+        let receipt = |hash| {
+            <EthApi<_, _> as EthApiServer<_, _, _, _, _, _>>::transaction_receipt(&api, hash)
+        };
+
+        let err = receipt(*blocks[0].body().transactions[0].tx_hash()).await.unwrap_err();
+        assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+        assert_eq!(err.message(), "pruned history unavailable: requested 1, earliest available 3");
+        let err = receipt(*blocks[1].body().transactions[0].tx_hash()).await.unwrap_err();
+        assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+        assert_eq!(err.message(), "pruned history unavailable: requested 2, earliest available 3");
+        assert!(receipt(*blocks[2].body().transactions[0].tx_hash()).await.unwrap().is_some());
+        assert_eq!(receipt(B256::random()).await.unwrap(), None);
     }
 
     #[reth_concurrency::test]

@@ -703,18 +703,38 @@ where
         &self,
         mut input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        let overlay = self.state_trie_overlay(true)?;
+        // Exact trie reverts cost one root for each block above an old parent. The trie at the
+        // database tip gives the same root when the prefix sets cover every reverted key.
+        let overlay = self.state_trie_overlay(false)?;
         if overlay.skipped_for_reused_sparse_trie() {
             return Err(ProviderError::UnsupportedProvider)
         }
-        input.prefix_sets.extend_ref(&overlay.input().prefix_sets);
+        let overlay = overlay.input();
+        // The nodes of an earlier root already account for every key of the overlay.
+        if input.nodes.is_empty() {
+            input.prefix_sets.extend_ref(&overlay.prefix_sets);
+        }
         // Layer cursor factories to avoid copying the accumulated simulation overlay each block.
-        Ok(StateRoot::new(
-            InMemoryTrieCursorFactory::new(self, &input.nodes),
-            HashedPostStateCursorFactory::new(self, &input.state),
-        )
-        .with_prefix_sets(input.prefix_sets.freeze())
-        .root_with_updates()?)
+        reth_trie_db::with_adapter!(self.provider(), |A| {
+            Ok(StateRoot::new(
+                InMemoryTrieCursorFactory::new(
+                    InMemoryTrieCursorFactory::new(
+                        DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
+                        &overlay.nodes,
+                    ),
+                    &input.nodes,
+                ),
+                HashedPostStateCursorFactory::new(
+                    HashedPostStateCursorFactory::new(
+                        DatabaseHashedCursorFactory::new(self.provider().tx()),
+                        &overlay.state,
+                    ),
+                    &input.state,
+                ),
+            )
+            .with_prefix_sets(input.prefix_sets.freeze())
+            .root_with_updates()?)
+        })
     }
 }
 

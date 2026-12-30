@@ -89,6 +89,8 @@ pub struct Era1Reader<R: Read> {
 }
 
 /// An iterator of [`BlockTuple`] streaming from [`E2StoreReader`].
+///
+/// Ends with an error if the file has no block index, its last record, since it is then truncated.
 #[derive(Debug)]
 pub struct BlockTupleIterator<R: Read> {
     reader: E2StoreReader<R>,
@@ -99,6 +101,7 @@ pub struct BlockTupleIterator<R: Read> {
     other_entries: Vec<Entry>,
     accumulator: Option<Accumulator>,
     block_index: Option<BlockIndex>,
+    ended: bool,
 }
 
 impl<R: Read> BlockTupleIterator<R> {
@@ -112,6 +115,7 @@ impl<R: Read> BlockTupleIterator<R> {
             other_entries: Default::default(),
             accumulator: None,
             block_index: None,
+            ended: false,
         }
     }
 }
@@ -128,6 +132,10 @@ impl<R: Read + Seek> BlockTupleIterator<R> {
     fn next_result(&mut self) -> Result<Option<BlockTuple>, E2sError> {
         loop {
             let Some(entry) = self.reader.read_next_entry()? else {
+                // Set before returning so a missing index is surfaced exactly once.
+                if !std::mem::replace(&mut self.ended, true) && self.block_index.is_none() {
+                    return Err(E2sError::Ssz("Era1 file missing block index entry".to_string()));
+                }
                 return Ok(None);
             };
 
@@ -526,5 +534,24 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn test_era1_iter_rejects_truncated_file() {
+        let file = create_test_era1_file(1000, 2, "testnet");
+        let mut buffer = Vec::new();
+        Era1Writer::new(&mut buffer).write_file(&file).unwrap();
+        let index_len = 8 + file.group.block_index.to_entry().data.len();
+
+        // Cut after the version record, and right before the block index.
+        for (len, blocks) in [(8, 0), (buffer.len() - index_len, 2)] {
+            let mut iter = Era1Reader::new(Cursor::new(&buffer[..len])).iter();
+            assert_eq!(iter.by_ref().take(blocks).filter(Result::is_ok).count(), blocks);
+            assert_eq!(
+                iter.next().unwrap().unwrap_err().to_string(),
+                E2sError::Ssz("Era1 file missing block index entry".to_string()).to_string()
+            );
+            assert!(iter.next().is_none());
+        }
     }
 }

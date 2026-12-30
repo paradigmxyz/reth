@@ -473,6 +473,7 @@ fn session_manager_with(
         p2p_max_payload_size,
         rlpx_frame_size_width,
         false,
+        true,
     )
 }
 

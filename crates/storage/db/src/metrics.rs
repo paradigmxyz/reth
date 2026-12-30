@@ -3,7 +3,7 @@ use metrics::Histogram;
 use reth_metrics::{metrics::Counter, Metrics};
 use rustc_hash::FxHashMap;
 use std::{array, sync::Arc, time::Duration};
-use strum::{EnumCount, EnumIter, IntoEnumIterator};
+use strum::{EnumCount, EnumIter, IntoEnumIterator, VariantArray};
 
 #[cfg(not(all(feature = "fuzz", dst)))]
 pub(crate) use reth_primitives_traits::FastInstant as Instant;
@@ -51,7 +51,7 @@ impl DatabaseEnvMetrics {
         array::from_fn(|table_index| {
             let table_name = Tables::ALL[table_index].name();
             let metrics = array::from_fn(|index| {
-                let operation = Operation::from_index(index);
+                let operation = Operation::VARIANTS[index];
                 OperationMetrics::new_with_labels(&[
                     (Labels::Table.as_str(), table_name),
                     (Labels::Operation.as_str(), operation.as_str()),
@@ -204,7 +204,7 @@ impl TransactionOutcome {
 }
 
 /// Types of operations conducted on the database: get, put, delete, and various cursor operations.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, EnumCount, EnumIter)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, EnumCount, VariantArray)]
 pub(crate) enum Operation {
     /// Database get operation.
     Get,
@@ -231,35 +231,7 @@ pub(crate) enum Operation {
 impl Operation {
     /// Returns the index of the operation in the cached per-table operation array.
     pub(crate) const fn index(&self) -> usize {
-        match self {
-            Self::Get => 0,
-            Self::PutUpsert => 1,
-            Self::PutAppend => 2,
-            Self::Delete => 3,
-            Self::CursorUpsert => 4,
-            Self::CursorInsert => 5,
-            Self::CursorAppend => 6,
-            Self::CursorAppendDup => 7,
-            Self::CursorDeleteCurrent => 8,
-            Self::CursorDeleteCurrentDuplicates => 9,
-        }
-    }
-
-    /// Returns the operation for the given index in the cached per-table operation array.
-    const fn from_index(index: usize) -> Self {
-        match index {
-            0 => Self::Get,
-            1 => Self::PutUpsert,
-            2 => Self::PutAppend,
-            3 => Self::Delete,
-            4 => Self::CursorUpsert,
-            5 => Self::CursorInsert,
-            6 => Self::CursorAppend,
-            7 => Self::CursorAppendDup,
-            8 => Self::CursorDeleteCurrent,
-            9 => Self::CursorDeleteCurrentDuplicates,
-            _ => panic!("invalid operation index"),
-        }
+        *self as usize
     }
 
     /// Returns the operation as a string.

@@ -1,5 +1,5 @@
 use crate::BlockHashReader;
-use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumberOrTag};
+use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::{BlockNumber, B256};
 use reth_chainspec::ChainInfo;
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
@@ -43,6 +43,14 @@ pub trait BlockNumReader: BlockHashReader + Send {
             BlockHashOrNumber::Hash(hash) => Ok(Some(hash)),
             BlockHashOrNumber::Number(num) => self.block_hash(num),
         }
+    }
+
+    /// Returns `true` if the block is on the canonical chain.
+    ///
+    /// Unlike a lookup by hash, this rejects reorged-out blocks that are still on disk.
+    fn is_canonical(&self, block: BlockNumHash) -> ProviderResult<bool> {
+        Ok(block.number <= self.best_block_number()? &&
+            self.block_hash(block.number)? == Some(block.hash))
     }
 }
 

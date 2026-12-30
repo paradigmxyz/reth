@@ -1047,6 +1047,9 @@ impl SegmentedDownload {
 
     /// Downloads one queued piece with per-piece retry/backoff.
     ///
+    /// A retry requests only the bytes that earlier attempts did not write. A requeued piece starts
+    /// over.
+    ///
     /// Each attempt acquires a permit from the shared request limit so whole-file and
     /// piece downloads use the same fixed number of HTTP request slots. Stops between attempts,
     /// and during backoff, once the download is cancelled or the archive reader aborts.
@@ -1059,6 +1062,7 @@ impl SegmentedDownload {
     ) -> std::result::Result<(), PieceAttemptFailure> {
         let SegmentedWorkerContext { url, shared, request_limiter, cancel_token, session, .. } =
             context;
+        let mut offset = piece.start;
         for attempt in 1..=SEGMENT_RETRY_ATTEMPTS {
             if let Some(error) = context.stop_error() {
                 return Err(PieceAttemptFailure::Terminal(error))
@@ -1072,6 +1076,7 @@ impl SegmentedDownload {
                 url,
                 file,
                 piece,
+                &mut offset,
                 shared,
                 piece_progress_bytes,
                 cancel_token,
@@ -1091,12 +1096,17 @@ impl SegmentedDownload {
         )))
     }
 
-    /// Downloads one queued piece once.
+    /// Downloads the rest of one queued piece once.
+    ///
+    /// `offset` is the archive offset of the first missing byte. It advances past every byte
+    /// written to `file`, also when the attempt fails.
+    #[expect(clippy::too_many_arguments)]
     fn download_piece_once(
         client: &BlockingClient,
         url: &str,
         file: &std::fs::File,
         piece: DownloadPiece,
+        offset: &mut u64,
         shared: Option<&Arc<SharedProgress>>,
         piece_progress_bytes: &AtomicU64,
         cancel_token: &CancellationToken,
@@ -1105,18 +1115,18 @@ impl SegmentedDownload {
 
         let response = match client
             .get(url)
-            .header(RANGE, format!("bytes={}-{}", piece.start, piece.end))
+            .header(RANGE, format!("bytes={}-{}", *offset, piece.end))
             .send()
         {
             Ok(response) if response.status() == StatusCode::PARTIAL_CONTENT => {
-                // Bytes of another range written at `piece.start` would corrupt the archive.
+                // Bytes of another range written at `offset` would corrupt the archive.
                 if content_range(response.headers()).map(|range| (range.start, range.end)) !=
-                    Some((piece.start, piece.end))
+                    Some((*offset, piece.end))
                 {
                     return Err(PieceAttemptFailure::Terminal(eyre::eyre!(
-                        "Server returned Content-Range {:?} for piece {}-{}",
+                        "Server returned Content-Range {:?} for range {}-{}",
                         response.headers().get(CONTENT_RANGE),
-                        piece.start,
+                        *offset,
                         piece.end
                     )))
                 }
@@ -1149,23 +1159,21 @@ impl SegmentedDownload {
 
         let mut buf = vec![0u8; SEGMENTED_DOWNLOAD_WRITE_BUFFER_SIZE];
         let mut filled = 0;
-        let mut reader = response.take(expected_len);
-        // File offset of `buf[0]`.
-        let mut offset = piece.start;
+        let mut reader = response.take(piece.end - *offset + 1);
 
-        loop {
+        let read_error = loop {
             if cancel_token.is_cancelled() {
                 return Err(PieceAttemptFailure::Terminal(eyre::eyre!("Download cancelled")));
             }
 
             match reader.read(&mut buf[filled..]) {
-                Ok(0) => break,
+                Ok(0) => break None,
                 Ok(n) => {
                     filled += n;
                     if filled == buf.len() {
-                        file.write_all_at(&buf, offset)
+                        file.write_all_at(&buf, *offset)
                             .map_err(|error| PieceAttemptFailure::Terminal(error.into()))?;
-                        offset += filled as u64;
+                        *offset += filled as u64;
                         filled = 0;
                     }
                     if let Some(progress) = shared {
@@ -1173,19 +1181,21 @@ impl SegmentedDownload {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    return Err(PieceAttemptFailure::Retryable {
-                        throttled: error.kind() == io::ErrorKind::TimedOut,
-                        error: error.into(),
-                    });
-                }
+                Err(error) => break Some(error),
             }
-        }
-        file.write_all_at(&buf[..filled], offset)
+        };
+        file.write_all_at(&buf[..filled], *offset)
             .map_err(|error| PieceAttemptFailure::Terminal(error.into()))?;
-        offset += filled as u64;
+        *offset += filled as u64;
 
-        let downloaded_len = offset - piece.start;
+        if let Some(error) = read_error {
+            return Err(PieceAttemptFailure::Retryable {
+                throttled: error.kind() == io::ErrorKind::TimedOut,
+                error: error.into(),
+            });
+        }
+
+        let downloaded_len = *offset - piece.start;
         if downloaded_len == expected_len {
             if let Some(progress) = shared {
                 progress.add_active_download_bytes(expected_len);
@@ -1414,6 +1424,7 @@ pub(super) mod tests {
     use std::{
         io::{BufRead, Write},
         net::TcpListener,
+        sync::mpsc,
     };
 
     #[test]
@@ -1847,9 +1858,27 @@ pub(super) mod tests {
             format!("{error:#}"),
             format!(
                 "Parallel download failed: Server returned Content-Range \
-                 Some(\"bytes 0-65535/{total}\") for piece 65536-131071"
+                 Some(\"bytes 0-65535/{total}\") for range 65536-131071"
             )
         );
+    }
+
+    #[test]
+    fn segmented_download_resumes_piece_from_received_bytes() {
+        // The first response closes the connection after four of the ten promised bytes.
+        let (url, ranges) = spawn_recording_response_server(vec![
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\n\
+              Content-Length: 10\r\nConnection: close\r\n\r\n0123",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-9/10\r\n\
+              Content-Length: 6\r\nConnection: close\r\n\r\n456789",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let session = test_session().with_retry_backoff(Some(Duration::ZERO));
+
+        let downloaded = test_segmented_download(&url, dir.path(), 10, session).run(None).unwrap();
+
+        assert_eq!(std::fs::read(downloaded.path).unwrap(), b"0123456789");
+        assert_eq!(ranges.try_iter().collect::<Vec<_>>(), ["bytes=0-9", "bytes=4-9"]);
     }
 
     #[test]
@@ -2011,6 +2040,14 @@ pub(super) mod tests {
     /// Answers successive HTTP requests on localhost with `responses` in order, repeating the last
     /// one for any later request, and returns the URL.
     pub(crate) fn spawn_response_server(responses: Vec<&'static [u8]>) -> String {
+        spawn_recording_response_server(responses).0
+    }
+
+    /// Like [`spawn_response_server`], but also returns the `Range` values of the requests.
+    fn spawn_recording_response_server(
+        responses: Vec<&'static [u8]>,
+    ) -> (String, mpsc::Receiver<String>) {
+        let (ranges_tx, ranges_rx) = mpsc::channel();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/archive.tar.zst", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -2024,10 +2061,14 @@ pub(super) mod tests {
                     if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
                         break
                     }
+                    if let Some(range) = line.to_ascii_lowercase().strip_prefix("range: ") {
+                        // Most callers drop the receiver.
+                        let _ = ranges_tx.send(range.trim().to_string());
+                    }
                 }
                 stream.write_all(response).unwrap();
             }
         });
-        url
+        (url, ranges_rx)
     }
 }
