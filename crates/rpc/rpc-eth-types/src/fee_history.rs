@@ -74,8 +74,9 @@ where
             .collect()
     }
 
-    /// Insert block data into the cache.
-    async fn insert_blocks<'a, I, B, R, C>(&self, blocks: I, chain_spec: &C)
+    /// Insert block data into the cache. Backfills only fill missing heights; canonical
+    /// notifications replace existing entries after a reorg.
+    async fn insert_blocks<'a, I, B, R, C>(&self, blocks: I, chain_spec: &C, only_missing: bool)
     where
         B: Block<Header = H> + 'a,
         R: TxReceipt + 'a,
@@ -87,18 +88,27 @@ where
         let percentiles = self.predefined_percentiles();
         // Insert all new blocks and calculate approximated rewards
         for (block, receipts) in blocks {
-            let mut fee_history_entry = FeeHistoryEntry::<H>::new(
-                block,
-                chain_spec.blob_params_at_timestamp(block.header().timestamp()),
-            );
-            fee_history_entry.rewards = calculate_reward_percentiles_for_block(
-                &percentiles,
-                fee_history_entry.header.base_fee_per_gas().unwrap_or_default(),
-                block.body().transactions(),
-                receipts,
-            )
-            .unwrap_or_default();
-            entries.insert(block.number(), Arc::new(fee_history_entry));
+            let entry = || {
+                let mut fee_history_entry = FeeHistoryEntry::<H>::new(
+                    block,
+                    chain_spec.blob_params_at_timestamp(block.header().timestamp()),
+                );
+                fee_history_entry.rewards = calculate_reward_percentiles_for_block(
+                    &percentiles,
+                    fee_history_entry.header.base_fee_per_gas().unwrap_or_default(),
+                    block.body().transactions(),
+                    receipts,
+                )
+                .unwrap_or_default();
+                Arc::new(fee_history_entry)
+            };
+
+            // A reorg notification may have filled the height while the backfill was pending.
+            if only_missing {
+                entries.entry(block.number()).or_insert_with(entry);
+            } else {
+                entries.insert(block.number(), entry());
+            }
         }
 
         // enforce bounds by popping the oldest entries
@@ -250,7 +260,7 @@ pub async fn fee_history_cache_new_blocks_task<St, Provider, N>(
                 if let Ok(res) = res {
                     let res = res.as_ref()
                         .map(|(b, r)| (b.sealed_block(), r.as_slice()));
-                    fee_history_cache.insert_blocks(res, &chain_spec).await;
+                    fee_history_cache.insert_blocks(res, &chain_spec, true).await;
                 }
             }
             event = events.next() =>  {
@@ -265,7 +275,7 @@ pub async fn fee_history_cache_new_blocks_task<St, Provider, N>(
                     .map(|(block, receipts)| {
                         (block.sealed_block(), receipts.as_slice())
                     });
-                fee_history_cache.insert_blocks(blocks_and_receipts, &chain_spec).await;
+                fee_history_cache.insert_blocks(blocks_and_receipts, &chain_spec, false).await;
 
                 // keep track of missing blocks
                 missing_blocks = fee_history_cache.missing_consecutive_blocks().await;
@@ -446,5 +456,38 @@ mod tests {
 
     fn receipt(cumulative_gas_used: u64) -> Receipt {
         Receipt { tx_type: TxType::Eip1559, success: true, cumulative_gas_used, logs: Vec::new() }
+    }
+
+    #[reth_concurrency::test]
+    async fn backfill_does_not_replace_canonical_block_after_reorg() {
+        let cache = FeeHistoryCache::<Header>::new(FeeHistoryCacheConfig::default());
+        let chain_spec = reth_chainspec::ChainSpecBuilder::mainnet().build();
+        let old_block = fee_history_block(10);
+        let new_block = fee_history_block(20);
+        let receipts: &[Receipt] = &[];
+
+        // A backfill may finish before or after a notification for the same height.
+        cache.insert_blocks([(&old_block, receipts)], &chain_spec, true).await;
+        assert_eq!(cache.get_history(2, 2).await.unwrap()[0].header.base_fee_per_gas, Some(10));
+
+        cache.insert_blocks([(&new_block, receipts)], &chain_spec, false).await;
+        assert_eq!(cache.get_history(2, 2).await.unwrap()[0].header.base_fee_per_gas, Some(20));
+
+        cache.insert_blocks([(&old_block, receipts)], &chain_spec, true).await;
+        assert_eq!(cache.get_history(2, 2).await.unwrap()[0].header.base_fee_per_gas, Some(20));
+    }
+
+    fn fee_history_block(
+        base_fee_per_gas: u64,
+    ) -> SealedBlock<alloy_consensus::Block<TransactionSigned>> {
+        SealedBlock::seal_slow(alloy_consensus::Block {
+            header: Header {
+                number: 2,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(base_fee_per_gas),
+                ..Default::default()
+            },
+            body: Default::default(),
+        })
     }
 }
