@@ -31,6 +31,11 @@ pub trait StateRootProvider {
     /// provider. The prefix sets identify only changes since those nodes were calculated.
     /// Layer the returned updates over the supplied nodes before computing the next root.
     ///
+    /// The returned updates are relative to the trie that the provider layers the nodes over. For
+    /// a parent below the database tip, this can be the trie at the database tip instead of the
+    /// trie of the parent. Use them only as the nodes of a later call on the same provider, which
+    /// must not get nodes from another source.
+    ///
     /// The default implementation recomputes the root from the complete overlay. Providers that
     /// support cached nodes should override this to avoid revisiting unchanged paths.
     fn state_root_from_nodes_with_updates(
