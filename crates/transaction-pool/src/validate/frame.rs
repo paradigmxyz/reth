@@ -103,7 +103,6 @@ where
         target: "reth::eip8141::pool",
         ?tx_hash,
         prefix_end = prefix.prefix_end,
-        deploy_index = ?prefix.deploy_index,
         expiry_index = ?prefix.expiry_index,
         declared_execution_gas = prefix.declared_execution_gas,
         declared_state_gas = prefix.state_gas,

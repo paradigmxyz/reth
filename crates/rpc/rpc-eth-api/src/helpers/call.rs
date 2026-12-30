@@ -371,7 +371,8 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 FrameSimulationPrefixShape::from_validation_prefix(
                     policy.prefix_end,
                     frame.frames.iter().take_while(|frame| frame.mode.is_proof()).count(),
-                    policy.deploy_index,
+                    // The public mempool admits no deploy frame.
+                    None,
                     policy.expiry_index,
                 )
                 .ok_or_else(|| {
