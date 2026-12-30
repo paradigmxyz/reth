@@ -4,9 +4,7 @@ use crate::EthApiError;
 use alloy_consensus::{ReceiptEnvelope, Transaction};
 use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{Address, TxKind, U256};
-use alloy_rpc_types_eth::{
-    Log, Transaction as RpcTransaction, TransactionInfo, TransactionReceipt,
-};
+use alloy_rpc_types_eth::{Log, TransactionReceipt};
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_primitives::Receipt;
 use reth_evm::execute::frame_transaction_gas_price;
@@ -123,11 +121,9 @@ impl<ChainSpec> EthReceiptConverter<ChainSpec> {
     }
 }
 
-impl<N, ChainSpec, Builder, Rpc, T> ReceiptConverter<N, RpcTransaction<T>>
-    for EthReceiptConverter<ChainSpec, Builder>
+impl<N, ChainSpec, Builder, Rpc> ReceiptConverter<N> for EthReceiptConverter<ChainSpec, Builder>
 where
     N: NodePrimitives,
-    T: Transaction,
     ChainSpec: EthChainSpec + 'static,
     Builder: Fn(N::Receipt, usize, TransactionMeta) -> Rpc + 'static,
 {
@@ -135,42 +131,8 @@ where
     type RpcLog = Log;
     type Error = EthApiError;
 
-    fn apply_blob_charge(
-        &self,
-        tx: &mut RpcTransaction<T>,
-        info: &TransactionInfo,
-        excess_blob_gas: u64,
-    ) {
-        if tx.inner.frame_transaction().is_some() &&
-            let Some(timestamp) = info.block_timestamp &&
-            let Some(params) = self.chain_spec.blob_params_at_timestamp(timestamp)
-        {
-            <Self as ReceiptConverter<N, RpcTransaction<T>>>::apply_blob_base_fee(
-                self,
-                tx,
-                info,
-                U256::from(params.calc_blob_fee(excess_blob_gas)),
-            );
-        }
-    }
-
-    fn apply_blob_base_fee(
-        &self,
-        tx: &mut RpcTransaction<T>,
-        info: &TransactionInfo,
-        blob_base_fee: U256,
-    ) {
-        // Alloy's gas price estimate cannot account for the blob charge in a shared fee budget.
-        if let Some(frame) = tx.inner.frame_transaction() &&
-            let Some(blob_gas) = frame.blob_gas_used().filter(|gas| *gas > 0) &&
-            let Some(base_fee) = info.base_fee
-        {
-            tx.effective_gas_price = Some(frame_transaction_gas_price(
-                frame,
-                base_fee,
-                U256::from(blob_gas) * blob_base_fee,
-            ));
-        }
+    fn blob_gas_price(&self, timestamp: u64, excess_blob_gas: u64) -> Option<u128> {
+        Some(self.chain_spec.blob_params_at_timestamp(timestamp)?.calc_blob_fee(excess_blob_gas))
     }
 
     fn convert_log(
@@ -211,6 +173,7 @@ mod tests {
         },
     };
     use alloy_primitives::{bytes, Sealable, Signature, B256};
+    use reth_chainspec::MAINNET;
     use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
     use reth_primitives_traits::Recovered;
 
@@ -332,6 +295,7 @@ mod tests {
 
     #[test]
     fn ordinary_receipt_effective_gas_prices_are_unchanged() {
+        let converter = EthReceiptConverter::new(MAINNET.clone());
         for (tx, expected) in [
             (
                 TransactionSigned::Legacy(
@@ -353,19 +317,16 @@ mod tests {
                 9,
             ),
         ] {
-            let converter = EthReceiptConverter::new(Arc::new(()));
-            let rpc = build_receipt::<EthPrimitives, _>(
-                ConvertReceiptInput {
+            let receipts = converter
+                .convert_receipts(vec![ConvertReceiptInput::<EthPrimitives> {
                     receipt: Receipt::standard(tx.tx_type(), true, 21_000, vec![]),
                     tx: Recovered::new_unchecked(&tx, Address::repeat_byte(1)),
                     gas_used: 21_000,
                     next_log_index: 0,
                     meta: TransactionMeta { base_fee: Some(7), ..Default::default() },
-                },
-                None,
-                &converter.build_rpc_receipt,
-            );
-            assert_eq!(rpc.effective_gas_price, U256::from(expected));
+                }])
+                .unwrap();
+            assert_eq!(receipts[0].effective_gas_price, U256::from(expected));
         }
     }
 

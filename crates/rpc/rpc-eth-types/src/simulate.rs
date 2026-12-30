@@ -15,7 +15,7 @@ use alloy_primitives::{keccak256, map::AddressMap, Address, Bytes, TxKind, B256,
 use alloy_rpc_types_eth::{
     simulate::{FrameCallResult, SimBlock, SimCallResult, SimulateError, SimulatedBlock},
     state::StateOverride,
-    BlockId, BlockOverrides, BlockTransactionsKind,
+    BlockId, BlockOverrides, BlockTransactions, BlockTransactionsKind, Transaction,
 };
 use evm2::{
     ethereum::eip8141::FrameGas, interpreter::InstrStop, precompiles::MovePrecompileError,
@@ -38,7 +38,7 @@ use reth_storage_api::{
 };
 use reth_tasks::cancel::is_cancelled;
 use reth_trie_common::{updates::TrieUpdates, HashedPostState, KeccakKeyHasher, TrieInputSorted};
-use std::{mem, sync::Arc};
+use std::{any::Any, mem, sync::Arc};
 
 pub use alloy_rpc_types_eth::simulate::{
     FrameSimulationFrameResult, FrameSimulationPrefixShape, FrameSimulationResult,
@@ -658,13 +658,11 @@ where
 }
 
 /// Handles outputs of the calls execution and builds a [`SimulatedBlock`].
-/// `blob_base_fee` must be the fee used during execution, after simulation overrides.
 pub fn build_simulated_block<Err, T, EvmTypes>(
     block: RecoveredBlock<BlockTy<T::Primitives>>,
     results: Vec<TxResult<EvmTypes>>,
     txs_kind: BlockTransactionsKind,
     converter: &T,
-    blob_base_fee: U256,
 ) -> Result<SimulatedBlock<RpcBlock<T::Network>>, Err>
 where
     Err: std::error::Error
@@ -676,6 +674,7 @@ where
     EvmTypes: evm2::EvmTypes,
 {
     let mut calls: Vec<SimCallResult> = Vec::with_capacity(results.len());
+    let mut frame_prices = Vec::new();
 
     let mut log_index = 0;
     for (index, (mut result, tx)) in
@@ -684,6 +683,10 @@ where
         let gas_used = result.tx_gas_used();
         let max_used_gas = Some(result.total_gas_spent.max(result.floor_gas));
         let call = if let Some(frame) = result.frame.take() {
+            // Simulation can zero or override the blob base fee independently of the header.
+            if txs_kind.is_full() {
+                frame_prices.push((index, frame.gas_price));
+            }
             frame_call_result::<Err>(
                 gas_used,
                 result.total_gas_spent.max(result.floor_gas),
@@ -767,11 +770,20 @@ where
         calls.push(call);
     }
 
-    let block = block.into_rpc_block(
+    let mut block = block.into_rpc_block(
         txs_kind,
-        |tx, tx_info| converter.fill_with_blob_base_fee(tx, tx_info, blob_base_fee),
+        |tx, tx_info| converter.fill(tx, tx_info),
         |header, block_size| converter.convert_header(header, Some(block_size)),
     )?;
+    if let BlockTransactions::Full(txs) = &mut block.transactions {
+        for (index, price) in frame_prices {
+            if let Some(tx) = txs.get_mut(index) &&
+                let Some(tx) = (tx as &mut dyn Any).downcast_mut::<Transaction>()
+            {
+                tx.effective_gas_price = Some(price);
+            }
+        }
+    }
     Ok(SimulatedBlock { inner: block, calls })
 }
 
