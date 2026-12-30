@@ -437,7 +437,20 @@ mod tests {
 
     #[test]
     fn rejects_environment_reads_and_requires_immediate_staticcall_after_gas() {
-        for opcode in [0x31, 0x3a, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x47, 0x48, 0x4a, 0x4b] {
+        for opcode in [
+            op::BALANCE,
+            op::GASPRICE,
+            op::BLOCKHASH,
+            op::COINBASE,
+            op::TIMESTAMP,
+            op::NUMBER,
+            op::DIFFICULTY,
+            op::GASLIMIT,
+            op::SELFBALANCE,
+            op::BASEFEE,
+            op::BLOBBASEFEE,
+            op::SLOTNUM,
+        ] {
             let mut inspector = FrameValidationInspector::new(Address::ZERO, policy());
             let message = Message::<BaseEvmTypes> {
                 code: Bytecode::new_legacy(Bytes::from(vec![opcode])),
@@ -461,7 +474,7 @@ mod tests {
         ] {
             let mut inspector = FrameValidationInspector::new(Address::ZERO, policy());
             let message = Message::<BaseEvmTypes> {
-                code: Bytecode::new_legacy(Bytes::from(vec![0x5a, next])),
+                code: Bytecode::new_legacy(Bytes::from(vec![op::GAS, next])),
                 ..Default::default()
             };
             let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
