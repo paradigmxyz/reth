@@ -4,6 +4,7 @@ set -eo pipefail
 # List of tar files to load
 IMAGES=(
     "/tmp/hiveproxy.tar"
+    "/tmp/eels_rlp.tar"
     "/tmp/devp2p.tar"
     "/tmp/engine.tar"
     "/tmp/rpc_compat.tar"
