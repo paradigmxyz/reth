@@ -12,6 +12,9 @@ use std::{
 use tracing::info;
 use url::Url;
 
+/// Connect and read timeout for snapshot metadata requests.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// An entry from the snapshot discovery API listing.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,8 +107,7 @@ where
 /// The read timer starts when the request is sent and does not restart before the response
 /// headers arrive, so it also covers connecting and redirects.
 pub(super) fn metadata_client() -> reqwest::Result<Client> {
-    const TIMEOUT: Duration = Duration::from_secs(60);
-    Client::builder().connect_timeout(TIMEOUT).read_timeout(TIMEOUT).build()
+    Client::builder().connect_timeout(METADATA_TIMEOUT).read_timeout(METADATA_TIMEOUT).build()
 }
 
 /// Fetches the full snapshot listing from the snapshots API, filtered by chain ID.
