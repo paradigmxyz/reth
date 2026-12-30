@@ -2,7 +2,7 @@
 
 use super::constants::MAX_VERIFY_GAS;
 use alloy_consensus::TxEip8141;
-use alloy_eips::eip8141::{Frame, FrameMode, MAX_VERIFY_STATE_GAS};
+use alloy_eips::eip8141::{is_protocol_verifier, Frame, FrameMode, MAX_VERIFY_STATE_GAS};
 use alloy_primitives::Address;
 
 /// The structurally recognized public-mempool validation prefix.
@@ -35,6 +35,12 @@ impl FrameValidationPolicy {
         let max_verify_gas = max_verify_gas.min(MAX_VERIFY_GAS);
         let mut start = alloy_eips::eip8141::validate_proof_prefix(&tx.frames)
             .map_err(|_| "invalid proof frame prefix")?;
+        if !tx.frames[..start]
+            .iter()
+            .all(|frame| frame.target_address().is_some_and(is_protocol_verifier))
+        {
+            return Err("proof frame must target a protocol verifier");
+        }
         let expiry_index = if tx.frames.get(start).is_some_and(Frame::is_expiry_verifier) {
             let frame = &tx.frames[start];
             if !frame.has_valid_expiry_verifier_fields() {
@@ -85,7 +91,10 @@ fn is_sender_verify(frame: &Frame, sender: Address) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_eips::eip8141::{FrameAddress, FrameLimits, EXPIRY_DATA_LENGTH, EXPIRY_VERIFIER};
+    use alloy_eips::eip8141::{
+        FrameAddress, FrameLimits, EXPIRY_DATA_LENGTH, EXPIRY_VERIFIER, LEANSPHINCS_VERIFIER,
+        SECP256K1_VERIFIER,
+    };
     use alloy_primitives::{Bytes, U256};
 
     fn frame(mode: FrameMode, flags: u8, target: FrameAddress) -> Frame {
@@ -144,6 +153,21 @@ mod tests {
         ];
         for (frames, expected) in cases {
             assert_eq!(FrameValidationPolicy::new(&tx(frames)).map(|p| p.prefix_end), expected);
+        }
+    }
+
+    #[test]
+    fn proof_frames_must_target_protocol_verifiers() {
+        for (target, expected) in [
+            (SECP256K1_VERIFIER, Ok(2)),
+            (LEANSPHINCS_VERIFIER, Ok(2)),
+            (Address::repeat_byte(0x22), Err("proof frame must target a protocol verifier")),
+        ] {
+            let mut proof = frame(FrameMode::Proof, 0, target.into());
+            proof.limits.state = 0;
+            proof.data = Bytes::from([&[32, 32][..], &[1; 64]].concat());
+            let t = tx(vec![proof, frame(FrameMode::Verify, 3, sender())]);
+            assert_eq!(FrameValidationPolicy::new(&t).map(|p| p.prefix_end), expected);
         }
     }
 
