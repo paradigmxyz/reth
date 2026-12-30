@@ -467,11 +467,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send {
         async move {
             let mut at = block_number.unwrap_or_default();
-            let request = if request.as_ref().frames.as_ref().is_some_and(|frames| {
-                frames
-                    .iter()
-                    .any(|frame| frame.execution_gas.is_none() || frame.state_gas.is_none())
-            }) {
+            let request = if needs_frame_gas_estimation(request.as_ref()) {
                 if !at.is_pending() {
                     (_, at) = self.evm_env_at(at).await?;
                 }
@@ -656,6 +652,19 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
         async move {
             let block_id = block_number.unwrap_or_default();
             let (evm_env, at) = self.evm_env_at(block_id).await?;
+            let request = if needs_frame_gas_estimation(request.as_ref()) {
+                // Pin historical requests to the resolved hash. A derived pending block uses
+                // its parent's state hash but must be estimated in the pending environment.
+                let estimate_at = if block_id.is_pending() { block_id } else { at };
+                self.fill_frame_gas_at(
+                    request,
+                    estimate_at,
+                    EvmOverrides::state(state_override.clone()),
+                )
+                .await?
+            } else {
+                request
+            };
 
             self.create_access_list_with(evm_env, at, request, state_override).await
         }
@@ -1298,6 +1307,14 @@ pub trait Call:
 
         Ok((evm_env, tx_env))
     }
+}
+
+pub(super) fn needs_frame_gas_estimation(
+    request: &alloy_rpc_types_eth::TransactionRequest,
+) -> bool {
+    request.frames.as_ref().is_some_and(|frames| {
+        frames.iter().any(|frame| frame.execution_gas.is_none() || frame.state_gas.is_none())
+    })
 }
 
 pub(super) fn request_gas_price(
