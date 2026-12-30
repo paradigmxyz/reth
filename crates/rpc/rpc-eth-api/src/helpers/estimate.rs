@@ -1,6 +1,9 @@
 //! Estimate gas needed implementation
 
-use super::{call::request_gas_price, Call, LoadPendingBlock};
+use super::{
+    call::{needs_frame_gas_estimation, request_gas_price},
+    Call, LoadPendingBlock,
+};
 use crate::{AsEthApiError, FromEthApiError, FromEvmError, IntoEthApiError};
 use alloy_consensus::{Transaction, TxEip8141};
 use alloy_eips::eip8141::{FrameLimits, FrameReceipt, FrameStatus, MAX_FRAME_FEE};
@@ -620,11 +623,7 @@ pub trait EstimateCall: Call {
         Self: LoadPendingBlock,
     {
         async move {
-            let request = if request.as_ref().frames.as_ref().is_some_and(|frames| {
-                frames
-                    .iter()
-                    .any(|frame| frame.execution_gas.is_none() || frame.state_gas.is_none())
-            }) {
+            let request = if needs_frame_gas_estimation(request.as_ref()) {
                 self.fill_frame_gas_at(request, at, overrides.clone()).await?
             } else {
                 request
