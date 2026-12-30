@@ -654,12 +654,12 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
             let (evm_env, at) = self.evm_env_at(block_id).await?;
             let derived_pending = block_id.is_pending() && !at.is_pending();
             let request = if needs_frame_gas_estimation(request.as_ref()) {
-                // Pin historical requests to the resolved hash. A derived pending block uses
-                // its parent's state hash but must be estimated in the pending environment.
-                let estimate_at = if block_id.is_pending() { block_id } else { at };
-                self.fill_frame_gas_at(
+                // Resolving pending again can change PREVRANDAO even on the same parent.
+                self.fill_frame_gas_with(
                     request,
-                    estimate_at,
+                    evm_env.clone(),
+                    at,
+                    derived_pending,
                     EvmOverrides::state(state_override.clone()),
                 )
                 .await?
@@ -675,11 +675,11 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     /// Creates [`AccessListResult`] for the [`RpcTxReq`] at the given
     /// [`BlockId`].
     ///
-    /// When `derived_pending` is true, `at` identifies the derived block's parent state.
-    /// Apply its pre-execution changes before state overrides.
+    /// For derived pending frame calls, `at` identifies the parent state. Apply the next block's
+    /// system calls before state overrides, as in frame gas estimation.
     ///
-    /// Waits for a blocking IO permit, which the blocking task holds until both executions are
-    /// done, even if the returned future is dropped.
+    /// The blocking task holds its IO permit until execution finishes, even if the future is
+    /// dropped.
     fn create_access_list_with(
         &self,
         evm_env: EvmEnvFor<Self::Evm>,
@@ -700,7 +700,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
             self.spawn_with_state_at_block(at, move |this, mut db| {
                 let _permit = permit;
                 let initial = request.as_ref().access_list().cloned().unwrap_or_default();
-                if derived_pending {
+                if derived_pending && request.as_ref().minimal_tx_type().is_eip8141() {
                     this.apply_pending_block_state_changes(&mut db, &evm_env, at)?;
                 }
                 let tx_gas_limit_cap = evm_env.version().tx_gas_limit_cap;
@@ -729,25 +729,15 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     .transact_with_inspector(&tx_env, inspector)
                     .map_err(Self::Error::from_evm_err)?;
                 let access_list = inspector.into_access_list();
-                let gas_used = result.result.tx_gas_used();
-                if let Err(err) =
-                    Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result.result)
-                {
-                    return Ok(AccessListResult {
-                        access_list,
-                        gas_used: U256::from(gas_used),
-                        error: Some(err.to_string()),
-                    });
+                let mut result = result.result;
+                // EIP-8141 has no access list field, so replay would execute the same transaction.
+                if result.frame.is_none() && result.status {
+                    if is_cancelled() {
+                        return Err(EthApiError::InternalEthError.into())
+                    }
+                    tx_env.inner_mut().set_access_list(access_list.clone());
+                    result = evm.transact_result(&tx_env).map_err(Self::Error::from_evm_err)?;
                 }
-
-                if is_cancelled() {
-                    return Err(EthApiError::InternalEthError.into())
-                }
-
-                tx_env.inner_mut().set_access_list(access_list.clone());
-
-                // Transact again to get the exact gas used with the returned access list.
-                let result = evm.transact_result(&tx_env).map_err(Self::Error::from_evm_err)?;
                 let gas_used = result.tx_gas_used();
                 let error = Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result)
                     .err()

@@ -148,11 +148,12 @@ mod tests {
         precompiles::frame_verifiers,
     };
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, DEV};
+    use reth_concurrency::sync::atomic::{AtomicBool, Ordering};
     use reth_ethereum_primitives::TransactionSigned;
-    use reth_evm::SenderRecoveryCache;
+    use reth_evm::{NextBlockEnvAttributes, SenderRecoveryCache};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
-    use reth_primitives_traits::SignedTransaction;
+    use reth_primitives_traits::{SealedHeader, SignedTransaction};
     use reth_provider::{
         test_utils::{ExtendedAccount, MockEthProvider},
         ChainSpecProvider,
@@ -160,6 +161,7 @@ mod tests {
     use reth_rpc_eth_api::{
         helpers::{
             config::{EthConfigApiServer, EthConfigHandler},
+            pending_block::{BuildPendingEnv, PendingEnvBuilder},
             EthCall, SpawnBlocking,
         },
         node::RpcNodeCoreAdapter,
@@ -1503,6 +1505,25 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct ChangingRandao(AtomicBool);
+
+    impl PendingEnvBuilder<EthEvmConfig> for ChangingRandao {
+        fn pending_env_attributes(
+            &self,
+            parent: &SealedHeader<Header>,
+            overrides: Option<&BlockOverrides>,
+        ) -> Result<NextBlockEnvAttributes, EthApiError> {
+            let mut attrs = NextBlockEnvAttributes::build_pending_env(parent, overrides);
+            attrs.prev_randao = if self.0.swap(true, Ordering::Relaxed) {
+                B256::ZERO
+            } else {
+                B256::with_last_byte(0x80)
+            };
+            Ok(attrs)
+        }
+    }
+
     #[reth_concurrency::test]
     async fn create_access_list_estimates_frame_limits_with_state_overrides() {
         let sender = Address::repeat_byte(0x11);
@@ -1519,60 +1540,60 @@ mod tests {
             op::SLOAD,
             op::STOP,
         ]);
-        let api = mock_frame_eth_api(AddressMap::from_iter([
+        let accounts = AddressMap::from_iter([
             (sender, ExtendedAccount::new(0, U256::MAX)),
             (target, ExtendedAccount::new(0, U256::ZERO).with_bytecode(code.into())),
             (
                 HISTORY_STORAGE_ADDRESS,
                 ExtendedAccount::new(1, U256::ZERO).with_bytecode(HISTORY_STORAGE_CODE.clone()),
             ),
-        ]));
-        // Both estimation and access list execution need the sender's approval code.
+        ]);
+        let api =
+            mock_eth_api_builder(accounts, ChainSpecBuilder::mainnet().bogota_activated().build())
+                .with_pending_env_builder(ChangingRandao::default())
+                .build();
+        // MLOAD(PREVRANDAO) before approval costs more in the first pending environment.
+        // Looking up pending again for estimation would give VERIFY too little gas.
         let overrides = StateOverride::from_iter([(
             sender,
-            AccountOverride { code: Some(bytes!("60035f5faa00")), ..Default::default() },
+            AccountOverride { code: Some(bytes!("44515060035f5faa00")), ..Default::default() },
         )]);
-        let request = TransactionRequest {
-            from: Some(sender),
-            frames: Some(vec![
-                FrameRequest {
-                    mode: FrameMode::Verify,
-                    flags: 3,
-                    state_gas: Some(0),
-                    ..Default::default()
-                },
-                FrameRequest {
-                    mode: FrameMode::Default,
-                    target: target.into(),
-                    // Keep inner-call gas fixed while estimating the VERIFY limit.
-                    execution_gas: Some(100_000),
-                    ..Default::default()
-                },
-            ]),
-            ..Default::default()
-        };
         let parent_hash =
             api.provider().sealed_header_by_id(BlockId::latest()).unwrap().unwrap().hash();
         assert_ne!(parent_hash, B256::ZERO);
-        for (at, expected_key) in [(None, B256::ZERO), (Some(BlockId::pending()), parent_hash)] {
-            for estimate in [true, false] {
-                let mut request = request.clone();
-                if !estimate {
-                    for frame in request.frames.as_mut().unwrap() {
-                        frame.execution_gas = Some(100_000);
-                        frame.state_gas = Some(0);
-                    }
-                }
-                let result =
-                    EthCall::create_access_list_at(&api, request, at, Some(overrides.clone()))
-                        .await
-                        .unwrap();
-                assert_eq!(result.error, None);
-                assert!(result.gas_used > U256::ZERO);
-                let entry =
-                    result.access_list.0.iter().find(|item| item.address == target).unwrap();
-                assert_eq!(entry.storage_keys, vec![expected_key]);
-            }
+        for (at, execution_gas, state_gas, expected_key) in [
+            (None, None, None, B256::ZERO),
+            (Some(BlockId::pending()), None, None, parent_hash),
+            (Some(BlockId::pending()), Some(100_000), Some(0), parent_hash),
+        ] {
+            let request = TransactionRequest {
+                from: Some(sender),
+                frames: Some(vec![
+                    FrameRequest {
+                        mode: FrameMode::Verify,
+                        flags: 3,
+                        execution_gas,
+                        state_gas: Some(0),
+                        ..Default::default()
+                    },
+                    FrameRequest {
+                        mode: FrameMode::Default,
+                        target: target.into(),
+                        // Keep inner-call gas fixed while estimating the VERIFY limit.
+                        execution_gas: Some(100_000),
+                        state_gas,
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            };
+            let result = EthCall::create_access_list_at(&api, request, at, Some(overrides.clone()))
+                .await
+                .unwrap();
+            assert_eq!(result.error, None);
+            assert!(result.gas_used > U256::ZERO);
+            let entry = result.access_list.0.iter().find(|item| item.address == target).unwrap();
+            assert_eq!(entry.storage_keys, vec![expected_key]);
         }
     }
 

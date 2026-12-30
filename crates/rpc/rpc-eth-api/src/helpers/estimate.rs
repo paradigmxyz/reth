@@ -327,8 +327,29 @@ pub trait EstimateCall: Call {
     /// Defaults the nonce keys and fills omitted frame limits at one block.
     fn fill_frame_gas_at(
         &self,
+        request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
+        requested_block: BlockId,
+        overrides: EvmOverrides,
+    ) -> impl Future<Output = Result<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>, Self::Error>>
+           + Send
+    where
+        Self: LoadPendingBlock,
+    {
+        async move {
+            let (evm_env, at) = self.evm_env_at(requested_block).await?;
+            let derived_pending = requested_block.is_pending() && !at.is_pending();
+            self.fill_frame_gas_with(request, evm_env, at, derived_pending, overrides).await
+        }
+    }
+
+    /// Fills omitted frame limits using an already resolved environment and state block.
+    /// For derived pending blocks, apply the next block's system calls to the parent state.
+    fn fill_frame_gas_with(
+        &self,
         mut request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
+        evm_env: EvmEnvFor<Self::Evm>,
         at: BlockId,
+        derived_pending: bool,
         overrides: EvmOverrides,
     ) -> impl Future<Output = Result<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>, Self::Error>>
            + Send
@@ -341,9 +362,6 @@ pub trait EstimateCall: Call {
             let invalid = |message: &str| {
                 Self::Error::from_eth_err(EthApiError::InvalidParams(message.into()))
             };
-            let requested_block = at;
-            let (evm_env, at) = self.evm_env_at(requested_block).await?;
-            let derived_pending = requested_block.is_pending() && !at.is_pending();
             let has_proofs =
                 has_signed_frame_proofs(request.as_ref().frames.as_deref().unwrap_or_default());
             request.as_mut().nonce_keys.get_or_insert_with(Vec::new);
