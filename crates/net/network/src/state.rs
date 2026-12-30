@@ -2,7 +2,7 @@
 
 use crate::{
     cache::LruCache,
-    discovery::Discovery,
+    discovery::{AddrTrust, Discovery, QueuedDiscoveryEvent},
     fetch::{BlockResponseOutcome, FetchAction, NewPeerInfo, StateFetcher},
     message::{BlockRequest, NewBlockMessage, PeerResponse, PeerResponseResult},
     peers::{PeerAction, PeersManager},
@@ -348,13 +348,15 @@ impl<N: NetworkPrimitives> NetworkState<N> {
     }
 
     /// Event hook for events received from the discovery service.
-    fn on_discovery_event(&mut self, event: DiscoveryEvent) {
+    fn on_discovery_event(&mut self, event: QueuedDiscoveryEvent) {
+        let QueuedDiscoveryEvent { event, trust } = event;
         match event {
             DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued { peer_id, addr, fork_id }) => {
                 self.queued_messages.push_back(StateAction::DiscoveredNode {
                     peer_id,
                     addr,
                     fork_id,
+                    trust,
                 });
             }
             DiscoveryEvent::EnrForkId(record, fork_id) => {
@@ -682,7 +684,13 @@ pub(crate) enum StateAction<N: NetworkPrimitives> {
         fork_id: ForkId,
     },
     /// A new node was found through the discovery, possibly with a `ForkId`
-    DiscoveredNode { peer_id: PeerId, addr: PeerAddr, fork_id: Option<ForkId> },
+    DiscoveredNode {
+        peer_id: PeerId,
+        addr: PeerAddr,
+        fork_id: Option<ForkId>,
+        /// How much of `addr` may replace the one of a known peer.
+        trust: AddrTrust,
+    },
     /// A peer was added
     PeerAdded(PeerId),
     /// A peer was dropped

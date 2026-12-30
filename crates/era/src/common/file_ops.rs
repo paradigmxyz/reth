@@ -272,8 +272,8 @@ impl EraFileType {
 
     /// Detect file type from a URL, defaulting to `Era`.
     ///
-    /// Resolves by file extension when the URL names a file; otherwise falls back to the `era1`
-    /// host/path substring.
+    /// Resolves by file extension when the URL names a file; otherwise falls back to `era1` or
+    /// `erae` anywhere in the URL, or `ere` as a whole host label or path segment.
     pub fn from_url(url: &str) -> Self {
         let file_url = url.split(['?', '#']).next().unwrap_or(url);
         if let Some(ty) = Self::from_filename(file_url) {
@@ -281,7 +281,7 @@ impl EraFileType {
         }
         if url.contains("era1") {
             Self::Era1
-        } else if url.contains("erae") {
+        } else if url.contains("erae") || file_url.split(['.', '/']).any(|part| part == "ere") {
             Self::Ere
         } else {
             Self::Era
@@ -331,6 +331,10 @@ mod tests {
             EraFileType::from_url("https://data.ethpandaops.io/erae/mainnet/"),
             EraFileType::Ere
         );
+        assert_eq!(EraFileType::from_url("https://hoodi.ere.nimbus.team"), EraFileType::Ere);
+        assert_eq!(EraFileType::from_url("https://host/ere/hoodi/"), EraFileType::Ere);
+        // `ere` inside a longer word does not count.
+        assert_eq!(EraFileType::from_url("https://ethereum.example/files/"), EraFileType::Era);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use futures::stream::{self, StreamExt};
 use reth_cli_util::cancellation::CancellationToken;
 use reth_fs_util as fs;
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     io::{BufReader, Read},
     panic::{self, AssertUnwindSafe},
     path::Path,
@@ -385,8 +385,8 @@ impl ArchiveProcessor {
             .archive()
             .output_files
             .iter()
-            .map(|output| verifier.output_path(output))
-            .collect::<Result<HashSet<_>>>()?;
+            .map(|output| Ok((verifier.output_path(output)?, output.size)))
+            .collect::<Result<HashMap<_, _>>>()?;
         let mut extraction_progress = ArchiveExtractionProgress::new(self.ctx.session().progress());
         let reader = BufReader::with_capacity(EXTRACTION_READ_BUFFER_SIZE, reader);
         let result = extract_archive_hashed(
@@ -537,6 +537,45 @@ mod tests {
             processor.run_streaming_attempt(CompressionFormat::Zstd)?;
             assert!(!target.path().join("db/extra").exists());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn output_with_other_size_than_declared_is_not_written() -> Result<()> {
+        let target = tempfile::tempdir()?;
+        let path = target.path().join("state.tar.zst");
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(4);
+        tar.append_data(&mut header, "db/data", &b"data"[..])?;
+        let bytes = zstd::encode_all(tar.into_inner()?.as_slice(), 0)?;
+        fs::write(&path, &bytes)?;
+        let archive = PlannedArchive {
+            ty: SnapshotComponentType::State,
+            component: "state".into(),
+            archive: SnapshotArchive {
+                url: url::Url::from_file_path(&path).unwrap().to_string(),
+                file_name: "state.tar.zst".into(),
+                size: Some(bytes.len() as u64),
+                blake3: None,
+                output_files: vec![OutputFileChecksum {
+                    path: "db/data".into(),
+                    size: 1,
+                    blake3: blake3::hash(b"d").to_hex().to_string(),
+                }],
+            },
+        };
+        let session = DownloadSession::new(None, None, CancellationToken::new())
+            .with_retry_backoff(Some(Duration::ZERO));
+        let ctx = ArchiveProcessContext::new(target.path().to_path_buf(), None, None, session);
+        let processor = ArchiveProcessor::new(archive, ctx);
+        let err = processor.run_streaming_attempt(CompressionFormat::Zstd).err().unwrap();
+        assert_eq!(
+            err.root_cause().to_string(),
+            "Archive entry `db/data` has 4 bytes, but the manifest declares 1"
+        );
+        assert!(!target.path().join("db/data").exists());
         Ok(())
     }
 }

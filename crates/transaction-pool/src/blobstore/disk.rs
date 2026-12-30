@@ -564,9 +564,9 @@ impl BlobStore for DiskFileBlobStore {
 
         // Only blobs that can be rebuilt from their cells count as available.
         for (available, requested_hash) in result.iter_mut().zip(versioned_hashes) {
-            *available |= cell_sidecars
-                .values()
-                .any(|cells| cells.recoverable && cells.versioned_hashes.contains(requested_hash));
+            *available |= cell_sidecars.values().any(|cells| {
+                cells.mask.is_recoverable() && cells.versioned_hashes.contains(requested_hash)
+            });
         }
 
         Ok(result)
@@ -577,7 +577,12 @@ impl BlobStore for DiskFileBlobStore {
         tx: B256,
         cell_mask: BlobCellMask,
     ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
-        if self.inner.cell_sidecars.read().contains_key(&tx) {
+        let kept = self.inner.cell_sidecars.read().get(&tx).map(|cells| cells.mask);
+        if let Some(kept) = kept {
+            // Skips reading a sample that doesn't keep every requested cell.
+            if !cell_mask.is_subset_of(kept) {
+                return Ok(None)
+            }
             return Ok(match self.inner.read_one(tx)? {
                 Some(StoredSidecar::Cells(cells)) => cells.matching_cells(cell_mask),
                 _ => None,
@@ -811,7 +816,7 @@ impl DiskFileBlobStoreInner {
             alloy_rlp::list_length::<_, Bytes48>(data.commitments()) -
             alloy_rlp::list_length::<_, Bytes48>(data.proofs());
         let file = CellSidecarFile {
-            recoverable: data.is_recoverable(),
+            mask: data.mask(),
             versioned_hashes: data.versioned_hashes().collect(),
             without_blobs: start..end,
         };
@@ -848,7 +853,7 @@ impl DiskFileBlobStoreInner {
             .read()
             .iter()
             .filter(|(_, cells)| {
-                (cells.recoverable || !recoverable) &&
+                (cells.mask.is_recoverable() || !recoverable) &&
                     cells.versioned_hashes.iter().any(|hash| hashes.contains(hash))
             })
             .map(|(tx, _)| *tx)
@@ -890,7 +895,7 @@ impl DiskFileBlobStoreInner {
             return Ok(Some(blob.clone()))
         }
         // A sample can't rebuild its blobs, so the payload builder's lookups skip its file.
-        if self.cell_sidecars.read().get(&tx).is_some_and(|cells| !cells.recoverable) {
+        if self.cell_sidecars.read().get(&tx).is_some_and(|cells| !cells.mask.is_recoverable()) {
             return Ok(None)
         }
 
@@ -1191,8 +1196,8 @@ pub enum OpenDiskFileBlobStore {
 // What the disk store keeps in memory about a cell sidecar file.
 #[derive(Debug)]
 struct CellSidecarFile {
-    // Whether the blobs can be rebuilt from the kept cells.
-    recoverable: bool,
+    // The kept cell columns.
+    mask: BlobCellMask,
     versioned_hashes: Vec<B256>,
     // Bytes of the file holding the encoded commitments and proofs.
     without_blobs: Range<usize>,
@@ -1568,6 +1573,24 @@ mod tests {
         assert_eq!(store.get_cells(cached, parity).unwrap(), cells);
         assert!(store.get_cells(tx, BlobCellMask::DATA_COLUMNS).unwrap().is_some());
         assert!(store.is_cached(&tx));
+    }
+
+    #[reth_concurrency::test]
+    fn disk_get_cells_of_columns_not_kept_skips_the_read() {
+        let (store, _dir) = tmp_store();
+        let tx = TxHash::random();
+        let kept = BlobCellMask::from_bits(0b11);
+        store.insert_cells(tx, subset(kept)).unwrap();
+        // A file that can't be decoded shows whether it was read.
+        let path = store.inner.blob_disk_file(tx);
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(1).unwrap();
+
+        assert_eq!(store.get_cells(tx, BlobCellMask::from_bits(0b100)).unwrap(), None);
+        assert_eq!(store.get_cells(tx, BlobCellMask::from_bits(0b101)).unwrap(), None);
+        assert!(matches!(
+            store.get_cells(tx, kept),
+            Err(BlobStoreError::DecodeError(alloy_rlp::Error::InputTooShort))
+        ));
     }
 
     #[reth_concurrency::test]
