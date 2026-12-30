@@ -47,6 +47,9 @@ not (
     test(=download::source::tests::stalled_manifest_request_times_out) or
     test(=p2p::bootnode::tests::shared_socket_binds_both_families_on_one_port)
   )) or
+  (binary_id(=reth-consensus-debug-client) and (
+    test(=providers::etherscan::tests::stalled_request_times_out)
+  )) or
   (binary_id(=reth-discv4) and (
     test(=test_utils::tests::can_mock_discovery) or
     test(=tests::banned_node_packets_are_dropped) or
