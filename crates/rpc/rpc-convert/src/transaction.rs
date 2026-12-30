@@ -55,6 +55,10 @@ pub trait ReceiptConverter<N: NodePrimitives, RpcTx = alloy_rpc_types_eth::Trans
     /// Networks without shared fee budgets can leave the original price unchanged.
     fn apply_blob_charge(&self, _tx: &mut RpcTx, _info: &TransactionInfo, _excess_blob_gas: u64) {}
 
+    /// Accounts for an explicit blob base fee, including simulation overrides.
+    /// Networks without shared fee budgets can leave the original price unchanged.
+    fn apply_blob_base_fee(&self, _tx: &mut RpcTx, _info: &TransactionInfo, _blob_base_fee: U256) {}
+
     /// Converts an RPC log using its primitive receipt and block header.
     fn convert_log(
         &self,
@@ -176,6 +180,17 @@ pub trait RpcConvert: Send + Sync + Unpin + Debug + DynClone + 'static {
         tx: Recovered<TxTy<Self::Primitives>>,
         tx_info: TransactionInfo,
         _excess_blob_gas: Option<u64>,
+    ) -> Result<RpcTransaction<Self::Network>, Self::Error> {
+        self.fill(tx, tx_info)
+    }
+
+    /// Fills a simulated transaction using the blob base fee applied during execution.
+    /// Networks without shared fee budgets can use the default conversion.
+    fn fill_with_blob_base_fee(
+        &self,
+        tx: Recovered<TxTy<Self::Primitives>>,
+        tx_info: TransactionInfo,
+        _blob_base_fee: U256,
     ) -> Result<RpcTransaction<Self::Network>, Self::Error> {
         self.fill(tx, tx_info)
     }
@@ -1019,6 +1034,17 @@ where
         if let Some(excess) = excess_blob_gas {
             self.receipt_converter.apply_blob_charge(&mut rpc_tx, &tx_info, excess);
         }
+        Ok(rpc_tx)
+    }
+
+    fn fill_with_blob_base_fee(
+        &self,
+        tx: Recovered<TxTy<N>>,
+        tx_info: TransactionInfo,
+        blob_base_fee: U256,
+    ) -> Result<Network::TransactionResponse, Self::Error> {
+        let mut rpc_tx = self.fill(tx, tx_info)?;
+        self.receipt_converter.apply_blob_base_fee(&mut rpc_tx, &tx_info, blob_base_fee);
         Ok(rpc_tx)
     }
 

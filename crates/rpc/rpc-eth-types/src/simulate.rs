@@ -658,11 +658,13 @@ where
 }
 
 /// Handles outputs of the calls execution and builds a [`SimulatedBlock`].
+/// `blob_base_fee` must be the fee used during execution, after simulation overrides.
 pub fn build_simulated_block<Err, T, EvmTypes>(
     block: RecoveredBlock<BlockTy<T::Primitives>>,
     results: Vec<TxResult<EvmTypes>>,
     txs_kind: BlockTransactionsKind,
     converter: &T,
+    blob_base_fee: U256,
 ) -> Result<SimulatedBlock<RpcBlock<T::Network>>, Err>
 where
     Err: std::error::Error
@@ -765,10 +767,9 @@ where
         calls.push(call);
     }
 
-    let excess_blob_gas = block.header().excess_blob_gas();
     let block = block.into_rpc_block(
         txs_kind,
-        |tx, tx_info| converter.fill_with_excess_blob_gas(tx, tx_info, excess_blob_gas),
+        |tx, tx_info| converter.fill_with_blob_base_fee(tx, tx_info, blob_base_fee),
         |header, block_size| converter.convert_header(header, Some(block_size)),
     )?;
     Ok(SimulatedBlock { inner: block, calls })

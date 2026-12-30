@@ -141,16 +141,35 @@ where
         info: &TransactionInfo,
         excess_blob_gas: u64,
     ) {
+        if tx.inner.frame_transaction().is_some() &&
+            let Some(timestamp) = info.block_timestamp &&
+            let Some(params) = self.chain_spec.blob_params_at_timestamp(timestamp)
+        {
+            <Self as ReceiptConverter<N, RpcTransaction<T>>>::apply_blob_base_fee(
+                self,
+                tx,
+                info,
+                U256::from(params.calc_blob_fee(excess_blob_gas)),
+            );
+        }
+    }
+
+    fn apply_blob_base_fee(
+        &self,
+        tx: &mut RpcTransaction<T>,
+        info: &TransactionInfo,
+        blob_base_fee: U256,
+    ) {
         // Alloy's gas price estimate cannot account for the blob charge in a shared fee budget.
         if let Some(frame) = tx.inner.frame_transaction() &&
             let Some(blob_gas) = frame.blob_gas_used().filter(|gas| *gas > 0) &&
-            let (Some(base_fee), Some(timestamp)) = (info.base_fee, info.block_timestamp) &&
-            let Some(params) = self.chain_spec.blob_params_at_timestamp(timestamp)
+            let Some(base_fee) = info.base_fee
         {
-            let blob_charge =
-                U256::from(blob_gas) * U256::from(params.calc_blob_fee(excess_blob_gas));
-            tx.effective_gas_price =
-                Some(frame_transaction_gas_price(frame, base_fee, blob_charge));
+            tx.effective_gas_price = Some(frame_transaction_gas_price(
+                frame,
+                base_fee,
+                U256::from(blob_gas) * blob_base_fee,
+            ));
         }
     }
 

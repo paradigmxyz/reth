@@ -265,6 +265,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     // EIP-7708 already emits transfer logs: https://eips.ethereum.org/EIPS/eip-7708
                     let trace_transfers =
                         trace_transfers && !evm_env.version().feature(evm2::EvmFeatures::EIP7708);
+                    let blob_base_fee = evm_env.block_env().blob_basefee;
                     let mut evm = this.evm_config().evm_with_env(&mut db, evm_env.clone());
                     if trace_transfers {
                         // prepare inspector to capture transfer inside the evm so they are recorded
@@ -308,6 +309,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                             results,
                             return_full_transactions.into(),
                             this.converter(),
+                            blob_base_fee,
                         )?;
 
                     blocks.push(block);
