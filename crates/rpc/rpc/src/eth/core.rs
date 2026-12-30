@@ -2244,20 +2244,6 @@ mod tests {
         contracts: [(Address, &'static [u8]); N],
         gas_limit: u64,
     ) -> Result<AccessListResult, EthApiError> {
-        let result = create_access_list_from(contracts, gas_limit, None).await?;
-        let list = result.access_list.clone();
-        assert_eq!(
-            create_access_list_from(contracts, gas_limit, Some(list)).await.unwrap(),
-            result
-        );
-        Ok(result)
-    }
-
-    async fn create_access_list_from<const N: usize>(
-        contracts: [(Address, &'static [u8]); N],
-        gas_limit: u64,
-        access_list: Option<AccessList>,
-    ) -> Result<AccessListResult, EthApiError> {
         let provider = MockEthProvider::default()
             .with_chain_spec(ChainSpecBuilder::mainnet().berlin_activated().build());
         provider.add_block(
@@ -2280,9 +2266,22 @@ mod tests {
             .with_from(sender)
             .with_to(contracts[0].0)
             .with_gas_limit(gas_limit);
-        request.access_list = access_list;
-        EthCall::create_access_list_at(&api, request, Some(BlockId::latest()), Some(state_override))
-            .await
+        let at = BlockId::latest();
+        let result = EthCall::create_access_list_at(
+            &api,
+            request.clone(),
+            Some(at),
+            Some(state_override.clone()),
+        )
+        .await?;
+
+        request.set_access_list(result.access_list.clone());
+        let repeated =
+            EthCall::create_access_list_at(&api, request, Some(at), Some(state_override))
+                .await
+                .unwrap();
+        assert_eq!(repeated, result);
+        Ok(result)
     }
 
     #[reth_concurrency::test]
@@ -2479,28 +2478,129 @@ mod tests {
         // if gasleft() > 8000 { SLOAD(1); SLOAD(2) } else if gasleft() > 3500 { REVERT } else {
         // SLOAD(3) }. The third run only lists slot 3 and reverts.
         let reverts: &[u8] = &[
-            0x5a, 0x61, 0x1f, 0x40, 0x10, 0x60, 0x14, 0x57, 0x5a, 0x61, 0x0d, 0xac, 0x10, 0x60,
-            0x1c, 0x57, 0x60, 0x03, 0x54, 0x00, 0x5b, 0x60, 0x01, 0x54, 0x60, 0x02, 0x54, 0x00,
-            0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd,
+            op::GAS,
+            op::PUSH2,
+            0x1f,
+            0x40,
+            op::LT,
+            op::PUSH1,
+            0x14,
+            op::JUMPI,
+            op::GAS,
+            op::PUSH2,
+            0x0d,
+            0xac,
+            op::LT,
+            op::PUSH1,
+            0x1c,
+            op::JUMPI,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::REVERT,
         ];
         // BALANCE(0x20); if gasleft() > 6400 { SLOAD(1); SLOAD(2); SLOAD(3) }. The third run's
         // list costs more than the gas limit.
         let exceeds_gas_limit: &[u8] = &[
-            0x60, 0x20, 0x31, 0x50, 0x5a, 0x61, 0x19, 0x00, 0x10, 0x60, 0x0d, 0x57, 0x00, 0x5b,
-            0x60, 0x01, 0x54, 0x60, 0x02, 0x54, 0x60, 0x03, 0x54, 0x00,
+            op::PUSH1,
+            0x20,
+            op::BALANCE,
+            op::POP,
+            op::GAS,
+            op::PUSH2,
+            0x19,
+            0x00,
+            op::LT,
+            op::PUSH1,
+            0x0d,
+            op::JUMPI,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::STOP,
         ];
         let contract = Address::repeat_byte(0xaa);
-        for (code, address, slots) in [
-            (reverts, contract, vec![B256::with_last_byte(1), B256::with_last_byte(2)]),
-            (exceeds_gas_limit, Address::with_last_byte(0x20), vec![]),
+        for (code, address, slots, gas_used) in [
+            (
+                reverts,
+                contract,
+                vec![B256::with_last_byte(1), B256::with_last_byte(2)],
+                21_000 + 2_400 + 2 * 1_900 + 2_100 + 45,
+            ),
+            (
+                exceeds_gas_limit,
+                Address::with_last_byte(0x20),
+                vec![],
+                21_000 + 2_400 + 100 + 3 * 2_100 + 36,
+            ),
         ] {
-            let result = create_access_list_from([(contract, code)], 30_000, None).await.unwrap();
+            let result = create_access_list_for_code(code, 30_000).await.unwrap();
             assert_eq!(result.error, None);
             assert_eq!(
                 result.access_list,
                 AccessList(vec![AccessListItem { address, storage_keys: slots }])
             );
+            assert_eq!(result.gas_used, U256::from(gas_used));
         }
+
+        // The same code, but the branch reverts. Neither the first run, which had no list, nor the
+        // reverted second run may hide the error.
+        let code = &[
+            op::PUSH1,
+            0x20,
+            op::BALANCE,
+            op::POP,
+            op::GAS,
+            op::PUSH2,
+            0x19,
+            0x00,
+            op::LT,
+            op::PUSH1,
+            0x0d,
+            op::JUMPI,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::REVERT,
+        ];
+        let err = create_access_list_for_code(code, 30_000).await.unwrap_err();
+        assert!(matches!(
+            err,
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow {
+                required: 31_500,
+                got: 30_000
+            })
+        ));
     }
 
     #[reth_concurrency::test]

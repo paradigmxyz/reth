@@ -592,8 +592,9 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                         return Err(EthApiError::InternalEthError.into())
                     }
 
-                    succeeded =
-                        (run > 1 && result.result.status).then_some((access_list, result.result));
+                    // A requested list counts too, so sending a returned list back keeps working.
+                    succeeded = ((run > 1 || !initial.is_empty()) && result.result.status)
+                        .then_some((access_list, result.result));
                     access_list = touched;
                     run += 1;
                 };
