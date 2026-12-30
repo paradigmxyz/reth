@@ -565,7 +565,12 @@ async fn test_simulate_v1_validation_error_codes() -> eyre::Result<()> {
     let cases = [
         ("nonce too low", tx().nonce(4), -38010, "nonce too low: next nonce 5, tx nonce 4"),
         ("nonce too high", tx().nonce(6), -38011, "nonce too high"),
-        ("intrinsic gas too low", tx().gas_limit(20_000), -38013, "intrinsic gas too low"),
+        (
+            "intrinsic gas too low",
+            tx().gas_limit(20_000),
+            -38013,
+            "intrinsic gas too low: have 20000, want 21000",
+        ),
         (
             "base fee too low",
             tx().max_fee_per_gas(1),
