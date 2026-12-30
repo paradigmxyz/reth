@@ -53,7 +53,7 @@ impl SharedCapability {
     /// Returns an error if the offset is equal or less than [`MAX_RESERVED_MESSAGE_ID`].
     pub(crate) fn new(
         name: &str,
-        version: u8,
+        version: usize,
         offset: u8,
         messages: u8,
     ) -> Result<Self, SharedCapabilityError> {
@@ -62,9 +62,9 @@ impl SharedCapability {
         }
 
         match name {
-            "eth" => Ok(Self::eth(EthVersion::try_from(version)?, offset)),
+            "eth" => Ok(Self::eth(EthVersion::try_from(version.to_string().as_str())?, offset)),
             _ => Ok(Self::UnknownCapability {
-                cap: Capability::new(name.to_string(), version as usize),
+                cap: Capability::new(name.to_string(), version),
                 offset,
                 messages,
             }),
@@ -100,10 +100,10 @@ impl SharedCapability {
     }
 
     /// Returns the version of the capability.
-    pub const fn version(&self) -> u8 {
+    pub const fn version(&self) -> usize {
         match self {
-            Self::Eth { version, .. } => *version as u8,
-            Self::UnknownCapability { cap, .. } => cap.version as u8,
+            Self::Eth { version, .. } => *version as usize,
+            Self::UnknownCapability { cap, .. } => cap.version,
         }
     }
 
@@ -192,7 +192,7 @@ impl SharedCapabilities {
     /// Returns the shared capability for the given capability.
     #[inline]
     pub fn find(&self, cap: &Capability) -> Option<&SharedCapability> {
-        self.0.iter().find(|c| c.version() == cap.version as u8 && c.name() == cap.name)
+        self.0.iter().find(|c| c.version() == cap.version && c.name() == cap.name)
     }
 
     /// Converts a capability-local message ID into the relative `RLPx` message ID used by
@@ -356,12 +356,8 @@ pub fn shared_capability_offsets(
     for name in shared_capability_names {
         let proto_version = &shared_capabilities[&name];
         let start = u8::try_from(offset).map_err(|_| SharedCapabilityError::MessageIdOverflow)?;
-        let shared_capability = SharedCapability::new(
-            &name,
-            proto_version.version as u8,
-            start,
-            proto_version.messages,
-        )?;
+        let shared_capability =
+            SharedCapability::new(&name, proto_version.version, start, proto_version.messages)?;
         offset += u16::from(shared_capability.num_messages());
         if offset > u16::from(u8::MAX) + 1 {
             return Err(SharedCapabilityError::MessageIdOverflow.into())
@@ -716,5 +712,27 @@ mod tests {
         )
         .unwrap();
         assert!(!shared.is_exact_eth_snap_v2());
+    }
+
+    #[test]
+    fn snap_258_is_not_shared_as_snap_2() {
+        // 258 is 2 when truncated to a byte.
+        let cap = Capability::new_static("snap", 258);
+        let shared = SharedCapabilities::try_new(
+            vec![EthVersion::Eth68.into(), Protocol::new(cap.clone(), 5)],
+            vec![EthVersion::Eth68.into(), cap.clone()],
+        )
+        .unwrap();
+
+        assert_eq!(shared.find(&cap).unwrap().version(), 258);
+        assert_eq!(shared.find(&Capability::snap_2()), None);
+        assert!(!shared.is_exact_eth_snap_v2());
+    }
+
+    #[test]
+    fn eth_version_over_a_byte_is_unsupported() {
+        // 323 is 67 when truncated to a byte.
+        let err = SharedCapability::new("eth", 323, MAX_RESERVED_MESSAGE_ID + 1, 13).unwrap_err();
+        assert_eq!(err.to_string(), EthVersion::try_from("323").unwrap_err().to_string());
     }
 }
