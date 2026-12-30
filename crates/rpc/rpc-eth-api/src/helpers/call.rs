@@ -223,6 +223,8 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                             return Err(EthApiError::other(EthSimulateError::GasLimitReached).into())
                         }
 
+                        // The difficulty is always 0 after the merge, so the spec requires
+                        // rejecting an override: <https://github.com/ethereum/execution-apis/pull/944>
                         if is_paris_active && block_overrides.difficulty.is_some() {
                             return Err(EthApiError::InvalidParams(format!(
                                 "block {}: difficulty override is not allowed after the merge",

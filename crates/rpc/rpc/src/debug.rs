@@ -642,6 +642,8 @@ where
                 .into())
             }
 
+            // The difficulty is always 0 after the merge, so the spec requires rejecting an
+            // override: <https://github.com/ethereum/execution-apis/pull/944>
             if block_overrides.difficulty.is_some() {
                 let (evm_env, _) =
                     self.eth_api().evm_env_at(at).await.map_err(|err| match err.as_err() {
