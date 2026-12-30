@@ -248,11 +248,14 @@ where
             },
         )?;
 
-        // Ensure the submitted block access list does not exceed the block gas limit (EIP-7928)
+        // Validate the submitted BAL with the EIP-8483 system allowance from Heze.
         if let Some(decoded_bal) = decoded_bal {
             decoded_bal
                 .as_bal()
-                .validate_gas_limit(block.gas_limit())
+                .validate_gas_limit_for_fork(
+                    block.gas_limit(),
+                    self.provider.chain_spec().is_heze_active_at_timestamp(block.timestamp()),
+                )
                 .map_err(ConsensusError::from)?;
         }
 

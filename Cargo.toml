@@ -692,3 +692,41 @@ walkdir = "2.3.3"
 
 # networking
 ipnet = "2.11"
+
+[patch.crates-io]
+evm2 = { git = "https://github.com/Rimeeeeee/evm2", rev = "7cda6cf9fb6e61c56175561f30f5e8481eeaf013" }
+evm2-inspectors = { git = "https://github.com/Rimeeeeee/evm2", rev = "7cda6cf9fb6e61c56175561f30f5e8481eeaf013" }
+evm2-jit = { git = "https://github.com/Rimeeeeee/evm2", rev = "7cda6cf9fb6e61c56175561f30f5e8481eeaf013" }
+alloy-hardforks = { git = "https://github.com/Soubhik-10/hardforks", rev = "de7ccad874d5193bf6399deeb5cfd734c6ffa395" }
+alloy-eip7928 = { git = "https://github.com/Soubhik-10/eips", rev = "03ef32c57ebc8f074776623bd2eeddeaa8572f7d" }
+alloy-consensus = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-consensus-any = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-contract = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-eips = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-genesis = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-json-rpc = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-network = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-network-primitives = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-node-bindings = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-provider = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-pubsub = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-rpc-client = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-rpc-types = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-rpc-types-admin = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-rpc-types-anvil = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-rpc-types-any = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-rpc-types-beacon = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-rpc-types-debug = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-rpc-types-engine = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-rpc-types-eth = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-rpc-types-mev = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-rpc-types-trace = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-rpc-types-txpool = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-serde = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-signer = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-signer-local = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-transport = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-transport-http = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-transport-ipc = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-transport-ws = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }
+alloy-tx-macros = { git = "https://github.com/Rimeeeeee/alloy", rev = "2339ea94d8b1e0bf63e35148b9c82a3944128e6b" }

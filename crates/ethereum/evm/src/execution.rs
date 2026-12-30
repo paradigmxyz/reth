@@ -16,7 +16,7 @@ use alloy_eips::{
     eip7251::CONSOLIDATION_REQUEST_TYPE,
     eip7685::Requests,
 };
-use alloy_primitives::{map::AddressMap, Address, Bytes, Log, B256, U256};
+use alloy_primitives::{keccak256, map::AddressMap, Address, Bytes, Log, B256, U256};
 use alloy_sol_types::{sol, SolEvent};
 use core::any::Any;
 use evm2::{
@@ -43,7 +43,13 @@ mod tests {
     use alloy_genesis::Genesis;
     use alloy_primitives::{address, Signature, TxKind};
     use evm2::{
-        bytecode::Bytecode, env::BlockEnv as EvmBlockEnv, evm::InMemoryDB, interpreter::opcode::op,
+        bytecode::Bytecode,
+        env::BlockEnv as EvmBlockEnv,
+        evm::{
+            InMemoryDB, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, LEANXMSS_VERIFIER_ADDRESS,
+            VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
+        },
+        interpreter::opcode::op,
     };
     use reth_chainspec::{Chain, ChainSpec, MAINNET};
     use reth_concurrency::sync::channel;
@@ -52,7 +58,7 @@ mod tests {
     use reth_evm::{BlockExecutorFactory, ConfigureEvm, Executor};
     use reth_execution_types::BlockExecutionOutput;
     use reth_primitives_traits::RecoveredBlock;
-    use reth_trie_common::{HashedPostState, KeccakKeyHasher};
+    use reth_trie_common::{HashedPostState, HashedStorage, KeccakKeyHasher};
     use std::sync::Arc;
 
     sol! {
@@ -177,6 +183,7 @@ mod tests {
             SpecId::SHANGHAI => builder.shanghai_activated(),
             SpecId::PRAGUE => builder.prague_activated(),
             SpecId::AMSTERDAM => builder.amsterdam_activated(),
+            SpecId::HEZE => builder.heze_activated(),
             _ => panic!("unsupported test fork"),
         }
         .build();
@@ -204,15 +211,34 @@ mod tests {
         let (tx, rx) = channel::unbounded();
         let config = crate::EthEvmConfig::new(Arc::new(chain));
         let without_hook = config.batch_executor(database.clone()).execute(&block)?;
+        let mut initial = HashedPostState::default();
+        for (address, info) in &database.cache.accounts {
+            initial.accounts.insert(keccak256(address), info.as_ref().map(Into::into));
+        }
+        for (address, storage) in &database.cache.storage {
+            initial
+                .storages
+                .insert(keccak256(address), HashedStorage::from_plain_storage(&storage.slots));
+        }
         let output = config
             .batch_executor(database)
             .execute_with_state_hook(&block, move |state| tx.send(state).unwrap())?;
         assert_eq!(without_hook, output);
-        let mut streamed = HashedPostState::default();
+        let mut streamed = initial.clone();
         for update in rx.try_iter() {
             streamed.extend(reth_execution_types::state_update_to_hashed_post_state(&update));
         }
-        let recomputed = HashedPostState::from_bundle_state::<KeccakKeyHasher>(&output.state.state);
+        let mut recomputed = initial;
+        recomputed
+            .extend(HashedPostState::from_bundle_state::<KeccakKeyHasher>(&output.state.state));
+        // Compare final state, including unchanged account info and writes reset to their initial
+        // value.
+        for state in [&mut streamed, &mut recomputed] {
+            state.storages.retain(|_, storage| {
+                storage.storage.retain(|_, value| !value.is_zero());
+                !storage.is_empty()
+            });
+        }
         assert_eq!(streamed.into_sorted(), recomputed.into_sorted());
         Ok(output)
     }
@@ -551,6 +577,183 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0][0], DEPOSIT_REQUEST_TYPE);
         assert_eq!(requests[0].len(), 1 + DEPOSIT_BYTES_SIZE);
+    }
+
+    fn pq_registration_database() -> InMemoryDB {
+        let mut database = InMemoryDB::default();
+        for address in [
+            WITHDRAWAL_REQUEST_ADDRESS,
+            CONSOLIDATION_REQUEST_ADDRESS,
+            BUILDER_DEPOSIT_REQUEST_ADDRESS,
+            BUILDER_EXIT_REQUEST_ADDRESS,
+        ] {
+            database.insert_account_info(
+                &address,
+                AccountInfo::default()
+                    .with_code(Bytecode::new_legacy(Bytes::from_static(&[op::STOP]))),
+            );
+        }
+        for (address, code) in [
+            (
+                VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
+                include_bytes!("testdata/eip8483/validator.bin").as_slice(),
+            ),
+            (
+                BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
+                include_bytes!("testdata/eip8483/builder.bin").as_slice(),
+            ),
+            (LEANXMSS_VERIFIER_ADDRESS, include_bytes!("testdata/eip8483/verifier.bin").as_slice()),
+        ] {
+            database.insert_account_info(
+                &address,
+                AccountInfo::default()
+                    .with_nonce(1)
+                    .with_code(Bytecode::new_legacy(Bytes::copy_from_slice(code))),
+            );
+        }
+        database
+    }
+
+    #[reth_concurrency::test]
+    fn pq_registration_verifies_proofs_and_collects_requests() {
+        for spec in [SpecId::AMSTERDAM, SpecId::HEZE] {
+            let caller = Address::repeat_byte(0x42);
+            let mut database = pq_registration_database();
+            database.insert_account_info(
+                &caller,
+                AccountInfo::default().with_balance(U256::from(ETH_TO_WEI)),
+            );
+            let mut transactions = Vec::new();
+            let mut expected = Requests::default();
+            let builder_input = include_bytes!("testdata/eip8483/builder.calldata").as_slice();
+            let nonzero_leaf = include_bytes!("testdata/eip8483/nonzero-leaf.calldata").as_slice();
+            assert_ne!(&nonzero_leaf[88..92], &[0; 4]);
+            let validator_input =
+                [&nonzero_leaf[..88], &[0x11; 40], &0x1234_u16.to_le_bytes(), &nonzero_leaf[88..]]
+                    .concat();
+            let consolidation = [&builder_input[..48], &[0; 32], &nonzero_leaf[..48]].concat();
+            for (address, kind, input, record_size) in [
+                (
+                    VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
+                    VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
+                    validator_input.as_slice(),
+                    130,
+                ),
+                (
+                    BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
+                    BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
+                    builder_input,
+                    88,
+                ),
+            ] {
+                let mut record = caller.to_vec();
+                record.extend_from_slice(&input[..record_size]);
+                if kind == VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE {
+                    record.extend_from_slice(caller.as_slice());
+                    record.extend_from_slice(&consolidation);
+                    record.extend_from_slice(&[0; 2]);
+                }
+                expected.push_request_with_type(kind, record);
+                let mut invalid = input.to_vec();
+                invalid[48] ^= 1;
+                for input in [input, invalid.as_slice()].into_iter().chain(
+                    (kind == VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE)
+                        .then_some(consolidation.as_slice()),
+                ) {
+                    let transaction = TxLegacy {
+                        chain_id: Some(1),
+                        nonce: transactions.len() as u64,
+                        gas_limit: 10_000_000,
+                        gas_price: 1,
+                        to: TxKind::Call(address),
+                        value: U256::from(500_000_000_000_000u64),
+                        input: Bytes::copy_from_slice(input),
+                    };
+                    transactions.push(Recovered::new_unchecked(
+                        TransactionSigned::Legacy(
+                            transaction.into_signed(Signature::test_signature()),
+                        ),
+                        caller,
+                    ));
+                }
+            }
+            let output = execute_block(
+                spec,
+                BlockEnv { gas_limit: U256::from(50_000_000), ..Default::default() },
+                database,
+                transactions,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                output.result.receipts.iter().map(|receipt| receipt.success).collect::<Vec<_>>(),
+                vec![true, false, true, true, false]
+            );
+            assert_eq!(
+                output.result.requests,
+                if spec == SpecId::HEZE { expected } else { Requests::default() }
+            );
+            for (address, count) in [
+                (VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, 2u64),
+                (BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, 1),
+            ] {
+                assert_eq!(
+                    output.account(&address).unwrap().unwrap().balance,
+                    U256::from(count * 500_000_000_000_000)
+                );
+                assert_eq!(
+                    output.storage(&address, U256::from(3)).unwrap_or_default(),
+                    U256::from(if spec == SpecId::HEZE { 0 } else { count })
+                );
+            }
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn pq_registration_dequeues_at_most_1024_records() {
+        let mut database = pq_registration_database();
+        for (address, slots) in [
+            (VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, 5),
+            (BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, 4),
+        ] {
+            database.insert_account_storage(&address, &U256::from(3), &U256::from(1025));
+            for index in 0..1025 {
+                for slot in 0..slots {
+                    database.insert_account_storage(
+                        &address,
+                        &U256::from(4 + index * slots + slot),
+                        &U256::from(index + 1),
+                    );
+                }
+            }
+        }
+        let output = execute_block(
+            SpecId::HEZE,
+            BlockEnv { gas_limit: U256::ZERO, ..Default::default() },
+            database,
+            core::iter::empty::<Recovered<TransactionSigned>>(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(output.result.requests.len(), 2);
+        for (request, kind, size) in [
+            (&output.result.requests[0], VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE, 150),
+            (&output.result.requests[1], BUILDER_PQ_REGISTRATION_REQUEST_TYPE, 108),
+        ] {
+            assert_eq!(request[0], kind);
+            assert_eq!(request.len(), 1 + 1024 * size);
+            for (index, record) in request[1..].chunks_exact(size).enumerate() {
+                assert_eq!(U256::from_be_slice(&record[..20]), U256::from(index + 1));
+            }
+        }
+        for address in
+            [VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS]
+        {
+            assert!(output.storage(&address, U256::ZERO).unwrap_or_default().is_zero());
+            assert_eq!(output.storage(&address, U256::from(2)), Some(U256::from(1024)));
+        }
+        assert!(output.result.receipts.is_empty());
+        assert_eq!(output.result.gas_used, 0);
     }
 
     fn return_byte_code(value: u8) -> Bytecode {

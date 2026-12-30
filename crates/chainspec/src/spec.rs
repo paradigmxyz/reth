@@ -306,6 +306,7 @@ pub fn create_chain_config(
         prague_time: timestamp(EthereumHardfork::Prague),
         osaka_time: timestamp(EthereumHardfork::Osaka),
         amsterdam_time: timestamp(EthereumHardfork::Amsterdam),
+        heze_time: timestamp(EthereumHardfork::Heze),
         bogota_time: timestamp(EthereumHardfork::Bogota),
         bpo1_time: timestamp(EthereumHardfork::Bpo1),
         bpo2_time: timestamp(EthereumHardfork::Bpo2),
@@ -842,6 +843,7 @@ impl From<Genesis> for ChainSpec {
             (EthereumHardfork::Bpo4.boxed(), genesis.config.bpo4_time),
             (EthereumHardfork::Bpo5.boxed(), genesis.config.bpo5_time),
             (EthereumHardfork::Amsterdam.boxed(), genesis.config.amsterdam_time),
+            (EthereumHardfork::Heze.boxed(), genesis.config.heze_time),
             (EthereumHardfork::Bogota.boxed(), genesis.config.bogota_time),
         ];
 
@@ -1194,9 +1196,22 @@ impl ChainSpecBuilder {
         self
     }
 
+    /// Enable the experimental Heze fork at genesis.
+    pub fn heze_activated(mut self) -> Self {
+        self = self.amsterdam_activated();
+        self.hardforks.insert(EthereumHardfork::Heze, ForkCondition::Timestamp(0));
+        self
+    }
+
+    /// Enable the experimental Heze fork at the given timestamp.
+    pub fn with_heze_at(mut self, timestamp: u64) -> Self {
+        self.hardforks.insert(EthereumHardfork::Heze, ForkCondition::Timestamp(timestamp));
+        self
+    }
+
     /// Enable Bogota at genesis.
     pub fn bogota_activated(mut self) -> Self {
-        self = self.amsterdam_activated();
+        self = self.heze_activated();
         self.hardforks.insert(EthereumHardfork::Bogota, ForkCondition::Timestamp(0));
         self
     }

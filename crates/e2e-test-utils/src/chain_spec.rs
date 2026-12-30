@@ -52,6 +52,7 @@ pub fn test_chain_spec(fork: EthereumHardfork) -> Arc<ChainSpec> {
         EthereumHardfork::Prague => builder.prague_activated(),
         EthereumHardfork::Osaka => builder.osaka_activated(),
         EthereumHardfork::Amsterdam => builder.amsterdam_activated(),
+        EthereumHardfork::Heze => builder.heze_activated(),
         EthereumHardfork::Bogota => builder.bogota_activated(),
         fork => panic!("{fork} can not be activated at genesis"),
     };
