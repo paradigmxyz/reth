@@ -10,16 +10,13 @@ use alloy_eips::eip8141::{
 };
 use alloy_primitives::{Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use evm2::{
+    constants::FRAMEPARAM_EXECUTION_GAS_USED,
     evm::AccountInfo,
     interpreter::{op, GasTracker, InstrStop, Interpreter, Message, MessageResult},
-    precompiles::SECP256K1_ECRECOVER,
     DatabaseError, Evm, EvmTypes, Inspector,
 };
 use reth_evm::FrameValidationResult;
 use std::collections::BTreeSet;
-
-// `FRAMEPARAM` selector for the execution gas a frame used.
-const FRAMEPARAM_EXECUTION_GAS_USED: U256 = U256::from_limbs([0x0a, 0, 0, 0]);
 
 /// Enforces public validation-prefix policy independently of consensus execution.
 ///
@@ -258,17 +255,15 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             }
             // Checked here because a call that fails early never reaches `call`.
             op::STATICCALL => {
-                if let Some(word) = interp.stack().peek(1) {
-                    let target = Address::from_word(word.into());
-                    // EIP-8151 makes ECRECOVER read the signer's account.
-                    if target == SECP256K1_ECRECOVER::<T>().address() ||
-                        !interp.host().precompiles().contains(&target)
-                    {
-                        self.reject("STATICCALL to other than a stateless precompile")
-                    }
+                if let Some(target) = interp.stack().peek(1) &&
+                    !interp.host().is_pure_precompile(&Address::from_word(target.into()))
+                {
+                    self.reject("STATICCALL to other than a stateless precompile")
                 }
             }
-            op::FRAMEPARAM if interp.stack().peek(1) == Some(FRAMEPARAM_EXECUTION_GAS_USED) => {
+            op::FRAMEPARAM
+                if interp.stack().peek(1) == Some(U256::from(FRAMEPARAM_EXECUTION_GAS_USED)) =>
+            {
                 self.reject("execution gas used read in validation prefix")
             }
             _ => {}

@@ -725,3 +725,9 @@ alloy-transport-http = { git = "https://github.com/Rimeeeeee/alloy", rev = "c045
 alloy-transport-ipc = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
 alloy-transport-ws = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
 alloy-tx-macros = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
+
+# Temporary until https://github.com/Rimeeeeee/evm2/pull/23 is merged.
+[patch."https://github.com/Rimeeeeee/evm2"]
+evm2 = { git = "https://github.com/lean-apple/evm2", rev = "a842928d289eb4ca850b78e9b562448ea5344c79" }
+evm2-inspectors = { git = "https://github.com/lean-apple/evm2", rev = "a842928d289eb4ca850b78e9b562448ea5344c79" }
+evm2-jit = { git = "https://github.com/lean-apple/evm2", rev = "a842928d289eb4ca850b78e9b562448ea5344c79" }
