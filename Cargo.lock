@@ -7885,7 +7885,7 @@ dependencies = [
 [[package]]
 name = "reth-codecs"
 version = "0.9.0"
-source = "git+https://github.com/lean-apple/reth-core?rev=d95be457d98b0c0eaf67e4e6e8f001b87677934a#d95be457d98b0c0eaf67e4e6e8f001b87677934a"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=31ed815387f2d5114cc388dee8c6a4df8535af7f#31ed815387f2d5114cc388dee8c6a4df8535af7f"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -7905,7 +7905,7 @@ dependencies = [
 [[package]]
 name = "reth-codecs-derive"
 version = "0.9.0"
-source = "git+https://github.com/lean-apple/reth-core?rev=d95be457d98b0c0eaf67e4e6e8f001b87677934a#d95be457d98b0c0eaf67e4e6e8f001b87677934a"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=31ed815387f2d5114cc388dee8c6a4df8535af7f#31ed815387f2d5114cc388dee8c6a4df8535af7f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9751,7 +9751,7 @@ dependencies = [
 [[package]]
 name = "reth-primitives-traits"
 version = "0.9.0"
-source = "git+https://github.com/lean-apple/reth-core?rev=d95be457d98b0c0eaf67e4e6e8f001b87677934a#d95be457d98b0c0eaf67e4e6e8f001b87677934a"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=31ed815387f2d5114cc388dee8c6a4df8535af7f#31ed815387f2d5114cc388dee8c6a4df8535af7f"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10272,7 +10272,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-traits"
 version = "0.9.0"
-source = "git+https://github.com/lean-apple/reth-core?rev=d95be457d98b0c0eaf67e4e6e8f001b87677934a#d95be457d98b0c0eaf67e4e6e8f001b87677934a"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=31ed815387f2d5114cc388dee8c6a4df8535af7f#31ed815387f2d5114cc388dee8c6a4df8535af7f"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10860,7 +10860,7 @@ dependencies = [
 [[package]]
 name = "reth-zstd-compressors"
 version = "0.9.0"
-source = "git+https://github.com/lean-apple/reth-core?rev=d95be457d98b0c0eaf67e4e6e8f001b87677934a#d95be457d98b0c0eaf67e4e6e8f001b87677934a"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=31ed815387f2d5114cc388dee8c6a4df8535af7f#31ed815387f2d5114cc388dee8c6a4df8535af7f"
 dependencies = [
  "zstd",
 ]

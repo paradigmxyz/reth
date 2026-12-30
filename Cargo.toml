@@ -685,12 +685,12 @@ walkdir = "2.3.3"
 ipnet = "2.11"
 
 [patch.crates-io]
-# reth-core. Temporary fork until https://github.com/Rimeeeeee/reth-core/pull/14 is merged.
-reth-codecs = { git = "https://github.com/lean-apple/reth-core", rev = "d95be457d98b0c0eaf67e4e6e8f001b87677934a" }
-reth-codecs-derive = { git = "https://github.com/lean-apple/reth-core", rev = "d95be457d98b0c0eaf67e4e6e8f001b87677934a" }
-reth-primitives-traits = { git = "https://github.com/lean-apple/reth-core", rev = "d95be457d98b0c0eaf67e4e6e8f001b87677934a" }
-reth-rpc-traits = { git = "https://github.com/lean-apple/reth-core", rev = "d95be457d98b0c0eaf67e4e6e8f001b87677934a" }
-reth-zstd-compressors = { git = "https://github.com/lean-apple/reth-core", rev = "d95be457d98b0c0eaf67e4e6e8f001b87677934a" }
+# reth-core
+reth-codecs = { git = "https://github.com/Rimeeeeee/reth-core", rev = "31ed815387f2d5114cc388dee8c6a4df8535af7f" }
+reth-codecs-derive = { git = "https://github.com/Rimeeeeee/reth-core", rev = "31ed815387f2d5114cc388dee8c6a4df8535af7f" }
+reth-primitives-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "31ed815387f2d5114cc388dee8c6a4df8535af7f" }
+reth-rpc-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "31ed815387f2d5114cc388dee8c6a4df8535af7f" }
+reth-zstd-compressors = { git = "https://github.com/Rimeeeeee/reth-core", rev = "31ed815387f2d5114cc388dee8c6a4df8535af7f" }
 
 alloy-consensus = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
 alloy-consensus-any = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
