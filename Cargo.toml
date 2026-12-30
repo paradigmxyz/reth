@@ -451,9 +451,9 @@ reth-trie-sparse = { path = "crates/trie/sparse", default-features = false }
 reth-zstd-compressors = { version = "0.9.0", default-features = false }
 
 # evm2
-evm2 = { git = "https://github.com/Rimeeeeee/evm2", rev = "c94638eb75f22cec2189433cbfd2b74720455426", default-features = false }
-evm2-inspectors = { git = "https://github.com/Rimeeeeee/evm2", rev = "c94638eb75f22cec2189433cbfd2b74720455426", default-features = false }
-evm2-jit = { git = "https://github.com/Rimeeeeee/evm2", rev = "c94638eb75f22cec2189433cbfd2b74720455426", default-features = false }
+evm2 = { git = "https://github.com/Rimeeeeee/evm2", rev = "e1ddff55cb7644aea248eb1a88603436da52000d", default-features = false }
+evm2-inspectors = { git = "https://github.com/Rimeeeeee/evm2", rev = "e1ddff55cb7644aea248eb1a88603436da52000d", default-features = false }
+evm2-jit = { git = "https://github.com/Rimeeeeee/evm2", rev = "e1ddff55cb7644aea248eb1a88603436da52000d", default-features = false }
 
 # eth
 alloy-dyn-abi = "1.8.1"
@@ -685,12 +685,12 @@ walkdir = "2.3.3"
 ipnet = "2.11"
 
 [patch.crates-io]
-# reth-core
-reth-codecs = { git = "https://github.com/Rimeeeeee/reth-core", rev = "5ef8780e5adf440f36ed7ea1ab8525723cb4862f" }
-reth-codecs-derive = { git = "https://github.com/Rimeeeeee/reth-core", rev = "5ef8780e5adf440f36ed7ea1ab8525723cb4862f" }
-reth-primitives-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "5ef8780e5adf440f36ed7ea1ab8525723cb4862f" }
-reth-rpc-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "5ef8780e5adf440f36ed7ea1ab8525723cb4862f" }
-reth-zstd-compressors = { git = "https://github.com/Rimeeeeee/reth-core", rev = "5ef8780e5adf440f36ed7ea1ab8525723cb4862f" }
+# reth-core. Temporary fork until https://github.com/Rimeeeeee/reth-core/pull/14 is merged.
+reth-codecs = { git = "https://github.com/lean-apple/reth-core", rev = "d95be457d98b0c0eaf67e4e6e8f001b87677934a" }
+reth-codecs-derive = { git = "https://github.com/lean-apple/reth-core", rev = "d95be457d98b0c0eaf67e4e6e8f001b87677934a" }
+reth-primitives-traits = { git = "https://github.com/lean-apple/reth-core", rev = "d95be457d98b0c0eaf67e4e6e8f001b87677934a" }
+reth-rpc-traits = { git = "https://github.com/lean-apple/reth-core", rev = "d95be457d98b0c0eaf67e4e6e8f001b87677934a" }
+reth-zstd-compressors = { git = "https://github.com/lean-apple/reth-core", rev = "d95be457d98b0c0eaf67e4e6e8f001b87677934a" }
 
 alloy-consensus = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
 alloy-consensus-any = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
@@ -725,9 +725,3 @@ alloy-transport-http = { git = "https://github.com/Rimeeeeee/alloy", rev = "c045
 alloy-transport-ipc = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
 alloy-transport-ws = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
 alloy-tx-macros = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
-
-# Temporary until https://github.com/Rimeeeeee/evm2/pull/23 is merged.
-[patch."https://github.com/Rimeeeeee/evm2"]
-evm2 = { git = "https://github.com/lean-apple/evm2", rev = "c999b14c71b26da3f373556a553ba6b7821189fe" }
-evm2-inspectors = { git = "https://github.com/lean-apple/evm2", rev = "c999b14c71b26da3f373556a553ba6b7821189fe" }
-evm2-jit = { git = "https://github.com/lean-apple/evm2", rev = "c999b14c71b26da3f373556a553ba6b7821189fe" }
