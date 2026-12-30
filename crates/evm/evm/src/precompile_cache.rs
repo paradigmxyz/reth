@@ -209,6 +209,10 @@ where
         self.inner.precompile_ids()
     }
 
+    fn precompile_id(&self, address: &Address) -> Option<PrecompileId> {
+        self.inner.precompile_id(address)
+    }
+
     fn move_precompiles(
         &mut self,
         moves: &[(Address, Address)],
@@ -477,6 +481,8 @@ mod tests {
         assert!(evm.precompiles().contains(&custom));
         assert!(!evm.precompiles().contains(&identity));
         assert!(!evm.precompiles().contains(&standard));
+        assert_eq!(evm.precompiles().precompile_id(&moved), Some(PrecompileId::Sha256));
+        assert_eq!(evm.precompiles().precompile_id(&standard), None);
         // The cache forwards the inner warm set, which keeps the addresses from before the move.
         let mut warm = PrewarmSet::new();
         evm.precompiles().warm_addresses(&mut warm);
