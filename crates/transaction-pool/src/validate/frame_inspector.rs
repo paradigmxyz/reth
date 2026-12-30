@@ -378,23 +378,36 @@ mod tests {
         }
     }
 
-    // Runs `code` followed by an approval as the sender's VERIFY frame.
+    // Runs `code` followed by an approval as the sender's VERIFY frame, after an expiry frame.
     fn wallet_error(code: &[u8]) -> Option<&'static str> {
         let sender = Address::repeat_byte(1);
         let payload = TxEip8141 {
             chain_id: 1,
             sender,
-            frames: vec![Frame {
-                mode: FrameMode::Verify,
-                flags: 3,
-                limits: FrameLimits { execution: 50_000, state: 0 },
-                ..Default::default()
-            }],
+            frames: vec![
+                Frame {
+                    mode: FrameMode::Verify,
+                    target: EXPIRY_VERIFIER.into(),
+                    limits: FrameLimits { execution: 10_000, state: 0 },
+                    data: Bytes::from(vec![0xff; 8]),
+                    ..Default::default()
+                },
+                Frame {
+                    mode: FrameMode::Verify,
+                    flags: 3,
+                    limits: FrameLimits { execution: 50_000, state: 0 },
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
         let mut db = InMemoryDB::default();
         let wallet = [code, &[op::PUSH1, 3, op::PUSH0, op::PUSH0, op::APPROVE]].concat();
-        for (address, code) in [(sender, wallet), (Address::repeat_byte(2), vec![op::STOP])] {
+        for (address, code) in [
+            (sender, wallet),
+            (Address::repeat_byte(2), vec![op::STOP]),
+            (EXPIRY_VERIFIER, EXPIRY_VERIFIER_RUNTIME.to_vec()),
+        ] {
             db.insert_account_info(
                 &address,
                 AccountInfo::default().with_code(Bytecode::new_legacy(code.into())),
@@ -410,7 +423,7 @@ mod tests {
         let policy = FrameValidationPolicy::new(&payload).unwrap();
         evm.set_inspector(FrameValidationInspector::new(sender, policy));
         let tx = Recovered::new_unchecked(TxEnvelope::Eip8141(payload), sender);
-        let approved = evm.validate_frame_prefix(&tx, 1).is_ok_and(|result| result.sender_approved);
+        let approved = evm.validate_frame_prefix(&tx, 2).is_ok_and(|result| result.sender_approved);
         let error = evm.clear_inspector_as::<FrameValidationInspector>().unwrap().error();
         assert_eq!(approved, error.is_none());
         error
@@ -527,7 +540,7 @@ mod tests {
             (vec![op::ADDRESS, op::EXTCODESIZE, op::POP], code_read),
             (vec![op::ADDRESS, op::EXTCODEHASH, op::POP], code_read),
             (vec![op::PUSH0, op::PUSH0, op::PUSH0, op::ADDRESS, op::EXTCODECOPY], code_read),
-            // Selector 1 reads the execution gas limit of frame 0.
+            // Selector 1 reads the execution gas limit of the completed expiry frame.
             (vec![op::PUSH1, 1, op::PUSH0, op::FRAMEPARAM, op::POP], None),
             (
                 vec![op::PUSH1, 0x0a, op::PUSH0, op::FRAMEPARAM, op::POP],
