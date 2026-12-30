@@ -177,7 +177,7 @@ impl Peer {
         self.remove_after_disconnect && !self.is_trusted()
     }
 
-    /// Returns whether the last dials of this basic peer failed, so its address may be outdated.
+    /// Returns whether recent connections to this basic peer failed, so it may have moved.
     ///
     /// An outbound session proves the address, and the operator picks the ones of static and
     /// trusted peers.

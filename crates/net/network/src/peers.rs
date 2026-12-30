@@ -1014,7 +1014,7 @@ impl PeersManager {
     ///
     /// If `enforce_enr_fork_id` is set, an unknown peer is only added once a record carries its
     /// `fork_id`. A known peer keeps the parts of its dial address that `trust` doesn't cover,
-    /// unless its dials fail.
+    /// but a failing basic peer also takes a new IP from [`AddrTrust::Port`].
     pub(crate) fn add_discovered_peer(
         &mut self,
         peer_id: PeerId,
@@ -1029,6 +1029,7 @@ impl PeersManager {
             .filter(|peer| !(peer.state.is_incoming() && peer.remove_after_disconnect));
         let addr = match (known, trust) {
             (Some(peer), AddrTrust::Referred) => peer.addr,
+            // An ignored IP isn't offered again until discv5, DNS or a discv4 eviction.
             (Some(peer), AddrTrust::Port)
                 if !peer.may_have_moved() &&
                     peer.addr.tcp().ip().to_canonical() != addr.tcp().ip().to_canonical() =>
