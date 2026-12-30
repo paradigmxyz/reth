@@ -133,20 +133,27 @@ mod tests {
     use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction};
     use alloy_eips::{
         eip2718::{Decodable2718, Encodable2718},
+        eip2935::{HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
         eip4844::{Blob, Bytes48},
         eip8141::{Frame, FrameAddress, FrameLimits, FrameMode, MAX_FRAME_FEE},
     };
     use alloy_primitives::{bytes, map::AddressMap, Address, Bytes, Signature, U256};
     use alloy_rpc_types_eth::{
-        request::TransactionRequest, state::EvmOverrides, BlockOverrides, FrameRequest,
+        request::TransactionRequest,
+        state::{AccountOverride, EvmOverrides, StateOverride},
+        BlockOverrides, FrameRequest,
     };
-    use evm2::{interpreter::GasTracker, precompiles::frame_verifiers};
+    use evm2::{
+        interpreter::{opcode::op, GasTracker},
+        precompiles::frame_verifiers,
+    };
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, DEV};
+    use reth_concurrency::sync::atomic::{AtomicBool, Ordering};
     use reth_ethereum_primitives::TransactionSigned;
-    use reth_evm::SenderRecoveryCache;
+    use reth_evm::{NextBlockEnvAttributes, SenderRecoveryCache};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
-    use reth_primitives_traits::SignedTransaction;
+    use reth_primitives_traits::{SealedHeader, SignedTransaction};
     use reth_provider::{
         test_utils::{ExtendedAccount, MockEthProvider},
         ChainSpecProvider,
@@ -154,6 +161,7 @@ mod tests {
     use reth_rpc_eth_api::{
         helpers::{
             config::{EthConfigApiServer, EthConfigHandler},
+            pending_block::{BuildPendingEnv, PendingEnvBuilder},
             EthCall, SpawnBlocking,
         },
         node::RpcNodeCoreAdapter,
@@ -1137,16 +1145,23 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn fill_frame_transaction_rejects_missing_limits_with_supplied_proof() {
+    async fn frame_estimation_rejects_missing_limits_with_supplied_proof() {
         let address = Address::random();
         let api = mock_frame_eth_api(AddressMap::from_iter([(
             address,
             ExtendedAccount::new(0, U256::MAX),
         )]));
-        let request = serde_json::from_value(serde_json::json!({
+        let request: TransactionRequest = serde_json::from_value(serde_json::json!({
             "type":"0x6", "from":address, "frames":[proof_request(address, &[1]), {"mode":"0x1", "flags":"0x3", "data":"0x"}]
         }))
         .unwrap();
+        assert_eq!(
+            EthCall::create_access_list_at(&api, request.clone(), None, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "signed frame transactions must include both frame gas limits"
+        );
         assert_eq!(
             api.fill_transaction(request).await.unwrap_err().to_string(),
             "signed frame transactions must include their sender, nonce, chainId, frames, and fees before filling"
@@ -1186,17 +1201,21 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn fill_frame_transaction_does_not_replace_explicit_zero_execution() {
+    async fn frame_estimation_does_not_replace_explicit_zero_execution() {
         let address = Address::random();
         let api = mock_frame_eth_api(AddressMap::from_iter([(
             address,
             ExtendedAccount::new(0, U256::MAX),
         )]));
-        let request = serde_json::from_value(serde_json::json!({
+        let request: TransactionRequest = serde_json::from_value(serde_json::json!({
             "type":"0x6", "from":address, "frames":[proof_request(address, &[]), {"mode":"0x1", "flags":"0x3", "data":"0x", "executionGas":"0x0"}]
         })).unwrap();
+        let access_list_error =
+            EthCall::create_access_list_at(&api, request.clone(), None, None).await.unwrap_err();
+        let fill_error = api.fill_transaction(request).await.unwrap_err();
+        assert_eq!(access_list_error.to_string(), fill_error.to_string());
         assert!(matches!(
-            api.fill_transaction(request).await.unwrap_err(),
+            fill_error,
             EthApiError::InvalidTransaction(
                 reth_rpc_eth_types::RpcInvalidTransactionError::FrameTransaction(
                     evm2::registry::HandlerError::InvalidFrameTransaction(
@@ -1483,6 +1502,98 @@ mod tests {
             let error = api.sign_transaction(request).await.unwrap_err();
             assert!(matches!(error, EthApiError::InvalidParams(message)
                 if message == "EIP-8141 transaction request contains non-canonical outer fields"));
+        }
+    }
+
+    #[derive(Default)]
+    struct ChangingRandao(AtomicBool);
+
+    impl PendingEnvBuilder<EthEvmConfig> for ChangingRandao {
+        fn pending_env_attributes(
+            &self,
+            parent: &SealedHeader<Header>,
+            overrides: Option<&BlockOverrides>,
+        ) -> Result<NextBlockEnvAttributes, EthApiError> {
+            let mut attrs = NextBlockEnvAttributes::build_pending_env(parent, overrides);
+            attrs.prev_randao = if self.0.swap(true, Ordering::Relaxed) {
+                B256::ZERO
+            } else {
+                B256::with_last_byte(0x80)
+            };
+            Ok(attrs)
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_estimates_frame_limits_with_state_overrides() {
+        let sender = Address::repeat_byte(0x11);
+        let target = Address::repeat_byte(0x22);
+        // Use the history contract's parent hash as a storage key in the target.
+        let mut code = vec![op::PUSH1, 32, op::PUSH0, op::PUSH1, 32, op::PUSH0, op::PUSH20];
+        code.extend_from_slice(HISTORY_STORAGE_ADDRESS.as_slice());
+        code.extend_from_slice(&[
+            op::GAS,
+            op::STATICCALL,
+            op::POP,
+            op::PUSH0,
+            op::MLOAD,
+            op::SLOAD,
+            op::STOP,
+        ]);
+        let accounts = AddressMap::from_iter([
+            (sender, ExtendedAccount::new(0, U256::MAX)),
+            (target, ExtendedAccount::new(0, U256::ZERO).with_bytecode(code.into())),
+            (
+                HISTORY_STORAGE_ADDRESS,
+                ExtendedAccount::new(1, U256::ZERO).with_bytecode(HISTORY_STORAGE_CODE.clone()),
+            ),
+        ]);
+        let api =
+            mock_eth_api_builder(accounts, ChainSpecBuilder::mainnet().bogota_activated().build())
+                .with_pending_env_builder(ChangingRandao::default())
+                .build();
+        // MLOAD(PREVRANDAO) before approval costs more in the first pending environment.
+        // Looking up pending again for estimation would give VERIFY too little gas.
+        let overrides = StateOverride::from_iter([(
+            sender,
+            AccountOverride { code: Some(bytes!("44515060035f5faa00")), ..Default::default() },
+        )]);
+        let parent_hash =
+            api.provider().sealed_header_by_id(BlockId::latest()).unwrap().unwrap().hash();
+        assert_ne!(parent_hash, B256::ZERO);
+        for (at, execution_gas, state_gas, expected_key) in [
+            (None, None, None, B256::ZERO),
+            (Some(BlockId::pending()), None, None, parent_hash),
+            (Some(BlockId::pending()), Some(100_000), Some(0), parent_hash),
+        ] {
+            let request = TransactionRequest {
+                from: Some(sender),
+                frames: Some(vec![
+                    FrameRequest {
+                        mode: FrameMode::Verify,
+                        flags: 3,
+                        execution_gas,
+                        state_gas: Some(0),
+                        ..Default::default()
+                    },
+                    FrameRequest {
+                        mode: FrameMode::Default,
+                        target: target.into(),
+                        // Keep inner-call gas fixed while estimating the VERIFY limit.
+                        execution_gas: Some(100_000),
+                        state_gas,
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            };
+            let result = EthCall::create_access_list_at(&api, request, at, Some(overrides.clone()))
+                .await
+                .unwrap();
+            assert_eq!(result.error, None);
+            assert!(result.gas_used > U256::ZERO);
+            let entry = result.access_list.0.iter().find(|item| item.address == target).unwrap();
+            assert_eq!(entry.storage_keys, vec![expected_key]);
         }
     }
 
