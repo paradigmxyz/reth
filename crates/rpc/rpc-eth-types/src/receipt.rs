@@ -131,6 +131,10 @@ where
     type RpcLog = Log;
     type Error = EthApiError;
 
+    fn blob_gas_price(&self, timestamp: u64, excess_blob_gas: u64) -> Option<u128> {
+        Some(self.chain_spec.blob_params_at_timestamp(timestamp)?.calc_blob_fee(excess_blob_gas))
+    }
+
     fn convert_log(
         &self,
         log: Log,
@@ -169,6 +173,7 @@ mod tests {
         },
     };
     use alloy_primitives::{bytes, Sealable, Signature, B256};
+    use reth_chainspec::MAINNET;
     use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
     use reth_primitives_traits::Recovered;
 
@@ -290,6 +295,7 @@ mod tests {
 
     #[test]
     fn ordinary_receipt_effective_gas_prices_are_unchanged() {
+        let converter = EthReceiptConverter::new(MAINNET.clone());
         for (tx, expected) in [
             (
                 TransactionSigned::Legacy(
@@ -311,19 +317,16 @@ mod tests {
                 9,
             ),
         ] {
-            let converter = EthReceiptConverter::new(Arc::new(()));
-            let rpc = build_receipt::<EthPrimitives, _>(
-                ConvertReceiptInput {
+            let receipts = converter
+                .convert_receipts(vec![ConvertReceiptInput::<EthPrimitives> {
                     receipt: Receipt::standard(tx.tx_type(), true, 21_000, vec![]),
                     tx: Recovered::new_unchecked(&tx, Address::repeat_byte(1)),
                     gas_used: 21_000,
                     next_log_index: 0,
                     meta: TransactionMeta { base_fee: Some(7), ..Default::default() },
-                },
-                None,
-                &converter.build_rpc_receipt,
-            );
-            assert_eq!(rpc.effective_gas_price, U256::from(expected));
+                }])
+                .unwrap();
+            assert_eq!(receipts[0].effective_gas_price, U256::from(expected));
         }
     }
 

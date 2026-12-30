@@ -5,7 +5,7 @@ use crate::{
 use alloy_consensus::{
     error::ValueError,
     transaction::{Recovered, TxEip4844Variant},
-    TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxEip8141, TxLegacy, TxType,
+    Transaction, TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxEip8141, TxLegacy, TxType,
 };
 use alloy_eips::eip8141::{TransactionFees, MAX_FRAME_FEE};
 use alloy_primitives::{Address, TxKind, U256};
@@ -15,13 +15,15 @@ use alloy_rpc_types_eth::{
 use core::error;
 use dyn_clone::DynClone;
 use evm2::ethereum::{RecoveredTxEnvelope, TxEnvelope};
-use reth_evm::{ConfigureEvm, EvmEnv, EvmEnvFor, TxEnvFor};
+use reth_evm::{execute::frame_transaction_gas_price, ConfigureEvm, EvmEnv, EvmEnvFor, TxEnvFor};
 use reth_primitives_traits::{
     BlockTy, HeaderTy, NodePrimitives, RecoveredBlock, SealedHeader, SealedHeaderFor,
     TransactionMeta, TxTy,
 };
 use reth_rpc_traits::{FromConsensusHeader, FromConsensusTx, TryIntoSimTx, TxInfoMapper};
-use std::{borrow::Cow, convert::Infallible, error::Error, fmt, fmt::Debug, marker::PhantomData};
+use std::{
+    any::Any, borrow::Cow, convert::Infallible, error::Error, fmt, fmt::Debug, marker::PhantomData,
+};
 
 /// Input for [`RpcConvert::convert_receipts`].
 #[derive(Debug, Clone)]
@@ -48,6 +50,11 @@ pub trait ReceiptConverter<N: NodePrimitives>: Debug + 'static {
 
     /// Error that may occur during conversion.
     type Error;
+
+    /// Returns the blob base fee for this block, if the network uses blob fees.
+    fn blob_gas_price(&self, _timestamp: u64, _excess_blob_gas: u64) -> Option<u128> {
+        None
+    }
 
     /// Converts an RPC log using its primitive receipt and block header.
     fn convert_log(
@@ -162,6 +169,17 @@ pub trait RpcConvert: Send + Sync + Unpin + Debug + DynClone + 'static {
         tx: Recovered<TxTy<Self::Primitives>>,
         tx_info: TransactionInfo,
     ) -> Result<RpcTransaction<Self::Network>, Self::Error>;
+
+    /// Fills a transaction with the block's excess blob gas for shared fee budgets.
+    /// Without blob context this is equivalent to [`Self::fill`].
+    fn fill_with_excess_blob_gas(
+        &self,
+        tx: Recovered<TxTy<Self::Primitives>>,
+        tx_info: TransactionInfo,
+        _excess_blob_gas: Option<u64>,
+    ) -> Result<RpcTransaction<Self::Network>, Self::Error> {
+        self.fill(tx, tx_info)
+    }
 
     /// Builds a fake transaction from a transaction request for inclusion into block built in
     /// `eth_simulateV1`.
@@ -989,6 +1007,28 @@ where
         let tx_info = self.mapper.try_map(&tx, tx_info)?;
 
         self.rpc_tx_converter.convert_rpc_tx(tx, signer, tx_info).map_err(Into::into)
+    }
+
+    fn fill_with_excess_blob_gas(
+        &self,
+        tx: Recovered<TxTy<N>>,
+        tx_info: TransactionInfo,
+        excess_blob_gas: Option<u64>,
+    ) -> Result<Network::TransactionResponse, Self::Error> {
+        let mut rpc_tx = self.fill(tx, tx_info)?;
+        // Update Alloy's Ethereum response without changing custom networks' transaction types.
+        if let Some(tx) =
+            (&mut rpc_tx as &mut dyn Any).downcast_mut::<alloy_rpc_types_eth::Transaction>() &&
+            let Some(frame) = tx.inner.frame_transaction() &&
+            let Some(blob_gas) = frame.blob_gas_used().filter(|gas| *gas > 0) &&
+            let (Some(base_fee), Some(timestamp), Some(excess)) =
+                (tx_info.base_fee, tx_info.block_timestamp, excess_blob_gas) &&
+            let Some(price) = self.receipt_converter.blob_gas_price(timestamp, excess)
+        {
+            let charge = U256::from(blob_gas) * U256::from(price);
+            tx.effective_gas_price = Some(frame_transaction_gas_price(frame, base_fee, charge));
+        }
+        Ok(rpc_tx)
     }
 
     fn build_simulate_v1_transaction(

@@ -544,17 +544,20 @@ mod tests {
         sim_bundle::{EthSimBundle, EthSimBundleError},
         EthBundle,
     };
-    use alloy_consensus::{Block, BlockBody, Header, TxEip1559, TxLegacy};
+    use alloy_consensus::{
+        Block, BlockBody, Header, ReceiptEnvelope, TxEip1559, TxEip8141, TxLegacy,
+    };
     use alloy_eips::{
         eip2718::Encodable2718,
         eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
         eip4844::DATA_GAS_PER_BLOB,
         eip7702::Authorization,
+        eip8141::{Frame, FrameLimits, FrameMode, FrameReceiptPayload, TransactionFees},
         BlockId, BlockNumberOrTag,
     };
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_network::TransactionBuilder;
-    use alloy_primitives::{Address, Bytes, Signature, TxKind, B256, U256, U64};
+    use alloy_primitives::{Address, Bytes, Sealable, Signature, TxKind, B256, U256, U64};
     use alloy_rpc_types::FeeHistory;
     use alloy_rpc_types_eth::{
         error::EthRpcErrorCode,
@@ -566,14 +569,21 @@ mod tests {
         BundleItem, EthCallBundle, Inclusion, MevSendBundle, ProtocolVersion, SimBundleOverrides,
     };
     use alloy_rpc_types_trace::{parity::TraceType, tracerequest::TraceCallRequest};
-    use evm2::{evm::CacheDB, AccountInfo};
+    use evm2::{
+        evm::{
+            CacheDB, BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS,
+            BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS,
+            VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, WITHDRAWAL_REQUEST_ADDRESS,
+        },
+        AccountInfo,
+    };
     use jsonrpsee_types::error::{INTERNAL_ERROR_CODE, INVALID_PARAMS_CODE, SERVER_IS_BUSY_CODE};
     use rand::Rng;
     use reth_chain_state::CanonStateSubscriptions;
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, ChainSpecProvider, EthChainSpec};
     use reth_db_api::{tables, transaction::DbTxMut};
     use reth_db_common::init::{init_genesis, init_genesis_with_settings};
-    use reth_ethereum_primitives::TransactionSigned;
+    use reth_ethereum_primitives::{Receipt, TransactionSigned};
     use reth_evm::{ConfigureEvm, EvmEnvFor, TxEnvFor};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
@@ -600,8 +610,8 @@ mod tests {
         EthApiServer,
     };
     use reth_rpc_eth_types::{
-        receipt::EthReceiptConverter, simulate::EthSimulateError, EthConfig, EthStateCacheConfig,
-        GasPriceOracleConfig, RpcInvalidTransactionError,
+        receipt::EthReceiptConverter, simulate::EthSimulateError, CachedTransaction, EthConfig,
+        EthStateCacheConfig, GasPriceOracleConfig, RpcInvalidTransactionError,
     };
     use reth_rpc_server_types::constants::{
         gas_oracle::MAX_REWARD_PERCENTILE_COUNT, DEFAULT_MAX_CALL_MANY_CALLS,
@@ -2044,6 +2054,144 @@ mod tests {
 
         api.get_block_access_list(block_hash.into()).await.unwrap().unwrap();
         assert!(api.cache().get_bal(block_hash).await.unwrap().is_some());
+    }
+
+    #[reth_concurrency::test]
+    async fn frame_gas_price_reserves_blob_charge_across_lookups() {
+        let spec = ChainSpecBuilder::mainnet().bogota_activated().build();
+        let excess = 20_000_000;
+        let blob_price = spec.blob_params_at_timestamp(1).unwrap().calc_blob_fee(excess);
+        let provider = MockEthProvider::default().with_chain_spec(spec);
+        let mut frame = TxEip8141 {
+            chain_id: 1,
+            sender: Address::repeat_byte(0xaa),
+            frames: vec![Frame {
+                mode: FrameMode::Verify,
+                flags: 3,
+                limits: FrameLimits { execution: 80_000, state: 0 },
+                ..Default::default()
+            }],
+            blob_versioned_hashes: vec![B256::repeat_byte(1)],
+            ..Default::default()
+        };
+        // The budget covers exactly the reserved execution gas and the blob charge.
+        let reserved = frame.calculate_gas_limit();
+        frame.fees = TransactionFees {
+            max_fee: U256::from(reserved * 10) +
+                U256::from(DATA_GAS_PER_BLOB) * U256::from(blob_price),
+            max_priority_fee_per_gas: U256::from(2),
+        };
+        let gas_used = reserved * 9 / 10;
+        let receipt = Receipt::from(ReceiptEnvelope::Eip8141(
+            FrameReceiptPayload {
+                cumulative_gas_used: gas_used,
+                payer: frame.sender,
+                frame_receipts: vec![],
+            }
+            .into(),
+        ));
+        let sender = frame.sender;
+        provider.add_account(sender, ExtendedAccount::new(1, U256::ZERO));
+        let pending_price = frame.fees.max_fee / U256::from(reserved);
+        let mut request: TransactionRequest = frame.clone().into();
+        let tx = TransactionSigned::Eip8141(frame.seal_slow());
+        let hash = *tx.tx_hash();
+        let header = Header {
+            number: 1,
+            timestamp: 1,
+            gas_limit: 30_000_000,
+            gas_used,
+            base_fee_per_gas: Some(10),
+            excess_blob_gas: Some(excess),
+            blob_gas_used: Some(DATA_GAS_PER_BLOB),
+            parent_beacon_block_root: Some(B256::ZERO),
+            ..Default::default()
+        };
+        let block_hash = header.hash_slow();
+        provider.add_block(
+            block_hash,
+            Block { header, body: BlockBody { transactions: vec![tx], ..Default::default() } },
+        );
+        provider.add_receipts(1, vec![receipt]);
+        for address in [
+            WITHDRAWAL_REQUEST_ADDRESS,
+            CONSOLIDATION_REQUEST_ADDRESS,
+            BUILDER_DEPOSIT_REQUEST_ADDRESS,
+            BUILDER_EXIT_REQUEST_ADDRESS,
+            VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
+            BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
+        ] {
+            provider.add_account(
+                address,
+                ExtendedAccount::new(1, U256::ZERO).with_bytecode(alloy_primitives::bytes!("00")),
+            );
+        }
+        let api = build_test_eth_api(provider);
+        let by_hash = EthApiServer::transaction_by_hash(&api, hash).await.unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&by_hash).unwrap()["gasPrice"], "0xa");
+        let receipt = EthTransactions::transaction_receipt(&api, hash).await.unwrap().unwrap();
+        assert_eq!(by_hash.effective_gas_price, Some(receipt.effective_gas_price));
+
+        let id = BlockId::number(1);
+        let block = EthBlocks::rpc_block(&api, id, true).await.unwrap().unwrap();
+        assert_eq!(block.transactions.txns().next(), Some(&by_hash));
+        assert_eq!(
+            EthTransactions::transaction_by_block_and_tx_index(&api, id, 0).await.unwrap().as_ref(),
+            Some(&by_hash)
+        );
+        let by_sender =
+            EthTransactions::get_transaction_by_sender_and_nonce(&api, sender, 0, false)
+                .await
+                .unwrap();
+        assert_eq!(by_sender.as_ref(), Some(&by_hash));
+        let cached = api.cache().get_maybe_block(block_hash).await.unwrap().unwrap();
+        let source =
+            CachedTransaction::<_, Receipt>::new(cached, 0, None).to_transaction_source().unwrap();
+        let pending = api.converter().fill_pending(source.clone().into_recovered()).unwrap();
+        assert_eq!(pending.effective_gas_price, Some(pending_price));
+        assert_eq!(source.into_transaction(api.converter()).unwrap(), by_hash);
+
+        for (validation, blob_base_fee) in
+            [(false, None), (false, Some(U256::from(3))), (true, Some(U256::from(3)))]
+        {
+            // Leave exactly one wei per reserved gas after the actual simulation blob charge.
+            request.max_fee = Some(
+                U256::from(reserved) +
+                    U256::from(DATA_GAS_PER_BLOB) * blob_base_fee.unwrap_or_default(),
+            );
+            let payload = SimulatePayload {
+                validation,
+                return_full_transactions: true,
+                block_state_calls: vec![SimBlock {
+                    block_overrides: Some(BlockOverrides {
+                        base_fee: Some(U256::ZERO),
+                        blob_base_fee,
+                        ..Default::default()
+                    }),
+                    state_overrides: Some(StateOverride::from_iter([(
+                        sender,
+                        AccountOverride {
+                            balance: Some(U256::MAX),
+                            nonce: Some(0),
+                            // Store GASPRICE and approve with its 32-byte return data.
+                            code: Some(alloy_primitives::bytes!("3a5f52600360205faa")),
+                            ..Default::default()
+                        },
+                    )])),
+                    calls: vec![request.clone()],
+                }],
+                ..Default::default()
+            };
+            let blocks = EthCall::simulate_v1(&api, payload, Some(id)).await.unwrap();
+            let call = &blocks[0].calls[0];
+            assert!(call.status, "{call:?}");
+            let gas_price = U256::from_be_slice(&call.return_data);
+            assert_eq!(gas_price, U256::ONE);
+            assert_eq!(
+                blocks[0].inner.transactions.txns().next().unwrap().effective_gas_price,
+                Some(gas_price)
+            );
+        }
     }
 
     #[reth_concurrency::test]

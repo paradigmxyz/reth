@@ -33,6 +33,8 @@ pub enum TransactionSource<T = TransactionSigned> {
         block_timestamp: u64,
         /// base fee of the block.
         base_fee: Option<u64>,
+        /// Excess blob gas of the block.
+        excess_blob_gas: Option<u64>,
     },
 }
 
@@ -54,24 +56,9 @@ impl<T: SignedTransaction> TransactionSource<T> {
     {
         match self {
             Self::Pool(tx) => resp_builder.fill_pending(tx),
-            Self::Block {
-                transaction,
-                index,
-                block_hash,
-                block_number,
-                block_timestamp,
-                base_fee,
-            } => {
-                let tx_info = TransactionInfo {
-                    hash: Some(*transaction.tx_hash()),
-                    index: Some(index),
-                    block_hash: Some(block_hash),
-                    block_number: Some(block_number),
-                    block_timestamp: Some(block_timestamp),
-                    base_fee,
-                };
-
-                resp_builder.fill(transaction, tx_info)
+            Self::Block { excess_blob_gas, .. } => {
+                let (transaction, tx_info) = self.split();
+                resp_builder.fill_with_excess_blob_gas(transaction, tx_info, excess_blob_gas)
             }
         }
     }
@@ -90,6 +77,7 @@ impl<T: SignedTransaction> TransactionSource<T> {
                 block_number,
                 block_timestamp,
                 base_fee,
+                ..
             } => {
                 let hash = *transaction.tx_hash();
                 (
