@@ -55,6 +55,7 @@ where
         prague_time => Prague,
         osaka_time => Osaka,
         amsterdam_time => Amsterdam,
+        heze_time => Heze,
         bogota_time => Bogota,
         bpo1_time => Bpo1,
         bpo2_time => Bpo2,
@@ -151,12 +152,23 @@ mod tests {
     fn genesis_config_fields_are_kept() {
         let mut genesis = MAINNET.genesis().clone();
         genesis.config.chain_id = 1337;
+        genesis.config.heze_time = Some(10);
+        genesis.config.bogota_time = Some(20);
         genesis.config.extra_fields.insert("custom".to_string(), serde_json::json!(true));
         let spec = ChainSpec::from(genesis);
 
         let config = chain_config(&spec);
         assert_eq!(config.chain_id, 1337);
-        assert_eq!(config.extra_fields.get("custom"), Some(&serde_json::json!(true)));
+        assert_eq!(config.heze_time, Some(10));
+        assert_eq!(config.bogota_time, Some(20));
+        assert!(!spec.is_heze_active_at_timestamp(9));
+        assert!(spec.is_heze_active_at_timestamp(10));
+        let restored = ChainSpec::from(alloy_genesis::Genesis { config, ..Default::default() });
+        assert!(restored.is_heze_active_at_timestamp(10));
+        assert_eq!(
+            chain_config(&restored).extra_fields.get("custom"),
+            Some(&serde_json::json!(true))
+        );
     }
 
     #[test]
