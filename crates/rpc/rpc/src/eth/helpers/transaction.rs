@@ -235,11 +235,11 @@ mod tests {
         for (name, address) in [
             (
                 "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
-                "0x8874c93c00294137fc7f76089058d1cdf40a8483",
+                "0x8b60b223eedaaffd3d87794c0233a8cb540a8483",
             ),
             (
                 "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
-                "0xb02e5e352e1abbd14ebb6968110cac90270b8483",
+                "0xfda7e1f25b9142e1e4e3e2b01cf8be40620b8483",
             ),
         ] {
             assert!(config["current"]["systemContracts"].get(name).is_none());
