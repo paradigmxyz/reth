@@ -24,8 +24,8 @@ where
     let ConvertReceiptInput { tx, meta, receipt, gas_used, next_log_index } = input;
     let from = tx.signer();
 
-    let blob_gas_used = tx.blob_gas_used();
-    // Blob gas price should only be present if the transaction is a blob transaction
+    // A frame transaction can carry an empty list of blob hashes.
+    let blob_gas_used = tx.blob_gas_used().filter(|gas| *gas > 0);
     let blob_gas_price =
         blob_gas_used.and_then(|_| Some(blob_params?.calc_blob_fee(meta.excess_blob_gas?)));
 
@@ -265,6 +265,15 @@ mod tests {
                 assert_eq!(rpc.effective_gas_price, U256::from(expected * GWEI));
             }
         }
+    }
+
+    #[test]
+    fn frame_receipt_omits_blob_fields_without_blobs() {
+        let rpc =
+            frame_rpc_receipt(frame_with_gas_limit(100_000), 50_000, 1, Some(BlobParams::cancun()));
+        let json = serde_json::to_value(rpc).unwrap();
+        assert!(json.get("blobGasUsed").is_none());
+        assert!(json.get("blobGasPrice").is_none());
     }
 
     #[test]
