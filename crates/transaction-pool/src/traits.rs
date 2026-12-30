@@ -2069,9 +2069,7 @@ impl<T: InMemorySize> InMemorySize for EthPooledTransaction<T> {
                     metadata.dependencies.accounts.capacity() * std::mem::size_of::<Address>() +
                     metadata.dependencies.code.capacity() * std::mem::size_of::<Address>() +
                     metadata.dependencies.storage.capacity() *
-                        std::mem::size_of::<(Address, U256)>() +
-                    metadata.dependencies.signers.capacity() *
-                        std::mem::size_of::<crate::validate::FrameSignerDependency>()
+                        std::mem::size_of::<(Address, U256)>()
             });
 
         match &self.blob_sidecar {
