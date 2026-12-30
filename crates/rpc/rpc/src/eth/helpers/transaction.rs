@@ -133,6 +133,7 @@ mod tests {
     use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction};
     use alloy_eips::{
         eip2718::{Decodable2718, Encodable2718},
+        eip2935::{HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
         eip4844::{Blob, Bytes48},
         eip8141::{Frame, FrameAddress, FrameLimits, FrameMode, MAX_FRAME_FEE},
     };
@@ -142,7 +143,10 @@ mod tests {
         state::{AccountOverride, EvmOverrides, StateOverride},
         BlockOverrides, FrameRequest,
     };
-    use evm2::{interpreter::GasTracker, precompiles::frame_verifiers};
+    use evm2::{
+        interpreter::{opcode::op, GasTracker},
+        precompiles::frame_verifiers,
+    };
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, DEV};
     use reth_ethereum_primitives::TransactionSigned;
     use reth_evm::SenderRecoveryCache;
@@ -1503,9 +1507,25 @@ mod tests {
     async fn create_access_list_estimates_frame_limits_with_state_overrides() {
         let sender = Address::repeat_byte(0x11);
         let target = Address::repeat_byte(0x22);
+        // Use the history contract's parent hash as a storage key in the target.
+        let mut code = vec![op::PUSH1, 32, op::PUSH0, op::PUSH1, 32, op::PUSH0, op::PUSH20];
+        code.extend_from_slice(HISTORY_STORAGE_ADDRESS.as_slice());
+        code.extend_from_slice(&[
+            op::GAS,
+            op::STATICCALL,
+            op::POP,
+            op::PUSH0,
+            op::MLOAD,
+            op::SLOAD,
+            op::STOP,
+        ]);
         let api = mock_frame_eth_api(AddressMap::from_iter([
             (sender, ExtendedAccount::new(0, U256::MAX)),
-            (target, ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5f5400"))),
+            (target, ExtendedAccount::new(0, U256::ZERO).with_bytecode(code.into())),
+            (
+                HISTORY_STORAGE_ADDRESS,
+                ExtendedAccount::new(1, U256::ZERO).with_bytecode(HISTORY_STORAGE_CODE.clone()),
+            ),
         ]));
         // Both estimation and access list execution need the sender's approval code.
         let overrides = StateOverride::from_iter([(
@@ -1524,20 +1544,35 @@ mod tests {
                 FrameRequest {
                     mode: FrameMode::Default,
                     target: target.into(),
+                    // Keep inner-call gas fixed while estimating the VERIFY limit.
+                    execution_gas: Some(100_000),
                     ..Default::default()
                 },
             ]),
             ..Default::default()
         };
-        for at in [None, Some(BlockId::pending())] {
-            let result =
-                EthCall::create_access_list_at(&api, request.clone(), at, Some(overrides.clone()))
-                    .await
-                    .unwrap();
-            assert_eq!(result.error, None);
-            assert!(result.gas_used > U256::ZERO);
-            let entry = result.access_list.0.iter().find(|item| item.address == target).unwrap();
-            assert_eq!(entry.storage_keys, vec![B256::ZERO]);
+        let parent_hash =
+            api.provider().sealed_header_by_id(BlockId::latest()).unwrap().unwrap().hash();
+        assert_ne!(parent_hash, B256::ZERO);
+        for (at, expected_key) in [(None, B256::ZERO), (Some(BlockId::pending()), parent_hash)] {
+            for estimate in [true, false] {
+                let mut request = request.clone();
+                if !estimate {
+                    for frame in request.frames.as_mut().unwrap() {
+                        frame.execution_gas = Some(100_000);
+                        frame.state_gas = Some(0);
+                    }
+                }
+                let result =
+                    EthCall::create_access_list_at(&api, request, at, Some(overrides.clone()))
+                        .await
+                        .unwrap();
+                assert_eq!(result.error, None);
+                assert!(result.gas_used > U256::ZERO);
+                let entry =
+                    result.access_list.0.iter().find(|item| item.address == target).unwrap();
+                assert_eq!(entry.storage_keys, vec![expected_key]);
+            }
         }
     }
 

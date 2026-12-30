@@ -652,6 +652,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
         async move {
             let block_id = block_number.unwrap_or_default();
             let (evm_env, at) = self.evm_env_at(block_id).await?;
+            let derived_pending = block_id.is_pending() && !at.is_pending();
             let request = if needs_frame_gas_estimation(request.as_ref()) {
                 // Pin historical requests to the resolved hash. A derived pending block uses
                 // its parent's state hash but must be estimated in the pending environment.
@@ -666,12 +667,16 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 request
             };
 
-            self.create_access_list_with(evm_env, at, request, state_override).await
+            self.create_access_list_with(evm_env, at, request, state_override, derived_pending)
+                .await
         }
     }
 
     /// Creates [`AccessListResult`] for the [`RpcTxReq`] at the given
     /// [`BlockId`].
+    ///
+    /// When `derived_pending` is true, `at` identifies the derived block's parent state.
+    /// Apply its pre-execution changes before state overrides.
     ///
     /// Waits for a blocking IO permit, which the blocking task holds until both executions are
     /// done, even if the returned future is dropped.
@@ -681,6 +686,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
         at: BlockId,
         request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
         state_override: Option<StateOverride>,
+        derived_pending: bool,
     ) -> impl Future<Output = Result<AccessListResult, Self::Error>> + Send
     where
         Self: Trace,
@@ -694,6 +700,9 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
             self.spawn_with_state_at_block(at, move |this, mut db| {
                 let _permit = permit;
                 let initial = request.as_ref().access_list().cloned().unwrap_or_default();
+                if derived_pending {
+                    this.apply_pending_block_state_changes(&mut db, &evm_env, at)?;
+                }
                 let tx_gas_limit_cap = evm_env.version().tx_gas_limit_cap;
                 let (mut evm_env, mut tx_env) = this.prepare_call_env(
                     evm_env,
