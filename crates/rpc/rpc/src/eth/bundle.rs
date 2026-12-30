@@ -90,7 +90,10 @@ where
         }
 
         // Validate gas limit against the configured call gas limit before any DB calls
-        let call_gas_limit = self.inner.eth_api.call_gas_limit();
+        let call_gas_limit = match self.inner.eth_api.call_gas_limit() {
+            0 => u64::MAX,
+            limit => limit,
+        };
         if let Some(gas_limit) = gas_limit &&
             gas_limit > call_gas_limit
         {
@@ -432,6 +435,11 @@ impl BundleBlockGas {
         } else {
             let limit = self.block_gas_limit.min(self.call_gas_limit);
             let gas = tx.gas_limit();
+            if gas > self.call_gas_limit.saturating_sub(self.gas_used) {
+                return Err(EthApiError::InvalidParams(
+                    EthBundleError::BundleGasLimitExceeded(limit).to_string(),
+                ))
+            }
             (limit, gas.min(self.version.tx_gas_limit_cap), gas)
         };
 
@@ -868,14 +876,17 @@ mod tests {
         init_genesis(&factory).unwrap();
         let provider = BlockchainProvider::new(factory).unwrap();
 
-        let eth_api = EthApiBuilder::new(
-            provider.clone(),
-            testing_pool(),
-            NoopNetwork::default(),
-            EthEvmConfig::new(provider.chain_spec()),
-        )
-        .build();
-        let api = EthBundle::new(eth_api, BlockingTaskGuard::new(4));
+        let api = |gas_cap: u64| {
+            let eth_api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .gas_cap(gas_cap.into())
+            .build();
+            EthBundle::new(eth_api, BlockingTaskGuard::new(4))
+        };
 
         let bundle = EthCallBundle {
             txs: txs.iter().map(|tx| tx.encoded_2718().into()).collect(),
@@ -883,14 +894,25 @@ mod tests {
             state_block_number: BlockNumberOrTag::Number(0),
             ..Default::default()
         };
-        let first_gas_used = api.call_bundle(bundle.clone()).await.unwrap().results[0].gas_used;
+        let first_gas_used =
+            api(u64::MAX).call_bundle(bundle.clone()).await.unwrap().results[0].gas_used;
 
         // The second transaction fits both pools, but not one pool holding the first
         // transaction's regular and state gas together.
         let gas_limit = TX_GAS_LIMIT + first_gas_used - 1;
-        let response =
-            api.call_bundle(EthCallBundle { gas_limit: Some(gas_limit), ..bundle }).await.unwrap();
+        let bundle = EthCallBundle { gas_limit: Some(gas_limit), ..bundle };
+        let response = api(u64::MAX).call_bundle(bundle.clone()).await.unwrap();
         assert_eq!(response.results.len(), 2);
+
+        // The RPC cap bounds receipt gas across both pools; zero disables that cap.
+        assert_eq!(
+            api(gas_limit).call_bundle(bundle.clone()).await.unwrap_err().to_string(),
+            EthApiError::InvalidParams(
+                EthBundleError::BundleGasLimitExceeded(gas_limit).to_string()
+            )
+            .to_string()
+        );
+        assert_eq!(api(0).call_bundle(bundle).await.unwrap().results.len(), 2);
     }
 
     /// A pre-London state has no base fee check in the EVM, so the bundle must reject a fee cap
