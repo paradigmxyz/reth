@@ -97,6 +97,12 @@ jobs:
         # ethereum/rpc to be deprecated:
         # https://github.com/ethereum/hive/pull/1117
         scenario:
+          - sim: ethereum/eels/consume-rlp
+            limit: .*(8483|fork_AmsterdamToHezeAtTime15k).*
+          - sim: ethereum/eels/consume-enginex
+            limit: .*(tests/heze|fork_AmsterdamToHezeAtTime15k).*
+          - sim: ethereum/eels/consume-wirex
+            limit: .*(tests/heze|fork_AmsterdamToHezeAtTime15k).*
           - sim: smoke/genesis
           - sim: smoke/network
           - sim: ethereum/sync
