@@ -30,7 +30,6 @@ pub struct FrameValidationInspector {
     started: bool,
     error: Option<&'static str>,
     database_error: Option<DatabaseError>,
-    accounts: BTreeSet<Address>,
     code: BTreeSet<Address>,
     storage: BTreeSet<(Address, U256)>,
     expiry: Option<u64>,
@@ -49,7 +48,6 @@ impl FrameValidationInspector {
             started: false,
             error: None,
             database_error: None,
-            accounts: BTreeSet::new(),
             code: BTreeSet::new(),
             storage: BTreeSet::new(),
             expiry: None,
@@ -80,13 +78,13 @@ impl FrameValidationInspector {
         self.expiry
     }
 
-    /// Returns the account, code and storage dependencies observed while executing the prefix.
+    /// Returns the code, storage and signer dependencies observed while executing the prefix.
     pub fn dependencies(&self) -> FrameDependencies {
         FrameDependencies {
-            accounts: self.accounts.iter().copied().chain([self.sender]).collect(),
             code: self.code.iter().copied().collect(),
             storage: self.storage.iter().copied().collect(),
             signers: self.signers.iter().copied().collect(),
+            ..Default::default()
         }
     }
 
@@ -116,10 +114,6 @@ impl FrameValidationInspector {
 
     fn reject(&mut self, reason: &'static str) {
         self.error.get_or_insert(reason);
-    }
-
-    fn deploying(&self) -> bool {
-        self.policy.deploy_index.is_some() && self.policy.deploy_index == self.current_frame
     }
 
     fn record_default_account_slots(&mut self, address: Address, first: U256) {
@@ -228,19 +222,10 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
         receipt: &FrameReceipt,
         _: &Bytes,
         _: InstrStop,
-        host: &mut Evm<'_, T>,
+        _: &mut Evm<'_, T>,
     ) {
         if receipt.status != FrameStatus::Success {
             self.reject("validation prefix frame failed");
-        }
-        if self.deploying() {
-            match Self::account(host, self.sender) {
-                Ok(info) if info.code_hash != KECCAK256_EMPTY && !info.code_hash.is_zero() => {}
-                Ok(_) => self.reject("deploy frame did not install sender code"),
-                Err(error) => {
-                    self.database_error.get_or_insert(error);
-                }
-            }
         }
         self.keyed_default_account = None;
         self.current_frame = None;
@@ -249,7 +234,6 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
 
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         let opcode = interp.opcode();
-        let deploying = self.deploying();
         let address = interp.message().destination;
         let expiry_timestamp = opcode == 0x42 &&
             self.policy.expiry_index.is_some() &&
@@ -261,13 +245,6 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             0x31 | 0x3a | 0x40 | 0x41 | 0x43..=0x45 | 0x47 | 0x48 | 0x4a | 0xfe | 0xff => {
                 self.reject("banned opcode in validation prefix")
             }
-            op::SETSELFDELEGATE
-                if !deploying ||
-                    address != self.sender ||
-                    !interp.host().is_initializing_contract(&address) =>
-            {
-                self.reject("SETSELFDELEGATE outside sender initcode in deploy frame");
-            }
             0x42 if !expiry_timestamp => self.reject("TIMESTAMP outside canonical expiry verifier"),
             0x4b => self.reject("SLOTNUM in validation prefix"),
             0x5a if !self.current_proof &&
@@ -278,18 +255,13 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             {
                 self.reject("GAS must immediately precede a call")
             }
-            0xf0 | 0xf5 | 0xf6 if !deploying => {
-                self.reject("code installation outside deploy frame")
+            0xf0 | 0xf5 | 0xf6 | op::SETSELFDELEGATE => {
+                self.reject("code installation in validation prefix")
             }
-            // A creation that fails its balance or nonce check never reaches `create`.
-            0xf0 | 0xf5 | 0xf6 => {
-                self.accounts.insert(address);
-            }
-            0x54 | 0x55 => {
+            0x55 => self.reject("storage write in validation prefix"),
+            0x54 => {
                 if address != self.sender {
                     self.reject("validation accessed storage outside sender")
-                } else if opcode == 0x55 && !deploying {
-                    self.reject("storage write outside deploy frame")
                 } else if let Some(slot) = interp.stack().peek(0) {
                     self.storage.insert((address, slot));
                 }
@@ -363,21 +335,6 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             self.record_default_account_slots(address, first);
         }
     }
-
-    fn create(
-        &mut self,
-        _: &mut Interpreter<'_, '_, T>,
-        message: &mut Message<T>,
-    ) -> Option<MessageResult<T>> {
-        self.accounts.insert(message.caller);
-        if !self.deploying() {
-            self.reject("creation outside deploy frame");
-        }
-        if message.destination != self.sender {
-            self.reject("deploy frame created an account other than sender");
-        }
-        self.rejected::<T>(message)
-    }
 }
 
 #[cfg(test)]
@@ -420,7 +377,6 @@ mod tests {
     fn policy() -> FrameValidationPolicy {
         FrameValidationPolicy {
             prefix_end: 1,
-            deploy_index: None,
             expiry_index: None,
             declared_execution_gas: 10_000,
             state_gas: 0,
@@ -465,6 +421,9 @@ mod tests {
             0x4a,
             0x4b,
             op::SETSELFDELEGATE,
+            0xf0,
+            0xf5,
+            0xf6,
             0xfe,
             0xff,
         ] {
@@ -478,7 +437,9 @@ mod tests {
             let reason = match opcode {
                 0x42 => "TIMESTAMP outside canonical expiry verifier",
                 0x4b => "SLOTNUM in validation prefix",
-                op::SETSELFDELEGATE => "SETSELFDELEGATE outside sender initcode in deploy frame",
+                0xf0 | 0xf5 | 0xf6 | op::SETSELFDELEGATE => {
+                    "code installation in validation prefix"
+                }
                 _ => "banned opcode in validation prefix",
             };
             assert_eq!(inspector.error(), Some(reason), "opcode {opcode:#x}");
@@ -511,95 +472,6 @@ mod tests {
         let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
         inspector.step(&mut interp);
         assert_eq!(inspector.error(), None);
-    }
-
-    #[test]
-    fn sender_initcode_can_delegate_and_tracks_factory_nonce() {
-        let factory = Address::repeat_byte(2);
-        let sender = factory.create(0);
-        let helper = Address::with_last_byte(0x42);
-        let creator = Address::with_last_byte(0x43);
-        let mut db = InMemoryDB::default();
-        // Call the unfunded creator, whose 1 wei CREATE fails before the `create` hook. Then store
-        // the three-byte initcode at offset 29 and deploy the sender with CREATE.
-        let code = [
-            op::PUSH0,
-            op::PUSH0,
-            op::PUSH0,
-            op::PUSH0,
-            op::PUSH0,
-            op::PUSH1,
-            0x43,
-            op::GAS,
-            op::CALL,
-            op::POP,
-            op::PUSH3,
-            op::PUSH1,
-            0x42,
-            op::SETSELFDELEGATE,
-            op::PUSH0,
-            op::MSTORE,
-            op::PUSH1,
-            3,
-            op::PUSH1,
-            29,
-            op::PUSH0,
-            op::CREATE,
-            op::STOP,
-        ];
-        db.insert_account_info(
-            &factory,
-            AccountInfo::default().with_code(Bytecode::new_legacy(code.into())),
-        );
-        db.insert_account_info(
-            &helper,
-            AccountInfo::default()
-                .with_code(Bytecode::new_legacy(alloy_primitives::bytes!("60035f5faa"))),
-        );
-        db.insert_account_info(
-            &creator,
-            AccountInfo::default().with_code(Bytecode::new_legacy(
-                [op::PUSH0, op::PUSH0, op::PUSH1, 1, op::CREATE, op::STOP].into(),
-            )),
-        );
-        let payload = TxEip8141 {
-            chain_id: 1,
-            sender,
-            frames: vec![
-                Frame {
-                    mode: FrameMode::Default,
-                    target: factory.into(),
-                    limits: FrameLimits { execution: 90_000, state: 500_000 },
-                    ..Default::default()
-                },
-                Frame {
-                    mode: FrameMode::Verify,
-                    flags: 3,
-                    limits: FrameLimits { execution: 10_000, state: 0 },
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-        let policy = FrameValidationPolicy::new(&payload).unwrap();
-        let mut evm = Evm::<BaseEvmTypes>::new(
-            SpecId::BOGOTA,
-            BlockEnvExt::default(),
-            ethereum_tx_registry(SpecId::BOGOTA),
-            db,
-            Precompiles::base(SpecId::BOGOTA),
-        );
-        evm.set_inspector(FrameValidationInspector::new(sender, policy));
-        let tx = Recovered::new_unchecked(TxEnvelope::Eip8141(payload), sender);
-        let result = evm.validate_frame_prefix(&tx, 2);
-        let inspector = evm.clear_inspector_as::<FrameValidationInspector>().unwrap();
-        assert_eq!(inspector.error(), None);
-        assert!(result.unwrap().sender_approved);
-        let deps = inspector.dependencies();
-        assert!(deps.accounts.contains(&factory));
-        assert!(deps.accounts.contains(&sender));
-        assert!(deps.accounts.contains(&creator));
-        assert!(deps.code.contains(&helper));
     }
 
     #[test]
@@ -638,19 +510,14 @@ mod tests {
     }
 
     #[test]
-    fn sender_storage_only_and_writes_only_during_deploy() {
+    fn only_sender_storage_reads_are_allowed() {
         let sender = Address::repeat_byte(1);
-        for (address, opcode, deploy, allowed) in [
-            (sender, 0x54, false, true),
-            (Address::ZERO, 0x54, false, false),
-            (sender, 0x55, false, false),
-            (sender, 0x55, true, true),
-            (Address::ZERO, 0x55, true, false),
+        for (address, opcode, expected) in [
+            (sender, 0x54, None),
+            (Address::ZERO, 0x54, Some("validation accessed storage outside sender")),
+            (sender, 0x55, Some("storage write in validation prefix")),
         ] {
-            let mut policy = policy();
-            policy.deploy_index = deploy.then_some(0);
-            let mut inspector = FrameValidationInspector::new(sender, policy);
-            inspector.current_frame = Some(0);
+            let mut inspector = FrameValidationInspector::new(sender, policy());
             let message = Message::<BaseEvmTypes> {
                 destination: address,
                 code: Bytecode::new_legacy(Bytes::from(vec![opcode])),
@@ -659,15 +526,8 @@ mod tests {
             let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
             interp.stack_mut().push(U256::from(7)).unwrap();
             inspector.step(&mut interp);
-            let expected = if allowed {
-                None
-            } else if address != sender {
-                Some("validation accessed storage outside sender")
-            } else {
-                Some("storage write outside deploy frame")
-            };
             assert_eq!(inspector.error(), expected);
-            if allowed {
+            if expected.is_none() {
                 assert_eq!(inspector.dependencies().storage, vec![(sender, U256::from(7))]);
             }
         }

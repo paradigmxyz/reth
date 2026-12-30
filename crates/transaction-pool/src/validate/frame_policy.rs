@@ -10,8 +10,6 @@ use alloy_primitives::Address;
 pub struct FrameValidationPolicy {
     /// Exclusive end of the validation prefix in `tx.frames`.
     pub prefix_end: usize,
-    /// Index of the optional deploy frame.
-    pub deploy_index: Option<usize>,
     /// Index of the optional canonical expiry frame.
     pub expiry_index: Option<usize>,
     /// Sum of execution gas limits in the prefix.
@@ -21,7 +19,7 @@ pub struct FrameValidationPolicy {
 }
 
 impl FrameValidationPolicy {
-    /// Recognizes a sender-paid prefix with optional proofs, expiry and sender deployment.
+    /// Recognizes a sender-paid prefix with optional proofs and expiry.
     ///
     /// This is deliberately structural: approval success and receipt semantics are checked by
     /// execution later, and are not inferred from frame flags here.
@@ -49,18 +47,11 @@ impl FrameValidationPolicy {
             None
         };
 
-        let rest = &tx.frames[start..];
-        let (prefix_len, deploy_index) = match rest {
-            [self_verify, ..] if is_sender_verify(self_verify, tx.sender) => (1, None),
-            [deploy, self_verify, ..]
-                if is_deploy(deploy) && is_sender_verify(self_verify, tx.sender) =>
-            {
-                (2, Some(start))
-            }
-            _ => return Err("unrecognized validation prefix"),
-        };
+        if !tx.frames.get(start).is_some_and(|frame| is_sender_verify(frame, tx.sender)) {
+            return Err("unrecognized validation prefix");
+        }
 
-        let prefix_end = start + prefix_len;
+        let prefix_end = start + 1;
         if tx.frames[prefix_end..].iter().any(|frame| frame.mode == FrameMode::Verify) {
             return Err("verify frame after validation prefix");
         }
@@ -81,12 +72,8 @@ impl FrameValidationPolicy {
             return Err("state gas budget exceeded");
         }
 
-        Ok(Self { prefix_end, deploy_index, expiry_index, declared_execution_gas, state_gas })
+        Ok(Self { prefix_end, expiry_index, declared_execution_gas, state_gas })
     }
-}
-
-fn is_deploy(frame: &Frame) -> bool {
-    frame.mode == FrameMode::Default && frame.flags == 0
 }
 
 fn is_sender_verify(frame: &Frame, sender: Address) -> bool {
@@ -128,7 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn admits_only_sender_paid_verification_with_or_without_deployment() {
+    fn admits_only_sender_paid_verification_without_deployment() {
         let s = sender();
         let cases = [
             (vec![frame(FrameMode::Verify, 3, s)], Ok(1)),
@@ -137,7 +124,7 @@ mod tests {
                     frame(FrameMode::Default, 0, FrameAddress::default()),
                     frame(FrameMode::Verify, 3, s),
                 ],
-                Ok(2),
+                Err("unrecognized validation prefix"),
             ),
             (
                 vec![
