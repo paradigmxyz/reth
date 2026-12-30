@@ -100,6 +100,10 @@ impl FrameValidationInspector {
         self.error.get_or_insert(reason);
     }
 
+    fn in_expiry_frame(&self) -> bool {
+        self.current_frame.is_some() && self.current_frame == self.policy.expiry_index
+    }
+
     fn record_default_account_slots(&mut self, address: Address, first: U256) {
         // A 20-byte verifier and the one-byte length leave 43 key bytes in the first two slots.
         self.storage.insert((address, DEFAULT_ACCOUNT_KEY_SLOT));
@@ -199,39 +203,18 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         let opcode = interp.opcode();
         let address = interp.message().destination;
-        let expiry_timestamp = opcode == op::TIMESTAMP &&
-            self.policy.expiry_index.is_some() &&
-            self.policy.expiry_index == self.current_frame &&
-            interp.message().code_address == EXPIRY_VERIFIER &&
-            interp.original_bytecode_slice() == EXPIRY_VERIFIER_RUNTIME;
 
+        // Only the rules EIP-8141 adds to static execution, which already fails on state changes.
         match opcode {
-            op::BALANCE |
-            op::GASPRICE |
-            op::BLOCKHASH |
-            op::COINBASE |
-            op::NUMBER |
-            op::DIFFICULTY |
-            op::GASLIMIT |
-            op::SELFBALANCE |
-            op::BASEFEE |
-            op::BLOBBASEFEE |
-            op::INVALID |
-            op::SELFDESTRUCT => self.reject("banned opcode in validation prefix"),
-            op::TIMESTAMP if !expiry_timestamp => {
-                self.reject("TIMESTAMP outside canonical expiry verifier")
-            }
-            op::SLOTNUM => self.reject("SLOTNUM in validation prefix"),
+            // `call` admits only the canonical runtime in the expiry frame.
+            op::TIMESTAMP if self.in_expiry_frame() => {}
+            _ if reads_chain_state(opcode) => self.reject("chain state read in validation prefix"),
             op::GAS
                 if interp.original_bytecode_slice().get(interp.pc() + 1) !=
                     Some(&op::STATICCALL) =>
             {
                 self.reject("GAS must immediately precede a STATICCALL")
             }
-            op::CREATE | op::CREATE2 | op::SETSELFDELEGATE => {
-                self.reject("code installation in validation prefix")
-            }
-            op::SSTORE => self.reject("storage write in validation prefix"),
             op::SLOAD => {
                 if address != self.sender {
                     self.reject("validation accessed storage outside sender")
@@ -275,10 +258,7 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             self.reject("value transfer in validation prefix");
         }
         self.check_code(interp.host(), message.call_target, top_level);
-        if top_level &&
-            self.current_frame.is_some() &&
-            self.current_frame == self.policy.expiry_index
-        {
+        if top_level && self.in_expiry_frame() {
             if message.call_target != EXPIRY_VERIFIER ||
                 message.code.original_byte_slice() != EXPIRY_VERIFIER_RUNTIME
             {
@@ -313,6 +293,25 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             self.record_default_account_slots(address, first);
         }
     }
+}
+
+// Block, fee and balance reads, which can change between admission and inclusion.
+const fn reads_chain_state(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        op::BALANCE |
+            op::SELFBALANCE |
+            op::GASPRICE |
+            op::BASEFEE |
+            op::BLOBBASEFEE |
+            op::BLOCKHASH |
+            op::COINBASE |
+            op::TIMESTAMP |
+            op::NUMBER |
+            op::DIFFICULTY |
+            op::GASLIMIT |
+            op::SLOTNUM
+    )
 }
 
 #[cfg(test)]
@@ -438,25 +437,7 @@ mod tests {
 
     #[test]
     fn rejects_environment_reads_and_requires_immediate_staticcall_after_gas() {
-        for opcode in [
-            0x31,
-            0x3a,
-            0x40,
-            0x41,
-            0x42,
-            0x43,
-            0x44,
-            0x45,
-            0x47,
-            0x48,
-            0x4a,
-            0x4b,
-            op::SETSELFDELEGATE,
-            0xf0,
-            0xf5,
-            0xfe,
-            0xff,
-        ] {
+        for opcode in [0x31, 0x3a, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x47, 0x48, 0x4a, 0x4b] {
             let mut inspector = FrameValidationInspector::new(Address::ZERO, policy());
             let message = Message::<BaseEvmTypes> {
                 code: Bytecode::new_legacy(Bytes::from(vec![opcode])),
@@ -464,13 +445,11 @@ mod tests {
             };
             let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
             inspector.step(&mut interp);
-            let reason = match opcode {
-                0x42 => "TIMESTAMP outside canonical expiry verifier",
-                0x4b => "SLOTNUM in validation prefix",
-                0xf0 | 0xf5 | op::SETSELFDELEGATE => "code installation in validation prefix",
-                _ => "banned opcode in validation prefix",
-            };
-            assert_eq!(inspector.error(), Some(reason), "opcode {opcode:#x}");
+            assert_eq!(
+                inspector.error(),
+                Some("chain state read in validation prefix"),
+                "opcode {opcode:#x}"
+            );
             assert_eq!(interp.result(), Err(InstrStop::Revert));
         }
         for (next, expected) in [
@@ -488,6 +467,26 @@ mod tests {
             let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
             inspector.step(&mut interp);
             assert_eq!(inspector.error(), expected, "next {next:#x}");
+        }
+    }
+
+    #[test]
+    fn static_execution_rejects_state_changes() {
+        assert_eq!(wallet_error(&[op::PUSH0; 4]), None);
+        for opcode in [
+            op::SSTORE,
+            op::CREATE,
+            op::CREATE2,
+            op::SETSELFDELEGATE,
+            op::SELFDESTRUCT,
+            op::INVALID,
+        ] {
+            let code = [[op::PUSH0; 4].as_slice(), &[opcode]].concat();
+            assert_eq!(
+                wallet_error(&code),
+                Some("validation prefix frame failed"),
+                "opcode {opcode:#x}"
+            );
         }
     }
 
@@ -571,15 +570,13 @@ mod tests {
     #[test]
     fn only_sender_storage_reads_are_allowed() {
         let sender = Address::repeat_byte(1);
-        for (address, opcode, expected) in [
-            (sender, 0x54, None),
-            (Address::ZERO, 0x54, Some("validation accessed storage outside sender")),
-            (sender, 0x55, Some("storage write in validation prefix")),
-        ] {
+        for (address, expected) in
+            [(sender, None), (Address::ZERO, Some("validation accessed storage outside sender"))]
+        {
             let mut inspector = FrameValidationInspector::new(sender, policy());
             let message = Message::<BaseEvmTypes> {
                 destination: address,
-                code: Bytecode::new_legacy(Bytes::from(vec![opcode])),
+                code: Bytecode::new_legacy(Bytes::from(vec![op::SLOAD])),
                 ..Default::default()
             };
             let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
@@ -605,7 +602,7 @@ mod tests {
             ),
             (
                 &[0x42, 0x60, 3, 0x5f, 0x5f, 0xaa, 0x00][..],
-                Some("TIMESTAMP outside canonical expiry verifier"),
+                Some("chain state read in validation prefix"),
             ),
         ] {
             let payload = TxEip8141 {
