@@ -969,6 +969,13 @@ impl PeersManager {
         // backed off too many times and are _not_ trusted or static
         let remove_peer = peer.is_temporary() ||
             (peer.severe_backoff_counter > self.max_backoff_count && !is_trusted_or_static);
+        let retry = (remove_peer && !had_session && !peer.is_temporary()).then(|| {
+            PeerAction::RetryDiscovered {
+                peer_id,
+                failed_addr: peer.addr.tcp(),
+                fork_id: peer.fork_id.as_deref().copied(),
+            }
+        });
 
         // Without a timed ban, the peer's reputation would never be reset. Failed dials get none,
         // so that they don't resume whenever the ban expires.
@@ -979,6 +986,7 @@ impl PeersManager {
         if remove_peer {
             trace!(target: "net", ?peer_id, "removed peer after failed connection");
             self.forget_peer(peer_id);
+            self.queued_actions.extend(retry);
         } else if let Some(backoff_until) = backoff_until {
             // otherwise, backoff the peer if marked as such
             self.backoff_peer_until(peer_id, backoff_until);
@@ -1029,7 +1037,7 @@ impl PeersManager {
             .filter(|peer| !(peer.state.is_incoming() && peer.remove_after_disconnect));
         let addr = match (known, trust) {
             (Some(peer), AddrTrust::Referred) => peer.addr,
-            // An ignored IP isn't offered again until discv5, DNS or a discv4 eviction.
+            // An ignored IP is offered again once failed dials remove the peer.
             (Some(peer), AddrTrust::Port)
                 if !peer.may_have_moved() &&
                     peer.addr.tcp().ip().to_canonical() != addr.tcp().ip().to_canonical() =>
@@ -1770,6 +1778,16 @@ pub enum PeerAction {
     PeerAdded(PeerId),
     /// Emit peerRemoved event
     PeerRemoved(PeerId),
+    /// Try the last discovered address of a peer removed after too many failed dials, if it is not
+    /// the one that failed.
+    RetryDiscovered {
+        /// The peer ID.
+        peer_id: PeerId,
+        /// The address that could not be dialed.
+        failed_addr: SocketAddr,
+        /// The last known fork ID of the peer.
+        fork_id: Option<ForkId>,
+    },
 }
 
 /// Error thrown when an incoming connection is rejected right away
@@ -2281,7 +2299,8 @@ mod tests {
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
         let config = PeersConfig::test();
         let mut peers = PeersManager::new(config.clone());
-        peers.add_peer(peer, PeerAddr::from_tcp(socket_addr), None);
+        let fork_id = ForkId { hash: ForkHash([0xaa, 0xbb, 0xcc, 0xdd]), next: 0 };
+        peers.add_peer(peer, PeerAddr::from_tcp(socket_addr), Some(fork_id));
         let peer_struct = peers.peers.get_mut(&peer).unwrap();
 
         // Simulate a peer that was already backed off once
@@ -2318,6 +2337,12 @@ mod tests {
             }
             _ => unreachable!(),
         }
+        // The address found last may be a newer one that was ignored while the dials worked.
+        assert!(matches!(
+            peers.queued_actions.pop_front(),
+            Some(PeerAction::RetryDiscovered { peer_id, failed_addr, fork_id: Some(id) })
+                if peer_id == peer && failed_addr == socket_addr && id == fork_id
+        ));
 
         poll_fn(|cx| {
             assert!(peers.poll(cx).is_pending());
@@ -2326,6 +2351,33 @@ mod tests {
         .await;
 
         assert!(!peers.peers.contains_key(&peer));
+    }
+
+    #[reth_concurrency::test]
+    async fn test_no_discovery_retry_for_dropped_session_or_temporary_peer() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
+        for is_temporary in [false, true] {
+            let mut peers = PeersManager::default();
+            let peer_id = PeerId::random();
+            let mut peer = Peer::new(PeerAddr::from_tcp(addr));
+            peer.severe_backoff_counter = peers.max_backoff_count;
+            peer.remove_after_disconnect = is_temporary;
+            peers.peers.insert(peer_id, peer);
+
+            if is_temporary {
+                let err = io::Error::from(io::ErrorKind::ConnectionRefused);
+                peers.on_outgoing_connection_failure(&addr, &peer_id, &err);
+            } else {
+                // The address worked, so the peer was removed for its behavior.
+                let err =
+                    EthStreamError::P2PStreamError(P2PStreamError::InvalidPingPongPayload(0x02));
+                peers.on_active_session_dropped(&addr, &peer_id, &err);
+            }
+            assert!(matches!(
+                peers.queued_actions.make_contiguous(),
+                [PeerAction::PeerRemoved(removed)] if *removed == peer_id
+            ));
+        }
     }
 
     #[reth_concurrency::test]

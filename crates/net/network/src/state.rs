@@ -401,6 +401,9 @@ impl<N: NetworkPrimitives> NetworkState<N> {
             PeerAction::PeerRemoved(peer_id) => {
                 self.queued_messages.push_back(StateAction::PeerRemoved(peer_id))
             }
+            PeerAction::RetryDiscovered { peer_id, failed_addr, fork_id } => {
+                self.discovery.retry_discovered(peer_id, failed_addr, fork_id)
+            }
             PeerAction::BanPeer { .. } | PeerAction::UnBanPeer { .. } => {}
         }
     }
@@ -700,10 +703,10 @@ pub(crate) enum StateAction<N: NetworkPrimitives> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        discovery::Discovery,
+        discovery::{AddrTrust, Discovery},
         fetch::StateFetcher,
         peers::PeersManager,
-        state::{BlockNumReader, NetworkState, SessionActivation},
+        state::{BlockNumReader, NetworkState, SessionActivation, StateAction},
         PeerRequest,
     };
     use alloy_consensus::Header;
@@ -720,12 +723,14 @@ mod tests {
         error::RequestError,
         snap::client::{SnapClient, SnapResponse},
     };
-    use reth_network_peers::PeerId;
+    use reth_network_peers::{NodeRecord, PeerId};
+    use reth_network_types::PeerAddr;
     use reth_storage_api::noop::NoopProvider;
     use std::{
         future::poll_fn,
+        io,
         sync::{atomic::AtomicU64, Arc},
-        task::Context,
+        task::{Context, Poll},
     };
     use test_case::test_case;
     use tokio::sync::mpsc;
@@ -935,5 +940,29 @@ mod tests {
         drop(request);
         assert!(state.poll(&mut cx).is_pending());
         assert!(state.active_peers.contains_key(&peer));
+    }
+
+    // A new IP ignored while the dials worked is tried once the peer is removed.
+    #[reth_concurrency::test]
+    async fn an_unreachable_peer_is_retried_at_its_discovered_address() {
+        let mut state = state();
+        let old = NodeRecord::new("10.0.0.1:30303".parse().unwrap(), PeerId::random());
+        let new = NodeRecord::new("10.0.0.2:30303".parse().unwrap(), old.id);
+        state.discovery = Discovery::noop_with_node(new, AddrTrust::Port);
+        state.peers_manager.add_peer(old.id, PeerAddr::from_tcp(old.tcp_addr()), None);
+
+        let err = io::Error::from(io::ErrorKind::ConnectionRefused);
+        while state.peers_manager.peer_by_id(old.id).is_some() {
+            state.peers_manager.on_outgoing_connection_failure(&old.tcp_addr(), &old.id, &err);
+        }
+
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut retried = Vec::new();
+        while let Poll::Ready(action) = state.poll(&mut cx) {
+            if let StateAction::DiscoveredNode { peer_id, addr, trust, .. } = action {
+                retried.push((peer_id, addr.tcp(), trust));
+            }
+        }
+        assert_eq!(retried, [(new.id, new.tcp_addr(), AddrTrust::Port)]);
     }
 }

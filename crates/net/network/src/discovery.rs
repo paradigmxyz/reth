@@ -455,6 +455,30 @@ impl Discovery {
         }
     }
 
+    /// Forwards the last discovered address of a removed peer again, unless it is `failed_addr`.
+    ///
+    /// The peers manager ignores a new discv4 IP while the dials of a peer work.
+    pub(crate) fn retry_discovered(
+        &mut self,
+        peer_id: PeerId,
+        failed_addr: SocketAddr,
+        fork_id: Option<ForkId>,
+    ) {
+        if let Some(&(addr, trust)) = self.discovered_nodes.peek(&peer_id) &&
+            (addr.tcp().port() != failed_addr.port() ||
+                addr.tcp().ip().to_canonical() != failed_addr.ip().to_canonical())
+        {
+            self.queued_events.push_back(QueuedDiscoveryEvent {
+                event: DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
+                    peer_id,
+                    addr,
+                    fork_id,
+                }),
+                trust,
+            });
+        }
+    }
+
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<QueuedDiscoveryEvent> {
         loop {
             // Drain all buffered events first
@@ -591,6 +615,15 @@ pub(crate) enum AddrTrust {
 
 #[cfg(test)]
 impl Discovery {
+    /// Returns a [`Self::noop`] instance that already forwarded `node`.
+    pub(crate) fn noop_with_node(node: NodeRecord, trust: AddrTrust) -> Self {
+        let mut discovery = Self::noop();
+        discovery.discovered_nodes = LruMap::new(1);
+        discovery.on_node_record_update(node, None, trust);
+        discovery.queued_events.clear();
+        discovery
+    }
+
     /// Returns a Discovery instance that does nothing and is intended for testing purposes.
     ///
     /// NOTE: This instance does nothing
@@ -625,6 +658,7 @@ impl Discovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reth_ethereum_forks::ForkHash;
     use std::{
         net::{Ipv4Addr, Ipv6Addr, SocketAddrV4},
         time::Duration,
@@ -1214,6 +1248,37 @@ mod tests {
         // A repeat of the same proven endpoint is not forwarded again, so it can't re-add a peer
         // that the peers manager removed.
         discovery.on_discv4_update(DiscoveryUpdate::Updated(corrected));
+        assert!(discovery.queued_events.is_empty());
+    }
+
+    #[test]
+    fn retry_discovered_offers_only_another_address() {
+        let old = NodeRecord {
+            address: Ipv4Addr::new(10, 0, 0, 1).into(),
+            udp_port: 30303,
+            tcp_port: 30303,
+            id: PeerId::random(),
+        };
+        let new = NodeRecord { address: Ipv4Addr::new(10, 0, 0, 2).into(), ..old };
+        let fork_id = ForkId { hash: ForkHash([0xaa, 0xbb, 0xcc, 0xdd]), next: 0 };
+        let mut discovery = Discovery::noop_with_node(new, AddrTrust::Port);
+
+        discovery.retry_discovered(old.id, old.tcp_addr(), Some(fork_id));
+        assert_eq!(
+            discovery.queued_events.pop_front(),
+            Some(QueuedDiscoveryEvent {
+                event: DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
+                    peer_id: new.id,
+                    addr: PeerAddr::new(new.tcp_addr(), Some(new.udp_addr())),
+                    fork_id: Some(fork_id),
+                }),
+                trust: AddrTrust::Port,
+            })
+        );
+
+        // The last known address already failed, or the peer was never discovered.
+        discovery.retry_discovered(new.id, "[::ffff:10.0.0.2]:30303".parse().unwrap(), None);
+        discovery.retry_discovered(PeerId::random(), old.tcp_addr(), None);
         assert!(discovery.queued_events.is_empty());
     }
 }
