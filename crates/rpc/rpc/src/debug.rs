@@ -632,13 +632,36 @@ where
             block_overrides,
             tx_index,
         } = opts;
-        // Withdrawals are processed after the transactions and cannot be applied to a trace call.
-        if block_overrides.as_ref().is_some_and(|overrides| overrides.withdrawals.is_some()) {
-            return Err(EthApiError::InvalidParams(
-                "block override \"withdrawals\" is not supported for this RPC method".into(),
-            )
-            .into())
+        if let Some(block_overrides) = block_overrides.as_ref() {
+            // Withdrawals are processed after the transactions and cannot be applied to a trace
+            // call.
+            if block_overrides.withdrawals.is_some() {
+                return Err(EthApiError::InvalidParams(
+                    "block override \"withdrawals\" is not supported for this RPC method".into(),
+                )
+                .into())
+            }
+
+            if block_overrides.difficulty.is_some() {
+                let (evm_env, _) =
+                    self.eth_api().evm_env_at(at).await.map_err(|err| match err.as_err() {
+                        Some(EthApiError::HeaderNotFound(id)) if *id == at => {
+                            EthApiError::TracingBlockNotFound(at).into()
+                        }
+                        _ => err,
+                    })?;
+                let block_number = evm_env.block_env().number;
+
+                if self.provider().chain_spec().is_paris_active_at_block(block_number.to()) {
+                    return Err(EthApiError::InvalidParams(format!(
+                        "block {}: difficulty override is not allowed after the merge",
+                        block_number
+                    ))
+                    .into());
+                }
+            }
         }
+
         let overrides = EvmOverrides::new(state_overrides, block_overrides.map(Box::new));
 
         // Check if we need to replay transactions for a specific tx_index
