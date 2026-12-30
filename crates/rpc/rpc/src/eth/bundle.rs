@@ -1,12 +1,12 @@
 //! `Eth` bundle implementation and helpers.
 
 use crate::eth::sim_bundle::{DEFAULT_SIM_TIMEOUT, MAX_SIM_TIMEOUT};
-use alloy_consensus::{transaction::TxHashRef, BlockHeader as _, EnvKzgSettings, Transaction as _};
+use alloy_consensus::{transaction::TxHashRef, BlockHeader as _, EnvKzgSettings, Transaction};
 use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{uint, Keccak256, U256};
 use alloy_rpc_types_eth::BlockOverrides;
 use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse, EthCallBundleTransactionResult};
-use evm2::evm::DynDatabase;
+use evm2::{ethereum::eip8141::FrameGas, evm::DynDatabase, EvmFeatures};
 use jsonrpsee::core::RpcResult;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_evm::{ConfigureEvm, Evm, EvmEnv};
@@ -166,7 +166,6 @@ where
         if let Some(gas_limit) = gas_limit {
             evm_env.block_env_mut().gas_limit = U256::from(gas_limit);
         }
-        let bundle_gas_limit = call_gas_limit.min(evm_env.block_env().gas_limit.saturating_to());
 
         // The bundle is simulated on top of the state block, so default to the next block's base
         // fee. <https://github.com/flashbots/mev-geth/blob/fddf97beec5877483f879a77b7dea2e58a58d653/internal/ethapi/api.go#L2130>
@@ -202,7 +201,7 @@ where
                     .map_err(Eth::Error::from_eth_err)?
                     .map(|acc| acc.balance)
                     .unwrap_or_default();
-                let mut block_gas = BundleBlockGas::new(bundle_gas_limit, evm_env.version());
+                let mut block_gas = BundleBlockGas::new(&evm_env, call_gas_limit);
                 let mut evm = eth_api.evm_config().evm_with_env(&mut db, evm_env);
                 let mut coinbase_balance_before_tx = initial_coinbase;
                 let mut coinbase_balance_after_tx = initial_coinbase;
@@ -237,12 +236,7 @@ where
                         .into())
                     }
 
-                    if !block_gas.admits(tx.gas_limit()) {
-                        return Err(EthApiError::InvalidParams(
-                            EthBundleError::BundleGasLimitExceeded(bundle_gas_limit).to_string(),
-                        )
-                        .into())
-                    }
+                    block_gas.ensure_fits(tx.inner())?;
 
                     let signer = tx.signer();
                     let tx = {
@@ -393,21 +387,21 @@ pub enum EthBundleError {
 /// EIP-8037 keeps separate regular and state gas pools.
 #[derive(Debug)]
 pub(crate) struct BundleBlockGas {
-    limit: u64,
-    tx_gas_limit_cap: u64,
-    separate_pools: bool,
+    block_gas_limit: u64,
+    call_gas_limit: u64,
+    version: evm2::Version,
     gas_used: u64,
     regular_gas_used: u64,
     state_gas_used: u64,
 }
 
 impl BundleBlockGas {
-    /// Creates an unused budget of `limit` gas for a block executed with `version`.
-    pub(crate) const fn new(limit: u64, version: &evm2::Version) -> Self {
+    /// Creates an unused budget for the simulated block and the RPC request.
+    pub(crate) fn new(env: &impl EvmEnv, call_gas_limit: u64) -> Self {
         Self {
-            limit,
-            tx_gas_limit_cap: version.tx_gas_limit_cap,
-            separate_pools: version.feature(evm2::EvmFeatures::EIP8037),
+            block_gas_limit: env.block_env().gas_limit.saturating_to(),
+            call_gas_limit,
+            version: *env.version(),
             gas_used: 0,
             regular_gas_used: 0,
             state_gas_used: 0,
@@ -419,15 +413,37 @@ impl BundleBlockGas {
         self.gas_used
     }
 
-    /// Returns whether a transaction with `gas_limit` fits in the gas left in the block.
-    pub(crate) fn admits(&self, gas_limit: u64) -> bool {
-        let regular_limit = gas_limit.min(self.tx_gas_limit_cap);
-        if self.separate_pools {
-            regular_limit <= self.limit.saturating_sub(self.regular_gas_used) &&
-                gas_limit <= self.limit.saturating_sub(self.state_gas_used)
+    /// Checks the transaction against the remaining RPC and block gas budgets.
+    pub(crate) fn ensure_fits(&self, tx: &impl Transaction) -> Result<(), EthApiError> {
+        let separate_pools = self.version.feature(EvmFeatures::EIP8037);
+        let (limit, execution, state) = if separate_pools &&
+            self.version.feature(EvmFeatures::EIP8141) &&
+            let Some(frame) = tx.frame_transaction()
+        {
+            // Only the RPC cap applies to the combined maximum of a frame transaction.
+            let gas = FrameGas::calculate(frame, &self.version)
+                .map_err(reth_evm::execute::map_handler_error)?;
+            if gas.maximum > self.call_gas_limit.saturating_sub(self.gas_used) {
+                return Err(EthApiError::InvalidParams(
+                    "frame transaction exceeds the RPC gas cap".into(),
+                ))
+            }
+            (self.block_gas_limit, gas.execution, gas.state)
         } else {
-            regular_limit <= self.limit.saturating_sub(self.gas_used)
+            let limit = self.block_gas_limit.min(self.call_gas_limit);
+            let gas = tx.gas_limit();
+            (limit, gas.min(self.version.tx_gas_limit_cap), gas)
+        };
+
+        let execution_used = if separate_pools { self.regular_gas_used } else { self.gas_used };
+        if execution > limit.saturating_sub(execution_used) ||
+            (separate_pools && state > limit.saturating_sub(self.state_gas_used))
+        {
+            return Err(EthApiError::InvalidParams(
+                EthBundleError::BundleGasLimitExceeded(limit).to_string(),
+            ))
         }
+        Ok(())
     }
 
     /// Records the gas spent by an executed transaction.

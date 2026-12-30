@@ -1,7 +1,7 @@
 //! `Eth` Sim bundle implementation and helpers.
 
-use crate::eth::bundle::{BundleBlockGas, EthBundleError};
-use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction as _};
+use crate::eth::bundle::BundleBlockGas;
+use alloy_consensus::{transaction::TxHashRef, BlockHeader};
 use alloy_primitives::{Bytes, U256};
 use alloy_rpc_types_eth::{BlockId, Log};
 use alloy_rpc_types_mev::{
@@ -267,9 +267,11 @@ where
         let SimBundleOverrides { parent_block, block_overrides, .. } = overrides;
 
         // A call gas limit of 0 disables the cap.
-        let call_gas_limit = self.eth_api().call_gas_limit();
+        let call_gas_limit = match self.eth_api().call_gas_limit() {
+            0 => u64::MAX,
+            limit => limit,
+        };
         if let Some(gas_limit) = block_overrides.gas_limit &&
-            call_gas_limit != 0 &&
             gas_limit > call_gas_limit
         {
             return Err(
@@ -322,11 +324,7 @@ where
                     .map(|acc| acc.balance)
                     .unwrap_or_default();
 
-                let mut block_gas_limit = evm_env.block_env().gas_limit.saturating_to::<u64>();
-                if call_gas_limit != 0 {
-                    block_gas_limit = block_gas_limit.min(call_gas_limit);
-                }
-                let mut block_gas = BundleBlockGas::new(block_gas_limit, evm_env.version());
+                let mut block_gas = BundleBlockGas::new(&evm_env, call_gas_limit);
                 let mut evm = eth_api.evm_config().evm_with_env(&mut db, evm_env);
                 let mut coinbase_balance_before_tx = initial_coinbase_balance;
                 let mut total_profit = U256::ZERO;
@@ -360,12 +358,7 @@ where
                         .recover_raw_pooled_transaction(&item.tx)?
                         .map(<Eth::Pool as TransactionPool>::Transaction::pooled_into_consensus);
 
-                    if !block_gas.admits(tx.gas_limit()) {
-                        return Err(EthApiError::InvalidParams(
-                            EthBundleError::BundleGasLimitExceeded(block_gas_limit).to_string(),
-                        )
-                        .into())
-                    }
+                    block_gas.ensure_fits(tx.inner())?;
 
                     let tx_hash = *tx.tx_hash();
                     let tx_env = eth_api.evm_config().tx_env(tx);
@@ -574,26 +567,38 @@ pub enum EthSimBundleError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::EthApiBuilder;
-    use alloy_consensus::{transaction::SignerRecoverable, TxEip1559};
-    use alloy_eips::{eip1559::INITIAL_BASE_FEE, eip2718::Encodable2718};
+    use crate::{
+        eth::bundle::{EthBundle, EthBundleError},
+        EthApiBuilder,
+    };
+    use alloy_consensus::{transaction::SignerRecoverable, TxEip1559, TxEip8141};
+    use alloy_eips::{
+        eip1559::INITIAL_BASE_FEE,
+        eip2718::Encodable2718,
+        eip8141::{Frame, FrameLimits, FrameMode},
+    };
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::{Address, Bytes, TxKind, B256};
+    use alloy_primitives::{bytes, Address, Bytes, TxKind, B256};
     use alloy_rpc_types_eth::BlockOverrides;
-    use alloy_rpc_types_mev::{Inclusion, ProtocolVersion, Refund, RefundConfig, Validity};
+    use alloy_rpc_types_mev::{
+        EthCallBundle, Inclusion, ProtocolVersion, Refund, RefundConfig, Validity,
+    };
     use jsonrpsee::types::ErrorObjectOwned;
     use reth_chainspec::{ChainSpecBuilder, ChainSpecProvider};
     use reth_db_common::init::init_genesis;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
     use reth_provider::{
-        providers::BlockchainProvider, test_utils::create_test_provider_factory_with_chain_spec,
+        providers::BlockchainProvider,
+        test_utils::{
+            create_test_provider_factory_with_chain_spec, ExtendedAccount, MockEthProvider,
+        },
     };
     use reth_testing_utils::{
         generators,
         generators::{generate_key, sign_tx_with_key_pair},
     };
-    use reth_transaction_pool::test_utils::testing_pool;
+    use reth_transaction_pool::{noop::NoopTransactionPool, test_utils::testing_pool};
 
     #[reth_concurrency::test(flavor = "multi_thread")]
     async fn sim_bundle_uses_next_block_env_and_overrides() {
@@ -910,6 +915,70 @@ mod tests {
             &bundle,
             &create_bundle_logs(&[1, 2]),
         ));
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn bundle_rpcs_reserve_frame_execution_and_state_gas_separately() {
+        let sender = Address::repeat_byte(0x11);
+        let genesis = Genesis::default().with_gas_limit(1_000_000).with_base_fee(Some(0));
+        let chain = ChainSpecBuilder::mainnet().bogota_activated().genesis(genesis).build();
+        let provider = MockEthProvider::default().with_chain_spec(chain).with_genesis_block();
+        // The sender approves both execution and payment.
+        provider.add_account(
+            sender,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("60035f5faa00")),
+        );
+        let mut tx = TxEip8141 {
+            chain_id: 1,
+            sender,
+            nonce_keys: Some(vec![]),
+            frames: vec![Frame {
+                mode: FrameMode::Verify,
+                flags: 3,
+                limits: FrameLimits { execution: 600_000, state: 600_000 },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let evm = EthEvmConfig::new(provider.chain_spec());
+        let eth_api = EthApiBuilder::new(
+            provider,
+            NoopTransactionPool::default(),
+            NoopNetwork::default(),
+            evm,
+        )
+        .gas_cap(tx.gas_limit().into())
+        .build();
+        let raw = Bytes::from(tx.encoded_2718());
+        let response = EthBundle::new(eth_api.clone(), BlockingTaskGuard::new(4))
+            .call_bundle(EthCallBundle::from_raw_txs([raw.clone()]).with_block_number(1))
+            .await
+            .unwrap();
+        let api = EthSimBundle::new(eth_api, BlockingTaskGuard::new(4));
+        let simulate =
+            |txs| api.sim_bundle(create_test_bundle(txs).into(), SimBundleOverrides::default());
+        let result = simulate(vec![raw.clone()]).await.unwrap();
+        assert!(result.success);
+        assert_eq!(result.gas_used, response.total_gas_used);
+
+        // After the first transaction both block pools still have room, but the RPC cap does not.
+        assert_eq!(
+            simulate(vec![raw.clone(), raw]).await.unwrap_err(),
+            ErrorObjectOwned::from(EthApiError::InvalidParams(
+                "frame transaction exceeds the RPC gas cap".into()
+            ))
+        );
+
+        // Keep the combined reservation fixed while exceeding each block pool in turn.
+        for (execution, state) in [(1_000_000, 200_000), (199_999, 1_000_001)] {
+            tx.frames[0].limits = FrameLimits { execution, state };
+            assert_eq!(
+                simulate(vec![tx.encoded_2718().into()]).await.unwrap_err(),
+                ErrorObjectOwned::from(EthApiError::InvalidParams(
+                    EthBundleError::BundleGasLimitExceeded(1_000_000).to_string()
+                ))
+            );
+        }
     }
 
     /// The bundle's gas budget is capped at the RPC call gas limit, and a limit of 0 disables the
