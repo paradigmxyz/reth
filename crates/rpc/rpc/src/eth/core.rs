@@ -2320,7 +2320,10 @@ mod tests {
         let err = create_access_list_for_code(code, 24_000).await.unwrap_err();
         assert!(matches!(
             err,
-            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow)
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow {
+                required: 25_300,
+                got: 24_000
+            })
         ));
     }
 
@@ -2481,7 +2484,10 @@ mod tests {
         let err = create_access_list_for_code(code, 100_000).await.unwrap_err();
         assert!(matches!(
             err,
-            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow)
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow {
+                required: 31_000,
+                got: 30_000
+            })
         ));
     }
 
