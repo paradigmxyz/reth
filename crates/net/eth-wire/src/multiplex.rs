@@ -7,14 +7,13 @@
 //! Hence it is expected that the primary protocol is "eth" and the additional protocols are
 //! "dependent satellite" protocols.
 //!
-//! `snap/2` itself never runs here. Only [`EthSnapStream`](crate::EthSnapStream) serves it, on
-//! connections that share exactly `eth` and `snap/2`, so the network rejects built-in `snap/2`
-//! together with custom subprotocols. See <https://github.com/paradigmxyz/reth/pull/25752>.
+//! `snap/2` itself never runs as a satellite. Only [`EthSnapStream`] serves
+//! it, next to the installed subprotocols. See <https://github.com/paradigmxyz/reth/pull/25752>.
 
 use std::{
     collections::VecDeque,
     fmt,
-    future::Future,
+    future::{poll_fn, Future},
     io,
     pin::{pin, Pin},
     sync::{
@@ -30,8 +29,8 @@ use crate::{
     handshake::EthRlpxHandshake,
     p2pstream::DisconnectP2P,
     protocol::ProtocolIngressLimits,
-    CanDisconnect, Capability, DisconnectReason, EthStream, P2PStream, UnifiedStatus,
-    HANDSHAKE_TIMEOUT,
+    CanDisconnect, Capability, DisconnectReason, EthSnapStream, EthStream, P2PStream,
+    UnifiedStatus, HANDSHAKE_TIMEOUT,
 };
 use bytes::{Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream, StreamExt, TryStream, TryStreamExt};
@@ -45,7 +44,7 @@ use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 /// multiplexing.
 #[derive(Debug)]
 pub struct RlpxProtocolMultiplexer<St> {
-    inner: MultiplexInner<St>,
+    pub(crate) inner: MultiplexInner<St>,
 }
 
 impl<St> RlpxProtocolMultiplexer<St> {
@@ -296,27 +295,62 @@ impl<St> RlpxProtocolMultiplexer<St> {
         )
         .await
     }
+
+    /// Converts this multiplexer into an [`EthSnapStream`] that also drives the installed
+    /// protocols. Like satellites, other shared capabilities are ignored.
+    ///
+    /// Returns [`P2PStreamError::CapabilityNotShared`] if `snap/2` is not shared.
+    pub async fn into_eth_snap_stream<N: NetworkPrimitives>(
+        self,
+        status: UnifiedStatus,
+        fork_filter: ForkFilter,
+        handshake: Arc<dyn EthRlpxHandshake>,
+        eth_max_message_size: usize,
+    ) -> Result<(EthSnapStream<St, N>, UnifiedStatus), EthStreamError>
+    where
+        St: Stream<Item = io::Result<BytesMut>> + Sink<Bytes, Error = io::Error> + Unpin,
+    {
+        let eth_cap = Capability::eth(self.shared_capabilities().eth_version()?);
+        let snap = self
+            .shared_capabilities()
+            .ensure_matching_capability(&Capability::snap_2())
+            .map_err(|_| P2PStreamError::CapabilityNotShared)?
+            .clone();
+        let (mut stream, their_status) = self
+            .into_satellite_stream_with_tuple_handshake(&eth_cap, async move |proxy| {
+                let mut unauth = UnauthProxy { inner: proxy };
+                let their_status = handshake
+                    .handshake(&mut unauth, status, fork_filter, HANDSHAKE_TIMEOUT)
+                    .await?;
+                Ok::<_, EthStreamError>(((), their_status))
+            })
+            .await?;
+        // The proxy ends with the handshake, so send what it still holds.
+        poll_fn(|cx| stream.poll_drain_primary(cx)).await?;
+        stream.inner.conn.flush().await?;
+        Ok((EthSnapStream::new(stream.inner, &snap, eth_max_message_size)?, their_status))
+    }
 }
 
 #[derive(Debug)]
-struct MultiplexInner<St> {
+pub(crate) struct MultiplexInner<St> {
     /// The raw p2p stream
-    conn: P2PStream<St>,
+    pub(crate) conn: P2PStream<St>,
     /// All the subprotocols that are multiplexed on top of the raw p2p stream
-    protocols: VecDeque<ProtocolStream>,
+    pub(crate) protocols: VecDeque<ProtocolStream>,
     /// Buffer for outgoing messages on the wire.
-    out_buffer: OutBuffer,
+    pub(crate) out_buffer: OutBuffer,
     /// Byte budget shared by every inbound protocol queue on this connection.
     inbound_budget: Arc<InboundBudget>,
 }
 
 impl<St> MultiplexInner<St> {
-    const fn shared_capabilities(&self) -> &SharedCapabilities {
+    pub(crate) const fn shared_capabilities(&self) -> &SharedCapabilities {
         self.conn.shared_capabilities()
     }
 
     /// Delegates a message to the matching protocol.
-    fn delegate_message(
+    pub(crate) fn delegate_message(
         &self,
         cap: &SharedCapability,
         msg: BytesMut,
@@ -362,7 +396,10 @@ impl<St> MultiplexInner<St> {
     /// Hands buffered messages to the connection without flushing it.
     ///
     /// Returns `Ready` once the buffer is empty and the connection can accept another message.
-    fn poll_send_buffered(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), P2PStreamError>>
+    pub(crate) fn poll_send_buffered(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), P2PStreamError>>
     where
         St: Sink<Bytes, Error = io::Error> + Unpin,
     {
@@ -959,7 +996,7 @@ where
 }
 
 /// Wraps a `RLPx` subprotocol and handles message ID multiplexing.
-struct ProtocolStream {
+pub(crate) struct ProtocolStream {
     shared_cap: SharedCapability,
     /// the channel shared with the satellite stream
     to_satellite: InboundSender,
@@ -1078,7 +1115,7 @@ const MAX_HANDSHAKE_SATELLITE_BYTES: usize = 256 * 1024;
 const MAX_HANDSHAKE_SATELLITE_MESSAGES: usize = 64;
 
 /// Maximum network messages delegated before yielding the connection task.
-const MAX_INBOUND_MESSAGES_PER_POLL: usize = 32;
+pub(crate) const MAX_INBOUND_MESSAGES_PER_POLL: usize = 32;
 
 /// Soft cap for per-connection outbound `RLPx` messages waiting in the multiplexer.
 ///
@@ -1091,10 +1128,10 @@ const MAX_INBOUND_MESSAGES_PER_POLL: usize = 32;
 const MAX_MUX_OUT_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug)]
-struct OutBuffer {
+pub(crate) struct OutBuffer {
     messages: VecDeque<Bytes>,
     bytes: usize,
-    max_bytes: usize,
+    pub(crate) max_bytes: usize,
 }
 
 impl Default for OutBuffer {
@@ -1104,7 +1141,7 @@ impl Default for OutBuffer {
 }
 
 impl OutBuffer {
-    fn push_back(&mut self, msg: Bytes) {
+    pub(crate) fn push_back(&mut self, msg: Bytes) {
         self.bytes += msg.len();
         self.messages.push_back(msg);
     }
@@ -1119,14 +1156,14 @@ impl OutBuffer {
         self.messages.is_empty()
     }
 
-    const fn is_full(&self) -> bool {
+    pub(crate) const fn is_full(&self) -> bool {
         self.bytes >= self.max_bytes
     }
 }
 
 /// Result of polling outbound producers into the mux buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProducerPoll {
+pub(crate) enum ProducerPoll {
     /// All outbound producers are pending.
     Pending,
     /// The mux buffer reached its soft cap.

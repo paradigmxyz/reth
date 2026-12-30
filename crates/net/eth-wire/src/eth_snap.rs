@@ -2,11 +2,15 @@
 //!
 //! [`EthSnapStream`] carries `eth` as the primary protocol and `snap/2` (EIP-8189) as a typed
 //! side-channel over a single `RLPx` connection. It owns the raw [`P2PStream`] directly and reuses
-//! the transport-free [`EthStreamInner`] codec for `eth` framing, demultiplexing the two protocols
-//! by capability message-id offset.
+//! the transport-free [`EthStreamInner`] codec for `eth` framing, routing every frame by the
+//! message-id range of its capability.
 //!
-//! It is the only stream that serves `snap/2`: the satellite multiplexer used for other
-//! subprotocols deliberately doesn't (see [`multiplex`](crate::multiplex)).
+//! Other subprotocols can be installed next to them through
+//! [`RlpxProtocolMultiplexer::into_eth_snap_stream`]. Only their frames go through bounded queues,
+//! `eth` and `snap/2` are always decoded in place.
+//!
+//! It is the only stream that serves `snap/2`: the satellite stream used for connections without
+//! `snap/2` deliberately doesn't (see [`multiplex`](crate::multiplex)).
 
 use crate::{
     capability::{SharedCapabilities, SharedCapability},
@@ -14,6 +18,9 @@ use crate::{
     ethstream::list_exceeds_items,
     handshake::EthRlpxHandshake,
     message::EthBroadcastMessage,
+    multiplex::{
+        MultiplexInner, ProducerPoll, RlpxProtocolMultiplexer, MAX_INBOUND_MESSAGES_PER_POLL,
+    },
     protocol::ProtocolIngressLimits,
     Capability, EthMessage, EthNetworkPrimitives, EthStreamInner, EthVersion, NetworkPrimitives,
     P2PStream, UnifiedStatus, HANDSHAKE_TIMEOUT,
@@ -45,10 +52,13 @@ use std::{
 /// protocol the next inbound frame belongs to, so the owner drives one stream rather than two.
 #[derive(Debug)]
 pub struct EthSnapStream<St, N: NetworkPrimitives = EthNetworkPrimitives> {
-    /// The raw `RLPx` stream carrying both `eth` and `snap/2` frames.
-    conn: P2PStream<St>,
+    /// The raw `RLPx` stream carrying all frames, and the protocols installed next to `eth` and
+    /// `snap/2`.
+    inner: MultiplexInner<St>,
     /// Transport-free `eth` codec, reused from [`EthStream`](crate::EthStream).
     eth: EthStreamInner<N>,
+    /// Relative message-id offset of the `eth` capability in the combined message space.
+    eth_offset: u8,
     /// Relative message-id offset of the `snap/2` capability in the combined message space. Ids at
     /// or above it are snap, rebased to snap-relative and validated by
     /// [`SnapProtocolMessage::decode_versioned`].
@@ -59,6 +69,8 @@ pub struct EthSnapStream<St, N: NetworkPrimitives = EthNetworkPrimitives> {
     /// of these, and the entry is removed when it does, so the map is bounded by the snap requests
     /// the owner keeps in flight.
     pending_snap_responses: BTreeMap<u64, PendingSnapResponse>,
+    /// Number of installed protocols polled since one of them was last handed a frame.
+    protocol_polls_since_inbound: usize,
 }
 
 impl<St, N> EthSnapStream<St, N>
@@ -79,26 +91,43 @@ where
         handshake: Arc<dyn EthRlpxHandshake>,
         eth_max_message_size: usize,
     ) -> Result<(Self, UnifiedStatus), EthStreamError> {
-        let eth_version = conn.shared_capabilities().eth_version()?;
         let snap = eth_snap_layout(conn.shared_capabilities())?;
-        let snap_offset = snap.relative_message_id_offset();
 
         let their_status =
             handshake.handshake(&mut conn, status, fork_filter, HANDSHAKE_TIMEOUT).await?;
-
-        // Snap frames share the `eth` limit, which the `P2PStream` then checks from the snappy
-        // header, before allocating and decompressing them. A zero limit still rejects every
-        // non-empty payload, as frames always hold the id byte.
-        conn.set_protocol_ingress_limits(
-            &snap,
-            ProtocolIngressLimits::new(eth_max_message_size.max(1)),
-        );
-        let eth = EthStreamInner::with_max_message_size(eth_version, eth_max_message_size);
-        Ok((Self { conn, eth, snap_offset, pending_snap_responses: BTreeMap::new() }, their_status))
+        let inner = RlpxProtocolMultiplexer::new(conn).inner;
+        Ok((Self::new(inner, &snap, eth_max_message_size)?, their_status))
     }
 }
 
 impl<St, N: NetworkPrimitives> EthSnapStream<St, N> {
+    // Creates the stream once the `eth` status handshake succeeded.
+    pub(crate) fn new(
+        mut inner: MultiplexInner<St>,
+        snap: &SharedCapability,
+        eth_max_message_size: usize,
+    ) -> Result<Self, P2PStreamError> {
+        let eth_version = inner.shared_capabilities().eth_version()?;
+        let eth_offset = inner.shared_capabilities().eth()?.relative_message_id_offset();
+
+        // Snap frames share the `eth` limit, which the `P2PStream` then checks from the snappy
+        // header, before allocating and decompressing them. A zero limit still rejects every
+        // non-empty payload, as frames always hold the id byte.
+        inner.conn.set_protocol_ingress_limits(
+            snap,
+            ProtocolIngressLimits::new(eth_max_message_size.max(1)),
+        );
+        let eth = EthStreamInner::with_max_message_size(eth_version, eth_max_message_size);
+        Ok(Self {
+            inner,
+            eth,
+            eth_offset,
+            snap_offset: snap.relative_message_id_offset(),
+            pending_snap_responses: BTreeMap::new(),
+            protocol_polls_since_inbound: 0,
+        })
+    }
+
     /// Returns the negotiated `eth` version.
     #[inline]
     pub const fn version(&self) -> EthVersion {
@@ -114,19 +143,19 @@ impl<St, N: NetworkPrimitives> EthSnapStream<St, N> {
     /// Returns a reference to the underlying [`P2PStream`].
     #[inline]
     pub const fn inner(&self) -> &P2PStream<St> {
-        &self.conn
+        &self.inner.conn
     }
 
     /// Returns mutable access to the underlying [`P2PStream`].
     #[inline]
     pub const fn inner_mut(&mut self) -> &mut P2PStream<St> {
-        &mut self.conn
+        &mut self.inner.conn
     }
 
     /// Consumes this type and returns the underlying [`P2PStream`].
     #[inline]
     pub fn into_inner(self) -> P2PStream<St> {
-        self.conn
+        self.inner.conn
     }
 
     /// Consumes the pending request a framed `snap/2` response answers, without decoding the
@@ -185,7 +214,7 @@ where
         &mut self,
         item: EthBroadcastMessage<N>,
     ) -> Result<(), EthStreamError> {
-        self.conn.start_send_unpin(item.encoded()).map_err(Into::into)
+        self.send_frame(item.encoded(), self.eth_offset)
     }
 
     /// Sends a raw capability message over the connection.
@@ -193,7 +222,89 @@ where
     /// Raw messages are not recorded as requests, so the response to an `eth` or `snap/2` request
     /// sent this way is rejected as unsolicited. Send requests as [`EthSnapMessage`]s instead.
     pub fn start_send_raw(&mut self, msg: RawCapabilityMessage) -> Result<(), EthStreamError> {
-        self.conn.start_send_unpin(msg.encoded()).map_err(Into::into)
+        self.send_frame(msg.encoded(), self.eth_offset)
+    }
+
+    // Hands an `eth` or `snap/2` message to the connection, rebased to its capability's offset.
+    fn send_frame(&mut self, bytes: Bytes, offset: u8) -> Result<(), EthStreamError> {
+        self.inner.conn.start_send_unpin(mask_id(bytes, offset)?).map_err(Into::into)
+    }
+
+    // Returns the next `eth` or `snap/2` frame, and hands the others to the installed protocols.
+    fn poll_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<BytesMut, P2PStreamError>>> {
+        for _ in 0..MAX_INBOUND_MESSAGES_PER_POLL {
+            if !self.inner.protocols.is_empty() && !ready!(self.poll_protocols(cx))? {
+                return Poll::Ready(None)
+            }
+            let Some(frame) = ready!(self.inner.conn.poll_next_unpin(cx)).transpose()? else {
+                return Poll::Ready(None)
+            };
+            let Some(cap) = frame
+                .first()
+                .and_then(|id| self.inner.shared_capabilities().find_by_relative_offset(*id))
+                .filter(|cap| {
+                    ![self.eth_offset, self.snap_offset].contains(&cap.relative_message_id_offset())
+                })
+            else {
+                return Poll::Ready(Some(Ok(frame)))
+            };
+            self.inner.delegate_message(cap, frame)?;
+            self.protocol_polls_since_inbound = 0;
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    // Lets the installed protocols consume their queues and sends what they produced.
+    //
+    // Returns `Pending` if ingress must pause, and `Ready(false)` if a protocol closed.
+    fn poll_protocols(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, P2PStreamError>> {
+        let producers = self.poll_producers(cx)?;
+        if producers == ProducerPoll::Closed {
+            return Poll::Ready(Ok(false))
+        }
+
+        let sent = self.inner.poll_send_buffered(cx)?;
+        if let Poll::Ready(Err(err)) = self.inner.conn.poll_flush_unpin(cx) {
+            return Poll::Ready(Err(err))
+        }
+
+        if producers == ProducerPoll::Full {
+            // The protocols are ready but were not polled to pending, so nothing else wakes us.
+            if sent.is_ready() {
+                cx.waker().wake_by_ref();
+            }
+            // Reading on could overflow the queue of a protocol that had no chance to drain it.
+            if self.protocol_polls_since_inbound < self.inner.protocols.len() {
+                return Poll::Pending
+            }
+        }
+        Poll::Ready(Ok(true))
+    }
+
+    // Polls the installed protocols round-robin until all are pending or the out buffer is full.
+    fn poll_producers(&mut self, cx: &mut Context<'_>) -> Result<ProducerPoll, io::Error> {
+        let mut pending = 0;
+        while pending < self.inner.protocols.len() {
+            if self.inner.out_buffer.is_full() {
+                return Ok(ProducerPoll::Full)
+            }
+            let msg = self.inner.protocols[0].poll_next_unpin(cx);
+            self.inner.protocols.rotate_left(1);
+            self.protocol_polls_since_inbound += 1;
+            match msg {
+                Poll::Ready(Some(msg)) => {
+                    pending = 0;
+                    self.inner.out_buffer.push_back(msg?);
+                }
+                Poll::Ready(None) => return Ok(ProducerPoll::Closed),
+                Poll::Pending => pending += 1,
+            }
+        }
+        Ok(ProducerPoll::Pending)
     }
 }
 
@@ -215,7 +326,7 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let mut bytes = match ready!(this.conn.poll_next_unpin(cx)) {
+        let mut bytes = match ready!(this.poll_frame(cx)) {
             Some(Ok(bytes)) => bytes,
             // An oversized snap frame breaches the protocol like an oversized `eth` frame, unlike
             // other subprotocols' limits, which are local policy.
@@ -238,6 +349,7 @@ where
         // above it are snap: rebased to snap-relative (`0x00..`) and validated by
         // `decode_versioned`, which rejects ids that are out of range or invalid for `snap/2`.
         let Some(snap_id) = id.checked_sub(this.snap_offset) else {
+            bytes[0] -= this.eth_offset;
             return Poll::Ready(Some(this.eth.decode_message(bytes).map(EthSnapMessage::Eth)))
         };
         // Snap frames share the `eth` message size limit, checked before anything is decoded.
@@ -264,34 +376,29 @@ where
     type Error = EthStreamError;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.get_mut().conn.poll_ready_unpin(cx).map_err(Into::into)
+        self.get_mut().inner.conn.poll_ready_unpin(cx).map_err(Into::into)
     }
 
     fn start_send(self: Pin<&mut Self>, item: EthSnapMessage<N>) -> Result<(), Self::Error> {
         let this = self.get_mut();
-        let bytes = match item {
-            EthSnapMessage::Eth(msg) => this.eth.encode_message(msg)?,
+        let (bytes, offset) = match item {
+            EthSnapMessage::Eth(msg) => (this.eth.encode_message(msg)?, this.eth_offset),
             EthSnapMessage::Snap(msg) => {
                 if let Some((request_id, response)) = PendingSnapResponse::for_request(&msg) {
                     this.pending_snap_responses.insert(request_id, response);
                 }
-                // Reclaim the freshly-encoded buffer as mutable without copying the payload, then
-                // rebase the snap-relative id into the combined message space.
-                let mut buf =
-                    msg.encode().0.try_into_mut().unwrap_or_else(|b| BytesMut::from(b.as_ref()));
-                mask_snap(&mut buf, this.snap_offset)?;
-                buf.freeze()
+                (msg.encode().0, this.snap_offset)
             }
         };
-        this.conn.start_send_unpin(bytes).map_err(Into::into)
+        this.send_frame(bytes, offset)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.get_mut().conn.poll_flush_unpin(cx).map_err(Into::into)
+        self.get_mut().inner.conn.poll_flush_unpin(cx).map_err(Into::into)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.get_mut().conn.poll_close_unpin(cx).map_err(Into::into)
+        self.get_mut().inner.conn.poll_close_unpin(cx).map_err(Into::into)
     }
 }
 
@@ -357,39 +464,61 @@ fn eth_snap_layout(caps: &SharedCapabilities) -> Result<SharedCapability, EthStr
     Ok(snap.clone())
 }
 
-/// Rebases a snap-relative message id to the combined message space.
+/// Rebases a capability-relative message id to the combined message space.
 #[inline]
-fn mask_snap(bytes: &mut BytesMut, snap_offset: u8) -> Result<(), io::Error> {
+fn mask_id(bytes: Bytes, offset: u8) -> Result<Bytes, io::Error> {
+    if offset == 0 {
+        return Ok(bytes)
+    }
+    // Reclaims a freshly encoded buffer without copying the payload.
+    let mut bytes = bytes.try_into_mut().unwrap_or_else(|b| BytesMut::from(b.as_ref()));
     let id = bytes.first().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     bytes[0] =
-        id.checked_add(snap_offset).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    Ok(())
+        id.checked_add(offset).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    Ok(bytes.freeze())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        handshake::EthHandshake,
+        handshake::{EthHandshake, UnauthEth},
         message::MAX_MESSAGE_SIZE,
         protocol::Protocol,
         test_utils::{connect_passthrough, eth_handshake, eth_hello},
         UnauthedP2PStream,
     };
+    use futures::{future, stream, task::noop_waker_ref};
+    use reth_concurrency::_async::time::timeout;
     use reth_eth_wire_types::{
         snap::{
             AccountRangeMessage, BlockAccessListsMessage, ByteCodesMessage, GetAccountRangeMessage,
             GetBlockAccessListsMessage, GetByteCodesMessage, GetStorageRangesMessage,
             StorageRangesMessage,
         },
-        BlockAccessLists, EthVersion,
+        BlockAccessLists, EthVersion, NewPooledTransactionHashes66, SharedTransactions,
     };
-    use std::io::Write;
-    use tokio::net::{TcpListener, TcpStream};
+    use std::{
+        collections::VecDeque,
+        io::Write,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex, MutexGuard,
+        },
+        task::{Wake, Waker},
+        time::Duration,
+    };
+    use tokio::{
+        io::{duplex, DuplexStream},
+        net::{TcpListener, TcpStream},
+        sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
+    };
     use tokio_util::codec::{Decoder, Framed};
 
     type TestEthSnapStream =
         EthSnapStream<Framed<TcpStream, crate::PassthroughCodec>, EthNetworkPrimitives>;
+
+    type TestP2PStream = P2PStream<Framed<DuplexStream, crate::PassthroughCodec>>;
 
     /// Connects two peers that negotiate `eth` + `snap/2` and returns their streams.
     async fn eth_snap_pair() -> (TestEthSnapStream, TestEthSnapStream) {
@@ -475,6 +604,193 @@ mod tests {
         SharedCapabilities::try_new(local, peer).unwrap()
     }
 
+    // A custom protocol with three messages.
+    fn custom_protocol(name: &'static str) -> Protocol {
+        Protocol::new(Capability::new_static(name, 1), 3)
+    }
+
+    // Installs `protocol` and returns the channels that send and receive its messages.
+    fn install_custom<St>(
+        mux: &mut RlpxProtocolMultiplexer<St>,
+        protocol: &Protocol,
+        limits: ProtocolIngressLimits,
+    ) -> (UnboundedSender<BytesMut>, UnboundedReceiver<BytesMut>) {
+        let (to_wire, mut outbound) = unbounded_channel();
+        let (inbound, from_wire) = unbounded_channel();
+        mux.install_protocol_with_limits(&protocol.cap, limits, |mut conn| {
+            stream::poll_fn(move |cx| {
+                while let Poll::Ready(Some(msg)) = conn.poll_next_unpin(cx) {
+                    inbound.send(msg).unwrap();
+                }
+                outbound.poll_recv(cx)
+            })
+        })
+        .unwrap();
+        (to_wire, from_wire)
+    }
+
+    // Installs `protocol` with a consumer that never drains its queue.
+    fn install_stalled<St>(
+        mux: &mut RlpxProtocolMultiplexer<St>,
+        protocol: &Protocol,
+        limits: ProtocolIngressLimits,
+    ) {
+        mux.install_protocol_with_limits(&protocol.cap, limits, |conn| {
+            stream::poll_fn(move |_| {
+                let _conn = &conn;
+                Poll::Pending
+            })
+        })
+        .unwrap();
+    }
+
+    // Connects two peers that negotiate `eth` + `snap/2` + `protocol` over an in-memory pipe.
+    async fn p2p_pair(protocol: &Protocol) -> (TestP2PStream, TestP2PStream) {
+        let mut hello = eth_snap_hello();
+        hello.protocols.push(protocol.clone());
+        let (client, server) = duplex(64 * 1024);
+        let connect = async |io| {
+            let stream = crate::PassthroughCodec::default().framed(io);
+            UnauthedP2PStream::new(stream).handshake(hello.clone()).await.unwrap().0
+        };
+        future::join(connect(client), connect(server)).await
+    }
+
+    // A handshake that ends by sending the status, which echoes the remote's.
+    #[derive(Debug)]
+    struct EchoHandshake;
+
+    impl EthRlpxHandshake for EchoHandshake {
+        fn handshake<'a>(
+            &'a self,
+            unauth: &'a mut dyn UnauthEth,
+            status: UnifiedStatus,
+            _: ForkFilter,
+            _: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<UnifiedStatus, EthStreamError>> + 'a + Send>>
+        {
+            Box::pin(async move {
+                let msg = unauth.next().await.unwrap()?;
+                unauth.send(msg.freeze()).await?;
+                Ok(status)
+            })
+        }
+    }
+
+    // Runs the status handshake of `mux`.
+    async fn into_eth_snap<St>(
+        mux: RlpxProtocolMultiplexer<St>,
+        handshake: impl EthRlpxHandshake,
+    ) -> EthSnapStream<St>
+    where
+        St: Stream<Item = io::Result<BytesMut>> + Sink<Bytes, Error = io::Error> + Unpin,
+    {
+        let (status, fork_filter) = eth_handshake();
+        mux.into_eth_snap_stream(status, fork_filter, Arc::new(handshake), MAX_MESSAGE_SIZE)
+            .await
+            .unwrap()
+            .0
+    }
+
+    // Returns the next message and fails instead of hanging if there is none.
+    async fn next_message<St>(stream: &mut EthSnapStream<St>) -> EthSnapMessage
+    where
+        St: Stream<Item = io::Result<BytesMut>> + Sink<Bytes, Error = io::Error> + Unpin,
+    {
+        timeout(Duration::from_secs(5), stream.next()).await.unwrap().unwrap().unwrap()
+    }
+
+    // Records whether the task was woken.
+    #[derive(Debug, Default)]
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct TransportState {
+        inbound: VecDeque<BytesMut>,
+        sent_ids: Vec<u8>,
+        // Number of frames the transport still accepts.
+        capacity: usize,
+    }
+
+    // An in-memory transport that is pending without inbound frames or outbound capacity.
+    #[derive(Clone, Debug, Default)]
+    struct FakeTransport(Arc<Mutex<TransportState>>);
+
+    impl FakeTransport {
+        fn state(&self) -> MutexGuard<'_, TransportState> {
+            self.0.lock().unwrap()
+        }
+
+        // Queues an inbound message with an id relative to the first shared capability.
+        fn receive(&self, message: &[u8]) {
+            let mut frame = vec![message[0] + crate::p2pstream::MAX_RESERVED_MESSAGE_ID + 1];
+            frame.extend(snap::raw::Encoder::new().compress_vec(&message[1..]).unwrap());
+            self.state().inbound.push_back(BytesMut::from(frame.as_slice()));
+        }
+    }
+
+    impl Stream for FakeTransport {
+        type Item = io::Result<BytesMut>;
+
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.state()
+                .inbound
+                .pop_front()
+                .map_or(Poll::Pending, |frame| Poll::Ready(Some(Ok(frame))))
+        }
+    }
+
+    impl Sink<Bytes> for FakeTransport {
+        type Error = io::Error;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.state().capacity == 0 {
+                return Poll::Pending
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Bytes) -> io::Result<()> {
+            let mut state = self.state();
+            state.capacity -= 1;
+            state.sent_ids.push(item[0] - crate::p2pstream::MAX_RESERVED_MESSAGE_ID - 1);
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // An established stream over a `FakeTransport` with the custom protocol that `install` adds,
+    // and the offset of that protocol.
+    fn fake_stream<T>(
+        install: impl FnOnce(&mut RlpxProtocolMultiplexer<FakeTransport>, &Protocol) -> T,
+    ) -> (EthSnapStream<FakeTransport>, FakeTransport, T, u8) {
+        let protocol = custom_protocol("zzz");
+        let caps = shared_caps(
+            vec![EthVersion::Eth68.into(), Protocol::snap_2(), protocol.clone()],
+            vec![EthVersion::Eth68.into(), Capability::snap_2(), protocol.cap.clone()],
+        );
+        let snap = caps.find(&Capability::snap_2()).unwrap().clone();
+        let custom_offset = caps.find(&protocol.cap).unwrap().relative_message_id_offset();
+        let transport = FakeTransport::default();
+        let mut mux = RlpxProtocolMultiplexer::new(P2PStream::new(transport.clone(), caps));
+        let installed = install(&mut mux, &protocol);
+        let stream = EthSnapStream::new(mux.inner, &snap, MAX_MESSAGE_SIZE).unwrap();
+        (stream, transport, installed, custom_offset)
+    }
+
     /// Builds a hello advertising `eth` + `snap/2`.
     fn eth_snap_hello() -> crate::HelloMessageWithProtocols {
         let mut hello = eth_hello().0;
@@ -535,9 +851,8 @@ mod tests {
     }
 
     #[test]
-    fn mask_snap_rebases_into_combined_space() {
-        let mut bytes = BytesMut::from(&[8u8, 0xcc][..]);
-        mask_snap(&mut bytes, 17).unwrap();
+    fn mask_id_rebases_into_combined_space() {
+        let bytes = mask_id(Bytes::from_static(&[8, 0xcc]), 17).unwrap();
         assert_eq!(bytes[0], 17 + 8);
     }
 
@@ -845,5 +1160,206 @@ mod tests {
                 max_items: 1
             }
         ));
+    }
+
+    #[reth_concurrency::test]
+    async fn snap_is_served_next_to_a_third_capability() {
+        // Sorts before `eth`, between `eth` and `snap`, and after `snap`.
+        for name in ["aaa", "les", "zzz"] {
+            let protocol = custom_protocol(name);
+            let (client, server) = p2p_pair(&protocol).await;
+            let (mut client, mut server) =
+                (RlpxProtocolMultiplexer::new(client), RlpxProtocolMultiplexer::new(server));
+            let limits = ProtocolIngressLimits::default();
+            let (client_tx, mut client_rx) = install_custom(&mut client, &protocol, limits);
+            let (server_tx, mut server_rx) = install_custom(&mut server, &protocol, limits);
+            let (mut client, mut server) = future::join(
+                into_eth_snap(client, EthHandshake::default()),
+                into_eth_snap(server, EchoHandshake),
+            )
+            .await;
+
+            // A snap request and its response.
+            client.send(EthSnapMessage::Snap(get_byte_codes(7, 2))).await.unwrap();
+            assert!(matches!(
+                next_message(&mut server).await,
+                EthSnapMessage::Snap(SnapProtocolMessage::GetByteCodes(req)) if req.request_id == 7
+            ));
+            server.send(EthSnapMessage::Snap(byte_codes(7, 2))).await.unwrap();
+            assert!(matches!(
+                next_message(&mut client).await,
+                EthSnapMessage::Snap(SnapProtocolMessage::ByteCodes(res)) if res.request_id == 7
+            ));
+
+            // `eth` messages, also through the broadcast path.
+            let hashes = NewPooledTransactionHashes66(vec![B256::repeat_byte(1)]);
+            client
+                .send(EthSnapMessage::Eth(EthMessage::NewPooledTransactionHashes66(hashes)))
+                .await
+                .unwrap();
+            client
+                .start_send_broadcast(EthBroadcastMessage::Transactions(SharedTransactions(vec![])))
+                .unwrap();
+            client.flush().await.unwrap();
+            assert!(matches!(
+                next_message(&mut server).await,
+                EthSnapMessage::Eth(EthMessage::NewPooledTransactionHashes66(_))
+            ));
+            assert!(matches!(
+                next_message(&mut server).await,
+                EthSnapMessage::Eth(EthMessage::Transactions(_))
+            ));
+
+            // The first and last message of the custom protocol, in both directions.
+            for id in [0, 2] {
+                let frame = BytesMut::from(&[id, 0xcc][..]);
+                client_tx.send(frame.clone()).unwrap();
+                server_tx.send(frame.clone()).unwrap();
+                let received = future::join(client_rx.recv(), server_rx.recv());
+                reth_concurrency::_async::select! {
+                    msg = client.next() => panic!("unexpected client message {msg:?}"),
+                    msg = server.next() => panic!("unexpected server message {msg:?}"),
+                    received = received => {
+                        assert_eq!(received, (Some(frame.clone()), Some(frame)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn snap_goes_before_custom_messages_on_a_slow_connection() {
+        let (mut stream, transport, (custom_tx, _custom_rx), custom_offset) =
+            fake_stream(|mux, protocol| {
+                install_custom(mux, protocol, ProtocolIngressLimits::default())
+            });
+        for _ in 0..100 {
+            custom_tx.send(BytesMut::from(&[0, 0xcc][..])).unwrap();
+        }
+
+        // Drives the stream like a session with an endless queue: sink first, then stream.
+        let mut cx = Context::from_waker(noop_waker_ref());
+        for request_id in 0..40 {
+            transport.state().capacity = 1;
+            if stream.poll_ready_unpin(&mut cx).is_ready() {
+                stream
+                    .start_send_unpin(EthSnapMessage::Snap(get_byte_codes(request_id, 1)))
+                    .unwrap();
+            }
+            assert!(stream.poll_next_unpin(&mut cx).is_pending());
+        }
+
+        // The custom protocol only got the slot that was free before snap had to wait.
+        let custom =
+            |ids: &[u8]| ids.iter().map(|id| usize::from(*id == custom_offset)).sum::<usize>();
+        assert_eq!(custom(&transport.state().sent_ids), 1);
+
+        // Once snap has nothing left to send, the custom messages follow.
+        transport.state().capacity = 200;
+        assert!(stream.poll_ready_unpin(&mut cx).is_ready());
+        for _ in 0..100 {
+            assert!(stream.poll_next_unpin(&mut cx).is_pending());
+        }
+        assert_eq!(custom(&transport.state().sent_ids), 100);
+    }
+
+    #[reth_concurrency::test]
+    async fn full_custom_queue_fails_the_stream() {
+        let limits = ProtocolIngressLimits::default().with_max_buffered_messages(1);
+        let (mut stream, transport, _, custom_offset) =
+            fake_stream(|mux, protocol| install_stalled(mux, protocol, limits));
+
+        // `eth` and `snap/2` don't use the queue, so only custom frames count.
+        let mut request = get_byte_codes(1, 1).encode().0.to_vec();
+        request[0] += stream.snap_offset;
+        for _ in 0..3 {
+            transport.receive(&request);
+        }
+        transport.receive(&[custom_offset, 0xcc]);
+        transport.receive(&request);
+        transport.receive(&[custom_offset, 0xcc]);
+
+        for _ in 0..4 {
+            assert!(matches!(stream.next().await, Some(Ok(EthSnapMessage::Snap(_)))));
+        }
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(EthStreamError::P2PStreamError(
+                P2PStreamError::SubprotocolInboundBufferFull { .. }
+            )))
+        ));
+    }
+
+    #[reth_concurrency::test]
+    async fn ingress_pauses_while_a_custom_protocol_cannot_drain() {
+        let limits = ProtocolIngressLimits::default().with_max_buffered_messages(1);
+        let (mut stream, transport, (custom_tx, custom_rx), custom_offset) =
+            fake_stream(|mux, protocol| install_custom(mux, protocol, limits));
+        stream.inner.out_buffer.max_bytes = 1;
+        for _ in 0..10 {
+            custom_tx.send(BytesMut::from(&[0, 0xcc][..])).unwrap();
+            transport.receive(&[custom_offset, 0xcc]);
+        }
+
+        // The full out buffer keeps the protocol from being polled, so reading stops before its
+        // queue overflows.
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(stream.poll_next_unpin(&mut cx).is_pending());
+        let unread = transport.state().inbound.len();
+        assert!(unread > 0);
+        assert!(stream.poll_next_unpin(&mut cx).is_pending());
+        assert_eq!(transport.state().inbound.len(), unread);
+
+        // Reading resumes once the peer accepts data again.
+        transport.state().capacity = 20;
+        for _ in 0..20 {
+            assert!(stream.poll_next_unpin(&mut cx).is_pending());
+        }
+        assert_eq!(custom_rx.len(), 10);
+        assert_eq!(transport.state().sent_ids.len(), 10);
+    }
+
+    #[reth_concurrency::test]
+    async fn stream_wakes_itself_while_work_is_left() {
+        let flag = Arc::new(WakeFlag::default());
+        let waker = Waker::from(flag.clone());
+        let poll_until_idle = |stream: &mut EthSnapStream<FakeTransport>| {
+            flag.0.store(true, Ordering::Relaxed);
+            while flag.0.swap(false, Ordering::Relaxed) {
+                assert!(stream.poll_next_unpin(&mut Context::from_waker(&waker)).is_pending());
+            }
+        };
+
+        // More frames than one poll reads, for a protocol that doesn't read them and so doesn't
+        // wake the stream either.
+        let limits = ProtocolIngressLimits::default().with_max_buffered_messages(100);
+        let (mut stream, transport, _, custom_offset) =
+            fake_stream(|mux, protocol| install_stalled(mux, protocol, limits));
+        for _ in 0..2 * MAX_INBOUND_MESSAGES_PER_POLL {
+            transport.receive(&[custom_offset, 0xcc]);
+        }
+        poll_until_idle(&mut stream);
+        assert!(transport.state().inbound.is_empty());
+
+        // More messages than the out buffer holds.
+        let (mut stream, transport, (custom_tx, _custom_rx), _) = fake_stream(|mux, protocol| {
+            install_custom(mux, protocol, ProtocolIngressLimits::default())
+        });
+        stream.inner.out_buffer.max_bytes = 1;
+        transport.state().capacity = 10;
+        for _ in 0..10 {
+            custom_tx.send(BytesMut::from(&[0, 0xcc][..])).unwrap();
+        }
+        poll_until_idle(&mut stream);
+        assert_eq!(transport.state().sent_ids.len(), 10);
+    }
+
+    #[reth_concurrency::test]
+    async fn closed_custom_protocol_ends_the_stream() {
+        let (mut stream, ..) = fake_stream(|mux, protocol| {
+            mux.install_protocol(&protocol.cap, |_| stream::empty()).unwrap()
+        });
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(matches!(stream.poll_next_unpin(&mut cx), Poll::Ready(None)));
     }
 }

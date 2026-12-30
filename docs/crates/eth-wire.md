@@ -398,7 +398,7 @@ and a `ForkFilter`, and provides a timeout wrapper. The code is [here](../../cra
 
 `eth-wire` also provides `RlpxProtocolMultiplexer`/`RlpxSatelliteStream` to run the primary `eth` protocol alongside
 custom "satellite" protocols using negotiated `SharedCapabilities`. `snap/2` is not one of them: it runs only on the
-dedicated `EthSnapStream`, for connections that share exactly `eth` and `snap/2`.
+dedicated `EthSnapStream`, which `RlpxProtocolMultiplexer::into_eth_snap_stream` sets up with the same custom protocols.
 
 ## Message variants and versions
 

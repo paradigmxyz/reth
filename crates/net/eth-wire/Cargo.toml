@@ -52,7 +52,7 @@ reth-tracing.workspace = true
 
 alloy-consensus.workspace = true
 test-fuzz.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "io-util"] }
 rand.workspace = true
 secp256k1 = { workspace = true, features = ["global-context", "std", "recovery"] }
 
