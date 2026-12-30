@@ -78,13 +78,13 @@ impl FrameValidationInspector {
         self.expiry
     }
 
-    /// Returns the account, code and storage dependencies observed while executing the prefix.
+    /// Returns the code, storage and signer dependencies observed while executing the prefix.
     pub fn dependencies(&self) -> FrameDependencies {
         FrameDependencies {
-            accounts: vec![self.sender],
             code: self.code.iter().copied().collect(),
             storage: self.storage.iter().copied().collect(),
             signers: self.signers.iter().copied().collect(),
+            ..Default::default()
         }
     }
 
@@ -242,17 +242,9 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             interp.original_bytecode_slice() == EXPIRY_VERIFIER_RUNTIME;
 
         match opcode {
-            0x31 |
-            0x3a |
-            0x40 |
-            0x41 |
-            0x43..=0x45 |
-            0x47 |
-            0x48 |
-            0x4a |
-            op::SETSELFDELEGATE |
-            0xfe |
-            0xff => self.reject("banned opcode in validation prefix"),
+            0x31 | 0x3a | 0x40 | 0x41 | 0x43..=0x45 | 0x47 | 0x48 | 0x4a | 0xfe | 0xff => {
+                self.reject("banned opcode in validation prefix")
+            }
             0x42 if !expiry_timestamp => self.reject("TIMESTAMP outside canonical expiry verifier"),
             0x4b => self.reject("SLOTNUM in validation prefix"),
             0x5a if !self.current_proof &&
@@ -263,7 +255,9 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             {
                 self.reject("GAS must immediately precede a call")
             }
-            0xf0 | 0xf5 | 0xf6 => self.reject("code installation in validation prefix"),
+            0xf0 | 0xf5 | 0xf6 | op::SETSELFDELEGATE => {
+                self.reject("code installation in validation prefix")
+            }
             0x55 => self.reject("storage write in validation prefix"),
             0x54 => {
                 if address != self.sender {
@@ -443,7 +437,9 @@ mod tests {
             let reason = match opcode {
                 0x42 => "TIMESTAMP outside canonical expiry verifier",
                 0x4b => "SLOTNUM in validation prefix",
-                0xf0 | 0xf5 | 0xf6 => "code installation in validation prefix",
+                0xf0 | 0xf5 | 0xf6 | op::SETSELFDELEGATE => {
+                    "code installation in validation prefix"
+                }
                 _ => "banned opcode in validation prefix",
             };
             assert_eq!(inspector.error(), Some(reason), "opcode {opcode:#x}");

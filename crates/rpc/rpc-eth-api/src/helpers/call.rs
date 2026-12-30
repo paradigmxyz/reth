@@ -367,18 +367,8 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 Ok(policy) => policy,
                 Err(reason) => return Ok(FrameSimulationResult::invalid(max_cost, None, reason)),
             };
-            let prefix_shape = Some(
-                FrameSimulationPrefixShape::from_validation_prefix(
-                    policy.prefix_end,
-                    frame.frames.iter().take_while(|frame| frame.mode.is_proof()).count(),
-                    // The public mempool admits no deploy frame.
-                    None,
-                    policy.expiry_index,
-                )
-                .ok_or_else(|| {
-                    EthApiError::EvmCustom("unknown frame validation prefix shape".into())
-                })?,
-            );
+            // The only shape `FrameValidationPolicy` accepts.
+            let prefix_shape = Some(FrameSimulationPrefixShape::SelfVerify);
             let block_gas_limit = evm_env.block_env().gas_limit.saturating_to::<u64>();
             simulate::ensure_frame_simulation_gas(
                 frame,
