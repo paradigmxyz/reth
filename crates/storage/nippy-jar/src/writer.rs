@@ -5,7 +5,6 @@ use crate::{
 use std::{
     fs::{File, OpenOptions},
     io::{BufWriter, Read, Seek, SeekFrom, Write},
-    path::Path,
 };
 
 /// Size of one offset in bytes.
@@ -57,11 +56,13 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
     ///
     /// It will **always** attempt to heal any inconsistent state when called. A jar without a
     /// config file is treated as never initialized, and its data and offsets files are truncated.
+    /// An empty jar with a missing or zero offset size is reinitialized the same way.
     pub fn new(jar: NippyJar<H>) -> Result<Self, NippyJarError> {
-        let (data_file, offsets_file, is_created) =
-            Self::create_or_open_files(jar.data_path(), &jar.offsets_path(), &jar.config_path())?;
+        let (data_file, offsets_file, is_created) = Self::create_or_open_files(&jar)?;
 
         let (jar, data_file, offsets_file) = if is_created {
+            // The offsets header must be durable before the config marks the jar as initialized.
+            offsets_file.sync_all()?;
             // Makes sure we don't have dangling data and offset files when we just created the file
             jar.freeze_config()?;
 
@@ -132,14 +133,21 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
         self.jar
     }
 
-    fn create_or_open_files(
-        data: &Path,
-        offsets: &Path,
-        config: &Path,
-    ) -> Result<(File, File, bool), NippyJarError> {
+    fn create_or_open_files(jar: &NippyJar<H>) -> Result<(File, File, bool), NippyJarError> {
+        let data = jar.data_path();
+        let offsets = &jar.offsets_path();
         // The config is written last on creation, so a missing one means an interrupted
         // initialization that has to start over.
-        let is_created = !data.exists() || !offsets.exists() || !config.exists();
+        let is_created = !data.exists() || !offsets.exists() || !jar.config_path().exists();
+        // Older writers could publish the config before the offsets header was durable.
+        // Check the saved row count too, since the caller can supply a fresh jar.
+        let is_created = is_created ||
+            (jar.rows() == 0 &&
+                matches!(
+                    jar.open_data_reader(),
+                    Err(NippyJarError::OffsetSizeTooSmall { offset_size: 0 })
+                ) &&
+                NippyJar::<H>::load(data)?.rows() == 0);
 
         if !data.exists() {
             // File::create is write-only (no reading possible)
@@ -162,7 +170,9 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
         if is_created {
             data_file.set_len(0)?;
             data_file.seek(SeekFrom::Start(0))?;
+            // Pre-extend with zeros before writing so a short write cannot leave a partial offset.
             offsets_file.set_len(0)?;
+            offsets_file.set_len(1 + u64::from(OFFSET_SIZE_BYTES))?;
 
             let mut buf = Vec::with_capacity(1 + OFFSET_SIZE_BYTES as usize);
 
@@ -537,7 +547,7 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
 
     /// Returns the path to the data file for the associated [`NippyJar`].
     #[cfg(test)]
-    pub fn data_path(&self) -> &Path {
+    pub fn data_path(&self) -> &std::path::Path {
         self.jar.data_path()
     }
 
