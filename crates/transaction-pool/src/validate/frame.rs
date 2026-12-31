@@ -190,7 +190,7 @@ pub fn validate_frame_prefix<E: Evm>(
         return Err(FramePrefixValidationError::Database(error.clone()));
     }
     let result = result.map_err(|error| {
-        if !inspector.started() && is_proof_failure(&error) {
+        if is_proof_failure(&error) {
             FramePrefixValidationError::ProofFailed(error)
         } else {
             FramePrefixValidationError::Execution(error)
@@ -204,8 +204,7 @@ pub fn validate_frame_prefix<E: Evm>(
 
 /// Returns `true` if `error` is a failed proof frame.
 ///
-/// A proof frame that runs contract code fails with the same error, so callers must also check
-/// that no frame started.
+/// [`FrameValidationPolicy`] admits only protocol verifiers, so the proof never reads state.
 fn is_proof_failure(error: &BlockExecutionError) -> bool {
     let Some(BlockValidationError::Other(error)) = error.as_validation() else { return false };
     matches!(
@@ -220,23 +219,20 @@ mod tests {
     use crate::error::{InvalidPoolTransactionError, PoolError};
     use alloy_consensus::TxEip8141;
     use alloy_eips::eip8141::{
-        Frame, FrameAddress, FrameLimits, FrameMode, LEANSPHINCS_SIGNATURE_LENGTH,
-        LEANSPHINCS_VERIFIER,
+        Frame, FrameLimits, FrameMode, LEANSPHINCS_SIGNATURE_LENGTH, LEANSPHINCS_VERIFIER,
     };
     use alloy_primitives::{Address, Bytes, B256};
     use evm2::{
-        bytecode::Bytecode,
         env::BlockEnvExt,
         ethereum::{ethereum_tx_registry, TxEnvelope},
-        evm::{AccountInfo, InMemoryDB},
+        evm::InMemoryDB,
         BaseEvmTypes, Precompiles, SpecId,
     };
 
     const SENDER: Address = Address::repeat_byte(1);
-    const CONTRACT_VERIFIER: Address = Address::repeat_byte(2);
 
     /// Runs a proof frame and a sender VERIFY frame for an unfunded sender.
-    fn validate_proof(target: Address, data: Bytes) -> FramePrefixValidationError {
+    fn validate_proof(data: Bytes) -> FramePrefixValidationError {
         let payload = TxEip8141 {
             chain_id: 1,
             sender: SENDER,
@@ -244,7 +240,7 @@ mod tests {
             frames: vec![
                 Frame {
                     mode: FrameMode::Proof,
-                    target: FrameAddress::from(target),
+                    target: LEANSPHINCS_VERIFIER.into(),
                     limits: FrameLimits { execution: 30_000, state: 0 },
                     data,
                     ..Default::default()
@@ -260,16 +256,11 @@ mod tests {
         };
         let policy = FrameValidationPolicy::new(&payload).unwrap();
         let transaction = Recovered::new_unchecked(TxEnvelope::Eip8141(payload), SENDER);
-        let mut db = InMemoryDB::default();
-        db.insert_account_info(
-            &CONTRACT_VERIFIER,
-            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[0xfe]))),
-        );
         let mut evm = evm2::Evm::<BaseEvmTypes>::new(
             SpecId::BOGOTA,
             BlockEnvExt::default(),
             ethereum_tx_registry(SpecId::BOGOTA),
-            db,
+            InMemoryDB::default(),
             Precompiles::base(SpecId::BOGOTA),
         );
         validate_frame_prefix(&mut evm, &transaction, policy, 0).unwrap_err()
@@ -296,7 +287,7 @@ mod tests {
         data.extend_from_slice(&[1; 40]);
         data.extend_from_slice(&[0; 40]);
         data.extend_from_slice(&[1; LEANSPHINCS_SIGNATURE_LENGTH]);
-        let error = validate_proof(LEANSPHINCS_VERIFIER, data.into());
+        let error = validate_proof(data.into());
         let FramePrefixValidationError::ProofFailed(execution) = &error else {
             panic!("unexpected prefix error: {error}")
         };
@@ -310,28 +301,5 @@ mod tests {
             InvalidPoolTransactionError::Eip8141(Eip8141PoolTransactionError::ProofFailed)
         ));
         assert!(PoolError::new(B256::ZERO, error).is_bad_transaction());
-    }
-
-    #[test]
-    fn failed_contract_proof_is_policy_rejection() {
-        // Contract verifiers run code that state can change.
-        let mut data = vec![32, 32];
-        data.extend_from_slice(&[1; 64]);
-        let error = validate_proof(CONTRACT_VERIFIER, data.into());
-        let FramePrefixValidationError::Execution(execution) = &error else {
-            panic!("unexpected prefix error: {error}")
-        };
-        assert_eq!(
-            handler_error(execution),
-            &HandlerError::InvalidFrameTransaction(FrameTransactionError::ProofFrameFailed)
-        );
-        let error = pool_error(error);
-        assert!(matches!(
-            error,
-            InvalidPoolTransactionError::Eip8141(Eip8141PoolTransactionError::PublicMempoolPolicy(
-                "validation prefix execution failed"
-            ))
-        ));
-        assert!(!PoolError::new(B256::ZERO, error).is_bad_transaction());
     }
 }
