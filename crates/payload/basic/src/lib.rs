@@ -571,7 +571,11 @@ where
         &mut self,
         kind: PayloadKind,
     ) -> (Self::ResolvePayloadFuture, KeepPayloadJobAlive) {
-        let best_payload = self.best_payload.payload().cloned();
+        // KeepPayloadJobAlive::No lets us move the payload into the resolve future.
+        let best_payload = match std::mem::replace(&mut self.best_payload, PayloadState::Missing) {
+            PayloadState::Missing => None,
+            PayloadState::Best(p) | PayloadState::Frozen(p) => Some(p),
+        };
         if best_payload.is_none() && self.pending_block.is_none() {
             // ensure we have a job scheduled if we don't have a best payload yet and none is active
             self.spawn_build_job();
@@ -1133,5 +1137,31 @@ mod tests {
             .is_err());
         assert_eq!(builder.0.load(Ordering::SeqCst), 1);
         assert!(job.pending_block.is_none());
+    }
+
+    #[reth_concurrency::test]
+    async fn resolve_moves_best_and_frozen_payloads() {
+        let generator = BasicPayloadJobGenerator::with_builder(
+            MockEthProvider::default().with_genesis_block(),
+            Runtime::test(),
+            Default::default(),
+            CountingBuilder::default(),
+        );
+
+        for state in [PayloadState::Best, PayloadState::Frozen] {
+            let input = BuildNewPayload {
+                attributes: EthPayloadAttributes::default(),
+                parent_hash: B256::ZERO,
+                resources: Default::default(),
+            };
+            let mut job = generator.new_payload_job(input, PayloadId::new([0; 8])).unwrap();
+            job.pending_block = None;
+            job.best_payload = state(EthBuiltPayload::new(Arc::default(), U256::ZERO, None, None));
+
+            let (future, keep_alive) = job.resolve();
+            assert_eq!(keep_alive, KeepPayloadJobAlive::No);
+            let payload = future.await.unwrap();
+            assert_eq!(Arc::strong_count(payload.block_arc()), 1);
+        }
     }
 }
