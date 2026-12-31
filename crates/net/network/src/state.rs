@@ -401,8 +401,12 @@ impl<N: NetworkPrimitives> NetworkState<N> {
             PeerAction::PeerRemoved(peer_id) => {
                 self.queued_messages.push_back(StateAction::PeerRemoved(peer_id))
             }
-            PeerAction::RetryDiscovered { peer_id, failed_addr, fork_id } => {
-                self.discovery.retry_discovered(peer_id, failed_addr, fork_id)
+            PeerAction::RetryDiscovered(peer_id) => {
+                // Only an unproven IP is ignored for the known one. A proven address that the peer
+                // doesn't have was rejected for its fork ID.
+                if let Some((addr, AddrTrust::Port)) = self.discovery.discovered_addr(&peer_id) {
+                    self.peers_manager.add_discovered_peer(peer_id, addr, None, AddrTrust::Port);
+                }
             }
             PeerAction::BanPeer { .. } | PeerAction::UnBanPeer { .. } => {}
         }
@@ -706,8 +710,8 @@ mod tests {
         discovery::{AddrTrust, Discovery},
         fetch::StateFetcher,
         peers::PeersManager,
-        state::{BlockNumReader, NetworkState, SessionActivation, StateAction},
-        PeerRequest,
+        state::{BlockNumReader, NetworkState, SessionActivation},
+        PeerRequest, PendingSessionHandshakeError,
     };
     use alloy_consensus::Header;
     use alloy_primitives::B256;
@@ -730,7 +734,7 @@ mod tests {
         future::poll_fn,
         io,
         sync::{atomic::AtomicU64, Arc},
-        task::{Context, Poll},
+        task::Context,
     };
     use test_case::test_case;
     use tokio::sync::mpsc;
@@ -942,27 +946,38 @@ mod tests {
         assert!(state.active_peers.contains_key(&peer));
     }
 
-    // A new IP ignored while the dials worked is tried once the peer is removed.
+    // A new IP that was ignored while the dials worked is used once one fails.
     #[reth_concurrency::test]
-    async fn an_unreachable_peer_is_retried_at_its_discovered_address() {
-        let mut state = state();
+    async fn a_failed_dial_moves_the_peer_to_its_discovered_address() {
         let old = NodeRecord::new("10.0.0.1:30303".parse().unwrap(), PeerId::random());
         let new = NodeRecord::new("10.0.0.2:30303".parse().unwrap(), old.id);
-        state.discovery = Discovery::noop_with_node(new, AddrTrust::Port);
-        state.peers_manager.add_peer(old.id, PeerAddr::from_tcp(old.tcp_addr()), None);
+        for (timed_out, trust, expected) in [
+            (false, AddrTrust::Port, new),
+            (true, AddrTrust::Port, new),
+            (true, AddrTrust::Endpoint, old),
+        ] {
+            let mut state = state();
+            state.discovery = Discovery::noop_with_node(new, trust);
+            state.peers_manager.add_and_connect(old.id, PeerAddr::from_tcp(old.tcp_addr()), None);
 
-        let err = io::Error::from(io::ErrorKind::ConnectionRefused);
-        while state.peers_manager.peer_by_id(old.id).is_some() {
-            state.peers_manager.on_outgoing_connection_failure(&old.tcp_addr(), &old.id, &err);
-        }
-
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        let mut retried = Vec::new();
-        while let Poll::Ready(action) = state.poll(&mut cx) {
-            if let StateAction::DiscoveredNode { peer_id, addr, trust, .. } = action {
-                retried.push((peer_id, addr.tcp(), trust));
+            if timed_out {
+                state.peers_manager.on_outgoing_pending_session_dropped(
+                    &old.tcp_addr(),
+                    &old.id,
+                    &PendingSessionHandshakeError::Timeout,
+                );
+            } else {
+                state.peers_manager.on_outgoing_connection_failure(
+                    &old.tcp_addr(),
+                    &old.id,
+                    &io::Error::from(io::ErrorKind::ConnectionRefused),
+                );
             }
+
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            while state.poll(&mut cx).is_ready() {}
+            let (record, _) = state.peers_manager.peer_by_id(old.id).unwrap();
+            assert_eq!(record.tcp_addr(), expected.tcp_addr(), "{timed_out} {trust:?}");
         }
-        assert_eq!(retried, [(new.id, new.tcp_addr(), AddrTrust::Port)]);
     }
 }
