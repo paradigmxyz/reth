@@ -1550,10 +1550,11 @@ mod tests {
         .await
         .unwrap();
 
-        // 10.1% of 210000 gas is 21210, reached by the second cheapest transaction.
+        // 10% of 210000 gas is 21000, which the cheapest transaction covers. 10.1% is 21210,
+        // reached by the second cheapest one.
         let fee_history =
-            api.fee_history(U64::from(1), 1.into(), Some(vec![10.1].into())).await.unwrap();
-        assert_eq!(fee_history.reward, Some(vec![vec![2]]));
+            api.fee_history(U64::from(1), 1.into(), Some(vec![10.0, 10.1].into())).await.unwrap();
+        assert_eq!(fee_history.reward, Some(vec![vec![1, 2]]));
     }
 
     #[reth_concurrency::test]

@@ -157,8 +157,8 @@ pub trait EthFees:
                 Vec::new()
             };
 
-            // The cache only holds rewards on its percentile grid, so other percentiles take the
-            // exact path below
+            // The cache only holds rewards at multiples of `1 / resolution`, so any other
+            // percentile is computed from the blocks and receipts below.
             let resolution = self.fee_history_cache().resolution() as f64;
             let off_grid = reward_percentiles.as_ref().is_some_and(|percentiles| {
                 percentiles.iter().any(|p| (p * resolution).fract() != 0.0)
