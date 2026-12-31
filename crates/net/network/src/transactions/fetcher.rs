@@ -837,7 +837,13 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         let mut delivered = std::mem::take(&mut self.scratch_delivered);
         delivered.clear();
 
+        let current_session = self.peer_keys.get(&peer_id) == Some(&key);
         let outcome = result.map(|mut transactions| {
+            // The cell fetcher needs the sending session. Leave its bodies undelivered so
+            // on_delivery retries them with the remaining announcers.
+            if !current_session && version.is_eth72_or_newer() {
+                transactions.0.retain(SignedTransaction::is_broadcastable_in_full);
+            }
             let check =
                 self.check_response(&mut transactions, &requested, announced, &mut delivered);
             (transactions, check)
@@ -891,7 +897,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                         transactions,
                         sidecars,
                         report_peer: unsolicited > 0,
-                        current_session: self.peer_keys.get(&peer_id) == Some(&key),
+                        current_session,
                     }
                 } else if unsolicited > 0 {
                     // the peer only sent transactions we didn't ask for
@@ -1668,7 +1674,8 @@ mod tests {
     use reth_eth_wire::EthVersion;
     use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
     use reth_transaction_pool::{
-        test_utils::MockTransactionFactory, EthPooledTransaction, PoolTransaction,
+        test_utils::{blob_tx_without_blobs, MockTransactionFactory},
+        EthPoolTransaction, EthPooledTransaction, PoolTransaction,
     };
     use test_case::test_case;
     use tokio::sync::mpsc;
@@ -2493,6 +2500,37 @@ mod tests {
         rig.dispatch();
         let (requested, _) = rig.take_request(peer_b).unwrap();
         assert_eq!(requested, hashes[1..]);
+    }
+
+    #[reth_concurrency::test]
+    fn buffered_eth72_response_retries_only_the_blob_body_after_disconnect() {
+        let mut rig = Rig::new();
+        let [sender, alternate] = [peer(1), peer(2)];
+        rig.add_peer(sender);
+        rig.peers.get_mut(&sender).unwrap().version = EthVersion::Eth72;
+        rig.add_peer(alternate);
+
+        let mut txs = pooled_txs(1);
+        let (blob, _) = blob_tx_without_blobs(1);
+        let sidecar = Arc::new(blob.blob_sidecar().unwrap().sidecar().clone());
+        txs.push(blob.try_into_pooled_eip4844(sidecar).unwrap().into_inner());
+        let hashes = hashes_of(&txs);
+        rig.announce(sender, &hashes);
+        rig.announce(alternate, &hashes);
+        assert_eq!(rig.dispatch(), 1);
+        let (_, response) = rig.take_request(sender).unwrap();
+        response.send(Ok(PooledTransactions(txs))).unwrap();
+        rig.disconnect(sender);
+
+        let Some(FetchEvent::TransactionsFetched { transactions, current_session, .. }) =
+            rig.next_event()
+        else {
+            panic!("expected the non-blob transaction")
+        };
+        assert!(!current_session);
+        assert_eq!(hashes_of(&transactions.0), hashes[..1]);
+        assert_eq!(rig.dispatch(), 1);
+        assert_eq!(rig.take_request(alternate).unwrap().0, hashes[1..]);
     }
 
     #[reth_concurrency::test]

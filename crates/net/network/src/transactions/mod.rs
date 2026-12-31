@@ -1586,9 +1586,7 @@ where
         // wait in the blob fetcher for their cells, which then hands them back for the import.
         if version.is_eth72_or_newer() {
             for tx in new_txs.extract_if(.., |tx| tx.is_blob_transaction()) {
-                if current_session {
-                    has_bad_transactions |= !self.blob_fetcher.body(peer_id, tx);
-                }
+                has_bad_transactions |= !self.blob_fetcher.body(peer_id, tx);
             }
             // A frame announcement cannot reveal whether its optional blobs are present.
             for tx in new_txs.iter().filter(|tx| tx.is_eip8141()) {

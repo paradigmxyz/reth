@@ -791,14 +791,16 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             NetworkHandleMessage::InvalidFrame(requests) => {
                 let peer_id = requests.peer_id;
                 let sessions = self.swarm.sessions();
-                // A compatible handshake can still span a fork boundary. Check the sending
-                // channel and the advertised fork again after asynchronous pool validation.
+                // A reconnect must not inherit the previous session's penalty.
                 if let Some(active) = self.swarm.state().session_requests(&peer_id) &&
                     active.to_session_tx.same_channel(&requests.to_session_tx) &&
-                    let Some(peer) = sessions.active_sessions().get(&peer_id) &&
-                    peer.status.forkid.hash == sessions.fork_id().hash
+                    let Some(peer) = sessions.active_sessions().get(&peer_id)
                 {
-                    sessions.disconnect(peer_id, Some(DisconnectReason::ProtocolBreach));
+                    // A compatible session can span a fork. Keep the usual reputation change
+                    // but only disconnect for a breach under matching fork rules.
+                    if peer.status.forkid.hash == sessions.fork_id().hash {
+                        sessions.disconnect(peer_id, Some(DisconnectReason::ProtocolBreach));
+                    }
                     self.swarm
                         .peers_mut()
                         .apply_reputation_change(&peer_id, ReputationChangeKind::BadTransactions);
@@ -1512,9 +1514,9 @@ mod tests {
         let mut events = remote.handle().event_listener();
         let (command, old) = queued_disconnect.unwrap();
         local.on_handle_message(command);
-        let reputation = local.swarm.peers().get_reputation(&remote_peer);
+        let reputation = local.swarm.peers().get_reputation(&remote_peer).unwrap();
         local.on_handle_message(NetworkHandleMessage::InvalidFrame(old));
-        assert_eq!(local.swarm.peers().get_reputation(&remote_peer), reputation);
+        assert_eq!(local.swarm.peers().get_reputation(&remote_peer), Some(reputation));
 
         // A session established before a fork may still be following the old rules.
         let requests = local.swarm.state().session_requests(&remote_peer).unwrap().clone();
@@ -1525,7 +1527,10 @@ mod tests {
         });
         assert_ne!(local.swarm.sessions().fork_id().hash, fork.hash);
         local.on_handle_message(NetworkHandleMessage::InvalidFrame(requests.clone()));
-        assert_eq!(local.swarm.peers().get_reputation(&remote_peer), reputation);
+        assert_eq!(
+            local.swarm.peers().get_reputation(&remote_peer),
+            Some(reputation + PeersConfig::test().reputation_weights.bad_transactions)
+        );
 
         local.swarm.sessions_mut().on_status_update(Default::default());
         local.handle().send_message(NetworkHandleMessage::InvalidFrame(requests));
