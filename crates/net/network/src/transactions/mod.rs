@@ -1118,25 +1118,25 @@ where
                 num_full_peers += 1;
             }
 
-            let mut txs = to_propagate.iter().filter(|tx| {
-                tx.can_announce_to(peer.version) &&
-                    (propagation_mode.is_forced() ||
-                        peer.seen_transactions.get(tx.tx_hash()).is_none())
-            });
-            let Some(first) = txs.next() else {
+            let mut txs = to_propagate
+                .iter()
+                .filter(|tx| {
+                    tx.can_announce_to(peer.version) &&
+                        (propagation_mode.is_forced() ||
+                            peer.seen_transactions.get(tx.tx_hash()).is_none())
+                })
+                .peekable();
+            if txs.peek().is_none() {
                 trace!(target: "net::tx", ?peer_id, "Nothing to propagate to peer; has seen all transactions");
                 continue
-            };
+            }
 
             let mut builder = if send_full {
                 PropagateTransactionsBuilder::full(peer.version, to_propagate.len())
             } else {
                 PropagateTransactionsBuilder::pooled(peer.version, to_propagate.len())
             };
-            builder.push(first);
-            for tx in txs {
-                builder.push(tx);
-            }
+            txs.for_each(|tx| builder.push(tx));
 
             let PropagateTransactions { pooled, full } = builder.build();
 
