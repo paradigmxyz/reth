@@ -544,7 +544,7 @@ mod tests {
         sim_bundle::{EthSimBundle, EthSimBundleError},
         EthBundle,
     };
-    use alloy_consensus::{Block, BlockBody, Header, TxEip1559, TxLegacy};
+    use alloy_consensus::{Block, BlockBody, Header, TxEip1559, TxLegacy, TxType};
     use alloy_eips::{
         eip2718::Encodable2718,
         eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
@@ -569,22 +569,26 @@ mod tests {
     use evm2::{evm::CacheDB, interpreter::opcode::op, AccountInfo};
     use jsonrpsee_types::error::{INTERNAL_ERROR_CODE, INVALID_PARAMS_CODE, SERVER_IS_BUSY_CODE};
     use rand::Rng;
-    use reth_chain_state::CanonStateSubscriptions;
-    use reth_chainspec::{ChainSpec, ChainSpecBuilder, ChainSpecProvider, EthChainSpec};
+    use reth_chain_state::{CanonStateSubscriptions, CanonicalInMemoryStateWriter};
+    use reth_chainspec::{ChainSpec, ChainSpecBuilder, ChainSpecProvider, EthChainSpec, MAINNET};
+    use reth_concurrency::_async::time;
     use reth_db_api::{tables, transaction::DbTxMut};
     use reth_db_common::init::{init_genesis, init_genesis_with_settings};
-    use reth_ethereum_primitives::TransactionSigned;
+    use reth_ethereum_primitives::{Receipt, TransactionSigned};
     use reth_evm::{ConfigureEvm, EvmEnvFor, TxEnvFor};
     use reth_evm_ethereum::EthEvmConfig;
+    use reth_execution_types::Chain;
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::{
-        crypto::secp256k1::sign_message, RecoveredBlock, SealedHeader, SignerRecoverable,
+        crypto::secp256k1::sign_message, RecoveredBlock, SealedBlock, SealedHeader,
+        SignerRecoverable,
     };
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{
-            create_test_provider_factory_with_chain_spec, ExtendedAccount, MockEthProvider,
-            MockNodeTypesWithDB, NoopProvider,
+            create_test_provider_factory_with_chain_spec,
+            create_test_provider_factory_with_in_memory_state_writer, ExtendedAccount,
+            MockEthProvider, MockNodeTypesWithDB, NoopProvider,
         },
         BlockWriter, ExecutionOutcome, PruneCheckpointReader, PruneCheckpointWriter,
         StageCheckpointReader, StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment,
@@ -595,8 +599,8 @@ mod tests {
     use reth_rpc_convert::{EthTxEnvError, TryIntoTxEnv};
     use reth_rpc_eth_api::{
         helpers::{
-            Call, EthBlocks, EthCall, EthTransactions, GetBlockAccessList, LoadPendingBlock,
-            SpawnBlocking,
+            Call, EthBlocks, EthCall, EthTransactions, GetBlockAccessList, LoadFee,
+            LoadPendingBlock, SpawnBlocking,
         },
         node::RpcNodeCoreAdapter,
         EthApiServer,
@@ -1469,6 +1473,88 @@ mod tests {
         assert_eq!(fee_history.oldest_block, genesis_block);
         assert_eq!(fee_history.base_fee_per_gas, base_fees_per_gas);
         assert_eq!(fee_history.gas_used_ratio, gas_used_ratios);
+    }
+
+    /// Rewards of a cached block are read at the requested percentile, not at a rounded one.
+    #[reth_concurrency::test]
+    async fn fee_history_cached_rewards_use_requested_percentiles() {
+        const BASE_FEE: u64 = 1;
+        let (factory, in_memory_state_writer) =
+            create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
+        let genesis_hash = init_genesis(&factory).unwrap();
+
+        // Ten 21000-gas transfers tipping 1 to 10.
+        let transactions = (1..=10u128)
+            .map(|tip| {
+                TransactionSigned::new_unhashed(
+                    reth_ethereum_primitives::Transaction::Eip1559(TxEip1559 {
+                        nonce: tip as u64,
+                        gas_limit: 21_000,
+                        max_priority_fee_per_gas: tip,
+                        max_fee_per_gas: tip + BASE_FEE as u128,
+                        ..Default::default()
+                    }),
+                    Signature::test_signature(),
+                )
+            })
+            .collect();
+        let receipts = (1..=10)
+            .map(|index| Receipt {
+                tx_type: TxType::Eip1559,
+                success: true,
+                cumulative_gas_used: 21_000 * index,
+                logs: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let header = Header {
+            number: 1,
+            parent_hash: genesis_hash,
+            gas_limit: 30_000_000,
+            gas_used: 210_000,
+            base_fee_per_gas: Some(BASE_FEE),
+            ..Default::default()
+        };
+        let block = SealedBlock::seal_slow(Block {
+            header,
+            body: BlockBody { transactions, ..Default::default() },
+        })
+        .try_recover()
+        .unwrap();
+        let outcome =
+            ExecutionOutcome { first_block: 1, receipts: vec![receipts], ..Default::default() };
+
+        let provider_rw = factory.provider_rw().unwrap();
+        provider_rw
+            .append_blocks_with_state(vec![block.clone()], &outcome, Default::default())
+            .unwrap();
+        provider_rw.update_pipeline_stages(1, false).unwrap();
+        provider_rw.commit().unwrap();
+
+        let mut canonical_in_memory_state_writer = CanonicalInMemoryStateWriter::new(
+            factory.chain_info_headers().unwrap(),
+            in_memory_state_writer,
+        );
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
+            factory,
+            canonical_in_memory_state_writer.canonical_in_memory_state().clone(),
+        );
+        let api = build_test_eth_api(provider);
+        canonical_in_memory_state_writer.notify_canon_state(CanonStateNotification::Commit {
+            new: Arc::new(Chain::new([block], outcome, Default::default())),
+        });
+        time::timeout(Duration::from_secs(5), async {
+            while LoadFee::fee_history_cache(&api).upper_bound() != 1 {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 10% of 210000 gas is 21000, which the cheapest transaction covers. 10.1% is 21210,
+        // reached by the second cheapest one.
+        let fee_history =
+            api.fee_history(U64::from(1), 1.into(), Some(vec![10.0, 10.1].into())).await.unwrap();
+        assert_eq!(fee_history.reward, Some(vec![vec![1, 2]]));
     }
 
     #[reth_concurrency::test]
