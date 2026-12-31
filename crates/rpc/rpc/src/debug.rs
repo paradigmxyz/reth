@@ -214,6 +214,7 @@ where
                     ResponseBudget::new(&inspector, eth_api.eth_api_settings().max_response_size);
                 let mut inspector = inspector.with_limits(response.limit(trace_limits));
                 let mut executor = eth_api.block_executor(&block, &mut db, evm_env)?;
+                let mut log_index = BlockLogIndex::default();
                 while let Some((index, tx)) = transactions.next() {
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into())
@@ -254,10 +255,11 @@ where
                         inspector.set_limits(response.limit(trace_limits));
                         // need to apply the state changes of this transaction before executing the
                         // next transaction
-                        executor.commit_transaction(output).map_err(Eth::Error::from_evm_err)?;
-                        inspector.set_next_log_index(
-                            executor.receipts().iter().map(|receipt| receipt.logs().len()).sum(),
-                        );
+                        executor
+                            .commit_transaction(output)
+                            .and_then(|_| log_index.advance(executor.receipts()))
+                            .map_err(Eth::Error::from_evm_err)?;
+                        inspector.set_next_log_index(log_index.next);
                     }
                 }
 
@@ -300,6 +302,7 @@ where
                     }
                 };
                 let mut executor = eth_api.block_executor(&block, &mut db, evm_env)?;
+                let mut log_index = BlockLogIndex::default();
 
                 while let Some((index, tx)) = transactions.next() {
                     let tx_hash = *tx.tx_hash();
@@ -348,16 +351,17 @@ where
                             }));
                             break
                         }
-                        if let Err(err) = executor.commit_transaction(output) {
+                        if let Err(err) = executor
+                            .commit_transaction(output)
+                            .and_then(|_| log_index.advance(executor.receipts()))
+                        {
                             results.push(Some(TraceResult::Error {
                                 error: err.to_string(),
                                 tx_hash: Some(*next_tx.tx_hash()),
                             }));
                             break
                         }
-                        inspector.set_next_log_index(
-                            executor.receipts().iter().map(|receipt| receipt.logs().len()).sum(),
-                        );
+                        inspector.set_next_log_index(log_index.next);
                     }
                 }
 
@@ -1165,6 +1169,25 @@ where
                     .map_err(Eth::Error::from_eth_err)
             })
             .await
+    }
+}
+
+/// Block executors accumulate receipts in order and may defer receipts for system transactions.
+/// Once a receipt is visible, its log count must stay fixed.
+#[derive(Default)]
+struct BlockLogIndex {
+    counted_receipts: usize,
+    next: usize,
+}
+
+impl BlockLogIndex {
+    fn advance(&mut self, receipts: &[impl TxReceipt]) -> Result<(), BlockExecutionError> {
+        self.next = receipts[self.counted_receipts..]
+            .iter()
+            .try_fold(self.next, |index, receipt| index.checked_add(receipt.logs().len()))
+            .ok_or_else(|| BlockExecutionError::msg("block log index overflow"))?;
+        self.counted_receipts = receipts.len();
+        Ok(())
     }
 }
 
@@ -2030,9 +2053,9 @@ struct ChainBlockTraces {
 mod tests {
     use super::*;
     use crate::{eth::helpers::types::EthRpcConverter, EthApi};
-    use alloy_consensus::{Header, TxLegacy};
+    use alloy_consensus::{Header, Receipt, TxLegacy};
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::{bytes, keccak256, Signature, TxKind, U256};
+    use alloy_primitives::{bytes, keccak256, Log, Signature, TxKind, U256};
     use alloy_rpc_types_eth::{
         state::{AccountOverride, StateOverride},
         TransactionRequest,
@@ -2584,6 +2607,20 @@ mod tests {
 
         assert_eq!(storage.storage[&hashed_old_slot], U256::ZERO);
         assert_eq!(storage.storage[&hashed_new_slot], new_value);
+    }
+
+    #[test]
+    fn block_log_index_counts_each_receipt_once() {
+        let receipts = [2, 0, 1, 3]
+            .map(|count| Receipt { logs: vec![Log::default(); count], ..Default::default() });
+        let mut index = BlockLogIndex::default();
+        for (len, expected) in [(0, 0), (1, 2), (1, 2), (2, 2), (4, 6)] {
+            index.advance(&receipts[..len]).unwrap();
+            assert_eq!(index.next, expected);
+        }
+
+        let mut index = BlockLogIndex { next: usize::MAX - 2, ..Default::default() };
+        assert_eq!(index.advance(&receipts).unwrap_err().to_string(), "block log index overflow");
     }
 
     #[reth_concurrency::test]
