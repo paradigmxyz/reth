@@ -12,7 +12,7 @@ use reth_evm::{
     FrameValidationResult, FromRecoveredTx, TxEnvFor,
 };
 use reth_primitives_traits::{HeaderTy, TxTy};
-use reth_storage_api::{AccountReader, BlockReaderIdExt, StateProvider, StateProviderFactory};
+use reth_storage_api::{BlockReaderIdExt, StateProvider, StateProviderFactory};
 use std::sync::Arc;
 use tracing::debug;
 
@@ -30,12 +30,12 @@ pub enum FramePrefixValidationError {
     /// The proof does not depend on state, so the transaction can never become valid.
     #[error(transparent)]
     ProofFailed(BlockExecutionError),
-    /// Executed prefix failed public-pool policy.
+    /// The prefix failed public-pool policy.
     #[error("{reason}")]
     Policy {
         /// The public-pool policy violation.
         reason: &'static str,
-        /// The escrow established by the executed prefix.
+        /// The escrow established by the prefix, or the signed budget if execution failed.
         max_cost: U256,
     },
 }
@@ -134,20 +134,10 @@ where
         return Err(policy("public frame transactions must be sender-paid"))
     }
     let expiry = inspector.expiry();
-    let sender = state.basic_account(&frame.sender)?.unwrap_or_default();
-    let payer_balance = sender.balance;
-    let state_nonce = sender.nonce;
-    if frame.fees.max_fee > payer_balance {
-        debug!(
-            target: "reth::eip8141::pool",
-            ?tx_hash,
-            payer = ?result.payer,
-            max_cost = ?result.max_cost,
-            payer_balance = ?payer_balance,
-            "rejected EIP-8141 public-pool transaction with insufficient payer balance"
-        );
-        return Err(policy("payer cannot cover maximum transaction cost"))
-    }
+    let sender = inspector
+        .sender_account
+        .as_ref()
+        .ok_or(FrameValidationError::Unavailable("missing frame sender account snapshot"))?;
     debug!(
         target: "reth::eip8141::pool",
         ?tx_hash,
@@ -160,12 +150,12 @@ where
     Ok(Arc::new(FrameValidation {
         sender: frame.sender,
         sender_nonce: frame.nonce,
-        state_nonce,
+        state_nonce: sender.nonce,
         sender_balance: sender.balance,
         sender_code_hash: sender.bytecode_hash,
         payer: result.payer,
         max_cost: frame.fees.max_fee,
-        payer_balance,
+        payer_balance: sender.balance,
         head_hash: head.hash(),
         dependencies: inspector.dependencies(),
         expires_at: expiry,
@@ -192,6 +182,10 @@ pub fn validate_frame_prefix<E: Evm>(
     let result = result.map_err(|error| {
         if is_proof_failure(&error) {
             FramePrefixValidationError::ProofFailed(error)
+        } else if error.as_internal().is_none() &&
+            let Some(reason) = inspector.error()
+        {
+            FramePrefixValidationError::Policy { reason, max_cost: inspector.max_fee }
         } else {
             FramePrefixValidationError::Execution(error)
         }
@@ -233,7 +227,7 @@ mod tests {
 
     /// Runs a proof frame and a sender VERIFY frame for an unfunded sender.
     fn validate_proof(data: Bytes) -> FramePrefixValidationError {
-        let payload = TxEip8141 {
+        let mut payload = TxEip8141 {
             chain_id: 1,
             sender: SENDER,
             nonce_keys: Some(vec![]),
@@ -254,6 +248,7 @@ mod tests {
             ],
             ..Default::default()
         };
+        payload.fees.max_fee = U256::ONE;
         let policy = FrameValidationPolicy::new(&payload).unwrap();
         let transaction = Recovered::new_unchecked(TxEnvelope::Eip8141(payload), SENDER);
         let mut evm = evm2::Evm::<BaseEvmTypes>::new(

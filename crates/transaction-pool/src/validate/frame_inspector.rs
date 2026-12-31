@@ -1,6 +1,7 @@
 //! Public frame-prefix trace restrictions. This inspector never warms EVM state.
 
 use super::{frame_policy::FrameValidationPolicy, frame_state::FrameDependencies};
+use alloy_consensus::TxEip8141;
 use alloy_eips::eip8141::{
     Frame, FrameReceipt, FrameStatus, DEFAULT_ACCOUNT, DEFAULT_ACCOUNT_KEY_SLOT, EXPIRY_VERIFIER,
     EXPIRY_VERIFIER_RUNTIME,
@@ -8,12 +9,14 @@ use alloy_eips::eip8141::{
 use alloy_primitives::{Address, Bytes, KECCAK256_EMPTY, U256};
 use evm2::{
     constants::FRAMEPARAM_EXECUTION_GAS_USED,
+    ethereum::eip8141::FrameGas,
     evm::AccountInfo,
     interpreter::{op, GasTracker, InstrStop, Interpreter, Message, MessageResult},
     DatabaseError, Evm, EvmTypes, Inspector,
 };
 use reth_evm::FrameValidationResult;
-use std::collections::BTreeSet;
+use reth_primitives_traits::Account;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// Enforces public validation-prefix policy independently of consensus execution.
 ///
@@ -22,6 +25,8 @@ use std::collections::BTreeSet;
 #[derive(Debug)]
 pub struct FrameValidationInspector {
     sender: Address,
+    pub(super) sender_account: Option<Account>,
+    pub(super) max_fee: U256,
     policy: FrameValidationPolicy,
     current_frame: Option<usize>,
     error: Option<&'static str>,
@@ -39,6 +44,8 @@ impl FrameValidationInspector {
             sender,
             policy,
             current_frame: None,
+            sender_account: None,
+            max_fee: U256::ZERO,
             error: None,
             database_error: None,
             code: BTreeSet::new(),
@@ -178,6 +185,24 @@ impl FrameValidationInspector {
 }
 
 impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
+    fn frame_transaction_start(
+        &mut self,
+        tx: &Arc<TxEip8141>,
+        _: &FrameGas,
+        host: &mut Evm<'_, T>,
+    ) {
+        // Native proofs and the enabled nonce check have run. Require the full signed budget
+        // before executing any VERIFY code, even if the current block would escrow less.
+        self.max_fee = tx.fees.max_fee;
+        match Self::account(host, self.sender) {
+            Ok(account) if account.balance < self.max_fee => {
+                self.reject("payer cannot cover maximum transaction cost");
+            }
+            Ok(account) => self.sender_account = Some(account.into()),
+            Err(error) => self.database_error = Some(error),
+        }
+    }
+
     fn frame_start(&mut self, index: usize, _: &Frame, _: &mut Evm<'_, T>) {
         self.current_frame = Some(index);
         if index >= self.policy.prefix_end {
@@ -253,6 +278,9 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
         interp: &mut Interpreter<'_, '_, T>,
         message: &mut Message<T>,
     ) -> Option<MessageResult<T>> {
+        if let Some(result) = self.rejected::<T>(message) {
+            return Some(result)
+        }
         let top_level = message.depth == 0;
         if !message.value.is_zero() {
             self.reject("value transfer in validation prefix");
@@ -317,7 +345,7 @@ const fn reads_chain_state(opcode: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{transaction::Recovered, TxEip8141};
+    use alloy_consensus::transaction::Recovered;
     use alloy_eips::eip8141::{FrameAddress, FrameLimits, FrameMode};
     use alloy_primitives::B256;
     use evm2::{

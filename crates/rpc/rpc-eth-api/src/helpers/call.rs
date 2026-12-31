@@ -320,8 +320,9 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     }
 
     /// Validates a canonical raw frame envelope and simulates its execution without committing.
-    /// Prefix validity follows public transaction-pool policy; the full execution retains the
-    /// selected block's nonce checks and reports each frame's outcome and independent gas use.
+    /// The prefix checks public policy, including coverage of the full signed fee budget.
+    /// Full execution enforces the selected block's nonce rules. A valid simulation reports
+    /// each frame's outcome and does not check pool reservations or replacement rules.
     fn simulate_frame_transaction(
         &self,
         raw: Bytes,

@@ -542,6 +542,21 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
             };
 
             if request.as_ref().preferred_type().is_eip8141() {
+                // Immediate submission requires the current nonce. Only an explicit nonce
+                // may replace an existing transaction or be covered by a supplied proof.
+                if request.as_ref().nonce().is_none() &&
+                    let Some(frames) = &request.as_ref().frames &&
+                    !has_signed_frame_proofs(frames)
+                {
+                    let nonce = self.transaction_count(from, None).await?.saturating_to::<u64>();
+                    if self.pool().get_transaction_by_sender_and_nonce(from, nonce).is_some() {
+                        return Err(EthApiError::InvalidParams(
+                            "specify the nonce to replace the sender's pending transaction".into(),
+                        )
+                        .into())
+                    }
+                    request.as_mut().set_nonce(nonce);
+                }
                 request = self.fill_frame_request(request).await?;
             } else {
                 // set nonce if not already set before

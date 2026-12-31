@@ -849,7 +849,13 @@ mod tests {
         .await
         .unwrap();
         let signed = api.sign_transaction(unsigned.clone().into()).await.unwrap();
-        let hash = api.send_transaction_request(request).await.unwrap();
+        let hash = api.send_transaction_request(request.clone()).await.unwrap();
+        let err = api.send_transaction_request(request).await.unwrap_err();
+        assert!(matches!(
+            err,
+            EthApiError::InvalidParams(message)
+                if message == "specify the nonce to replace the sender's pending transaction"
+        ));
         let pooled =
             api.pool().get(&hash).unwrap().transaction.clone().into_consensus().into_inner();
         assert_eq!(pooled.encoded_2718().as_slice(), signed.as_ref());
@@ -863,6 +869,40 @@ mod tests {
         assert!(tx.frames[1].limits.execution > 0);
         assert_eq!(tx.nonce, 0);
         assert_eq!(tx.chain_id, 1);
+
+        // With gas limits supplied, offline filling can prepare the next nonce.
+        let mut offline: TransactionRequest = unsigned.clone().into();
+        offline.nonce = None;
+        assert_eq!(api.fill_transaction(offline).await.unwrap().tx.nonce(), 1);
+
+        let mut replacement = unsigned.clone();
+        replacement.fees.max_fee *= U256::from(2);
+        replacement.fees.max_priority_fee_per_gas *= U256::from(2);
+        let replacement_hash = api.send_transaction_request(replacement.into()).await.unwrap();
+        assert!(api.pool().get(&hash).is_none());
+        assert!(api.pool().get(&replacement_hash).is_some());
+
+        // The selected block escrows less than the signed budget. Both simulation and the
+        // public pool require the sender to cover the entire budget.
+        let budget = tx.fees.max_fee;
+        for balance in [budget, budget - U256::ONE] {
+            api.provider().add_account(sender, ExtendedAccount::new(0, balance));
+            let result =
+                EthCall::simulate_frame_transaction(&api, signed.clone(), Some(BlockId::latest()))
+                    .await
+                    .unwrap();
+            if balance == budget {
+                assert!(result.valid, "{result:?}");
+                assert!(result.max_cost < balance);
+            } else {
+                assert!(!result.valid);
+                assert_eq!(result.max_cost, budget);
+                assert_eq!(
+                    result.violation.as_deref(),
+                    Some("payer cannot cover maximum transaction cost")
+                );
+            }
+        }
     }
 
     #[reth_concurrency::test]
