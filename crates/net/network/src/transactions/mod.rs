@@ -1112,26 +1112,31 @@ where
                 continue
             }
 
-            // determine whether to send full tx objects or hashes.
-            let mut builder = if num_full_peers < max_num_full {
+            // Even peers with nothing to send count toward the full transaction limit.
+            let send_full = num_full_peers < max_num_full;
+            if send_full {
                 num_full_peers += 1;
+            }
+
+            let mut txs = to_propagate
+                .iter()
+                .filter(|tx| {
+                    tx.can_announce_to(peer.version) &&
+                        (propagation_mode.is_forced() ||
+                            peer.seen_transactions.get(tx.tx_hash()).is_none())
+                })
+                .peekable();
+            if txs.peek().is_none() {
+                trace!(target: "net::tx", ?peer_id, "Nothing to propagate to peer; has seen all transactions");
+                continue
+            }
+
+            let mut builder = if send_full {
                 PropagateTransactionsBuilder::full(peer.version, to_propagate.len())
             } else {
                 PropagateTransactionsBuilder::pooled(peer.version, to_propagate.len())
             };
-
-            for tx in to_propagate.iter().filter(|tx| tx.can_announce_to(peer.version)) {
-                if propagation_mode.is_forced() ||
-                    peer.seen_transactions.get(tx.tx_hash()).is_none()
-                {
-                    builder.push(tx);
-                }
-            }
-
-            if builder.is_empty() {
-                trace!(target: "net::tx", ?peer_id, "Nothing to propagate to peer; has seen all transactions");
-                continue
-            }
+            txs.for_each(|tx| builder.push(tx));
 
             let PropagateTransactions { pooled, full } = builder.build();
 
@@ -2246,6 +2251,7 @@ impl PropagateTransactionsBuilder {
     }
 
     /// Returns true if no transactions are recorded.
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         match self {
             Self::Pooled(builder) => builder.is_empty(),
@@ -4583,8 +4589,8 @@ mod tests {
         }
 
         let new_hash = *new.tx_hash();
-        let propagated =
-            manager.propagate_transactions(vec![new.clone(), known, new], PropagationMode::Basic);
+        let propagated = manager
+            .propagate_transactions(vec![new.clone(), known, new.clone()], PropagationMode::Basic);
         assert_eq!(propagated.len(), 1);
         let sends = propagated.get(&new_hash).unwrap();
         assert_eq!(sends.len(), 2);
@@ -4593,6 +4599,12 @@ mod tests {
         for peer in manager.peers.values() {
             assert!(peer.seen_transactions.contains(&new_hash));
         }
+
+        // The first peer still takes the full broadcast slot even when it knows the entire batch.
+        let hash_peer = *sends[1].peer();
+        manager.peers.get_mut(&hash_peer).unwrap().seen_transactions.remove(&new_hash);
+        let repeated = manager.propagate_transactions(vec![new], PropagationMode::Basic);
+        assert_eq!(repeated.get(&new_hash).unwrap(), &[PropagateKind::Hash(hash_peer)]);
     }
 
     #[reth_concurrency::test]
