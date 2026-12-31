@@ -578,13 +578,13 @@ mod tests {
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::{
-        crypto::secp256k1::sign_message, SealedHeader, SignerRecoverable,
+        crypto::secp256k1::sign_message, RecoveredBlock, SealedHeader, SignerRecoverable,
     };
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{
             create_test_provider_factory_with_chain_spec, ExtendedAccount, MockEthProvider,
-            NoopProvider,
+            MockNodeTypesWithDB, NoopProvider,
         },
         BlockWriter, ExecutionOutcome, PruneCheckpointReader, PruneCheckpointWriter,
         StageCheckpointReader, StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment,
@@ -2991,11 +2991,18 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+            // Missing receipts without a prune checkpoint are not evidence of pruning.
+            assert_eq!(
+                EthBlocks::block_receipts(&api, blocks[1].hash().into()).await.unwrap(),
+                None
+            );
         }
     }
 
-    #[reth_concurrency::test]
-    async fn transaction_receipt_reports_pruned_receipts() {
+    fn eth_api_with_pruned_receipts() -> (
+        FakeEthApi<BlockchainProvider<MockNodeTypesWithDB>>,
+        Vec<RecoveredBlock<Block<TransactionSigned>>>,
+    ) {
         let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(Genesis::default()).build());
         let mut rng = generators::rng();
         // Receipts pruning keeps v1 receipts in the database.
@@ -3064,7 +3071,12 @@ mod tests {
         provider_rw.update_pipeline_stages(3, false).unwrap();
         provider_rw.commit().unwrap();
 
-        let api = build_test_eth_api(BlockchainProvider::new(factory).unwrap());
+        (build_test_eth_api(BlockchainProvider::new(factory).unwrap()), blocks)
+    }
+
+    #[reth_concurrency::test]
+    async fn transaction_receipt_reports_pruned_receipts() {
+        let (api, blocks) = eth_api_with_pruned_receipts();
         let receipt = |hash| {
             <EthApi<_, _> as EthApiServer<_, _, _, _, _, _>>::transaction_receipt(&api, hash)
         };
@@ -3077,6 +3089,37 @@ mod tests {
         assert_eq!(err.message(), "pruned history unavailable: requested 2, earliest available 3");
         assert!(receipt(*blocks[2].body().transactions[0].tx_hash()).await.unwrap().is_some());
         assert_eq!(receipt(B256::random()).await.unwrap(), None);
+    }
+
+    #[reth_concurrency::test]
+    async fn block_receipts_report_pruned_receipts() {
+        let (api, blocks) = eth_api_with_pruned_receipts();
+        let receipts = |id| EthApiServer::block_receipts(&api, id);
+
+        for id in [BlockId::number(99), BlockId::hash(B256::random())] {
+            assert_eq!(receipts(id).await.unwrap(), None);
+        }
+        for id in [BlockId::number(0), BlockId::hash(blocks[0].parent_hash())] {
+            assert_eq!(receipts(id).await.unwrap(), Some(vec![]));
+        }
+        for id in [BlockId::number(3), BlockId::hash(blocks[2].hash())] {
+            let actual = receipts(id).await.unwrap().unwrap();
+            assert_eq!(actual.len(), 3);
+            for (receipt, tx) in actual.iter().zip(&blocks[2].body().transactions) {
+                assert_eq!(receipt.transaction_hash, *tx.tx_hash());
+            }
+        }
+        for block in &blocks[..2] {
+            let number = block.number();
+            for id in [BlockId::number(number), BlockId::hash(block.hash())] {
+                let err = receipts(id).await.unwrap_err();
+                assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+                assert_eq!(
+                    err.message(),
+                    format!("pruned history unavailable: requested {number}, earliest available 3")
+                );
+            }
+        }
     }
 
     #[reth_concurrency::test]
