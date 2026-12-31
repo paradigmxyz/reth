@@ -10,6 +10,11 @@ use std::{
     marker::PhantomData,
 };
 
+/// Maximum allowed decompressed size for one execution record (header, body, receipts or proof).
+///
+/// The same limit as for a signed beacon block, which embeds a whole execution payload.
+const MAX_DECOMPRESSED_RECORD_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
+
 /// Compress raw bytes with Snappy framed encoding.
 pub fn snappy_compress(data: &[u8]) -> Result<Vec<u8>, E2sError> {
     let mut compressed = Vec::new();
@@ -25,12 +30,10 @@ pub fn snappy_compress(data: &[u8]) -> Result<Vec<u8>, E2sError> {
 }
 
 /// Decompress Snappy framed-encoded bytes.
+///
+/// Fails if the output reaches 256 MiB.
 pub fn snappy_decompress(data: &[u8]) -> Result<Vec<u8>, E2sError> {
-    let mut decoder = FrameDecoder::new(data);
-    let mut decompressed = Vec::new();
-    Read::read_to_end(&mut decoder, &mut decompressed)
-        .map_err(|e| E2sError::SnappyDecompression(format!("Failed to decompress: {e}")))?;
-    Ok(decompressed)
+    decompress_snappy_bounded(data, MAX_DECOMPRESSED_RECORD_BYTES, "record")
 }
 
 /// Generic codec for Snappy-framed-compressed RLP data.
@@ -73,4 +76,25 @@ impl<T: Encodable> SnappyRlpCodec<T> {
         data.encode(&mut rlp_data);
         snappy_compress(&rlp_data)
     }
+}
+
+/// Decompress Snappy framed-encoded bytes, failing if the output reaches `max_decompressed_bytes`.
+pub(crate) fn decompress_snappy_bounded(
+    compressed: &[u8],
+    max_decompressed_bytes: usize,
+    what: &str,
+) -> Result<Vec<u8>, E2sError> {
+    let mut decoder = FrameDecoder::new(compressed).take(max_decompressed_bytes as u64);
+    let mut decompressed = Vec::new();
+
+    Read::read_to_end(&mut decoder, &mut decompressed)
+        .map_err(|e| E2sError::SnappyDecompression(format!("Failed to decompress {what}: {e}")))?;
+
+    if decompressed.len() >= max_decompressed_bytes {
+        return Err(E2sError::SnappyDecompression(format!(
+            "Failed to decompress {what}: decompressed data exceeded limit of {max_decompressed_bytes} bytes"
+        )));
+    }
+
+    Ok(decompressed)
 }
