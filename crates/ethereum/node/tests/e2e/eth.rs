@@ -18,7 +18,8 @@ use alloy_rpc_types_engine::{
 };
 use reth_chainspec::{EthChainSpec, EthereumHardfork};
 use reth_e2e_test_utils::{
-    eth_payload_attributes, test_chain_spec, transaction::TransactionTestContext, E2ETestSetupExt,
+    eth_payload_attributes, launch_node, test_chain_spec, transaction::TransactionTestContext,
+    E2ETestSetupExt,
 };
 use reth_node_builder::{NodeBuilder, NodeHandle};
 use reth_node_core::{
@@ -32,7 +33,6 @@ use reth_node_ethereum::{
 use reth_provider::{BlockNumReader, StateProviderFactory};
 use reth_rpc_api::{TestingBuildBlockRequestV1, TestingBuildBlockResponseV1};
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
-use reth_tasks::Runtime;
 use ssz::Encode;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -82,10 +82,8 @@ async fn test_failed_run_eth_node_with_no_auth_engine_api_over_ipc_opts() -> eyr
 async fn test_engine_graceful_shutdown() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
-        .with_restartable_nodes()
-        .build_single()
-        .await?;
+    let (mut node, wallet) =
+        EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
 
     let raw_tx = TransactionTestContext::transfer_tx_bytes(1, wallet.inner).await;
     node.inject_and_advance(raw_tx).await?;
@@ -113,10 +111,6 @@ async fn test_engine_graceful_shutdown() -> eyre::Result<()> {
 
     let db_block = node.inner.provider.last_block_number()?;
     assert_eq!(db_block, 1, "Database should have persisted block 1");
-
-    // Stop the node so its database is closed before the test process exits. Otherwise node
-    // threads can still use RocksDB while the process tears down, which aborts.
-    node.stop().await?;
 
     Ok(())
 }
@@ -719,9 +713,9 @@ async fn test_engine_ssz_custom_engine_and_middleware() -> eyre::Result<()> {
             request
         });
     let chain = test_chain_spec(EthereumHardfork::Prague);
-    let NodeHandle { node, .. } =
+    let NodeHandle { node, .. } = launch_node(|runtime| {
         NodeBuilder::new(NodeConfig::test().with_chain(chain).with_unused_ports())
-            .testing_node(Runtime::test())
+            .testing_node(runtime)
             .with_types::<EthereumNode>()
             .with_components(EthereumNode::components())
             .with_add_ons(
@@ -730,7 +724,8 @@ async fn test_engine_ssz_custom_engine_and_middleware() -> eyre::Result<()> {
                     .option_layer_auth_http_middleware(Some(middleware)),
             )
             .launch()
-            .await?;
+    })
+    .await?;
     let auth = &node.add_ons_handle.rpc_server_handles.auth;
     let client = reqwest::Client::new();
     for route in [ENGINE_CAPABILITIES_ROUTE, ENGINE_IDENTITY_ROUTE] {

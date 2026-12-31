@@ -497,6 +497,15 @@ impl Runtime {
         RuntimeBuilder::new(config).build().expect("failed to build test Runtime")
     }
 
+    /// Creates a lightweight [`Runtime`] for tests like [`Self::test`], but always with a tokio
+    /// runtime of its own.
+    ///
+    /// Its tasks keep running when the tokio runtime of the test is dropped, so they can still shut
+    /// down gracefully after the test.
+    pub fn test_owned() -> Self {
+        RuntimeBuilder::new(Self::test_config()).build().expect("failed to build test Runtime")
+    }
+
     const fn test_config() -> RuntimeConfig {
         RuntimeConfig {
             tokio: TokioConfig::Owned {

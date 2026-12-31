@@ -34,6 +34,7 @@ use reth_chainspec::{
 use reth_db::{init_db, mdbx::DatabaseArguments, DatabaseEnv};
 use reth_db_common::init::init_genesis_with_settings;
 use reth_e2e_test_utils::{
+    launch_node,
     receipt::PendingTransactionExt,
     test_chain_spec, test_chain_spec_builder,
     transaction::TransactionTestContext,
@@ -762,7 +763,6 @@ async fn test_flashbots_validate_v5() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Osaka)
-        .with_restartable_nodes()
         .with_rpc_modifier(|rpc| rpc.with_force_blob_sidecar_upcasting())
         .build_single()
         .await?;
@@ -818,9 +818,6 @@ async fn test_flashbots_validate_v5() -> eyre::Result<()> {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("block hash mismatch"), "{err}");
-
-    // Close the database first: the process can crash if it exits while RocksDB is in use.
-    node.stop().await?;
 
     Ok(())
 }
@@ -1114,11 +1111,13 @@ async fn assert_amsterdam_eth_config(
             ))?;
             provider_rw.commit()?;
         }
-        let NodeHandle { node, .. } = NodeBuilder::new(node_config)
-            .testing_node_with_datadir(Runtime::test(), datadir.path())
-            .node(EthereumNode::default())
-            .launch()
-            .await?;
+        let NodeHandle { node, .. } = launch_node(|runtime| {
+            NodeBuilder::new(node_config)
+                .testing_node_with_datadir(runtime, datadir.path())
+                .node(EthereumNode::default())
+                .launch()
+        })
+        .await?;
         let provider = ProviderBuilder::new()
             .connect_http(node.rpc_server_handle().http_url().unwrap().parse()?);
 
@@ -1162,8 +1161,6 @@ async fn test_mainnet_amsterdam_eth_config() -> eyre::Result<()> {
 async fn test_admin_external_ip() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let runtime = Runtime::test();
-
     // Chain spec with test allocs
     let chain_spec = Arc::new(test_chain_spec_builder().build());
 
@@ -1177,11 +1174,10 @@ async fn test_admin_external_ip() -> eyre::Result<()> {
         .with_unused_ports()
         .with_rpc(RpcServerArgs::default().with_unused_ports().with_http());
 
-    let NodeHandle { node, node_exit_future: _ } = NodeBuilder::new(node_config)
-        .testing_node(runtime)
-        .node(EthereumNode::default())
-        .launch()
-        .await?;
+    let NodeHandle { node, node_exit_future: _ } = launch_node(|runtime| {
+        NodeBuilder::new(node_config).testing_node(runtime).node(EthereumNode::default()).launch()
+    })
+    .await?;
 
     let api = node.add_ons_handle.admin_api();
 
@@ -1207,11 +1203,13 @@ async fn test_disable_auth_server_skips_jwt_secret() -> eyre::Result<()> {
             .with_chain(Arc::new(test_chain_spec_builder().build()))
             .with_unused_ports()
             .with_rpc(rpc);
-        let NodeHandle { node, node_exit_future: _ } = NodeBuilder::new(node_config)
-            .testing_node(Runtime::test())
-            .node(EthereumNode::default())
-            .launch()
-            .await?;
+        let NodeHandle { node, node_exit_future: _ } = launch_node(|runtime| {
+            NodeBuilder::new(node_config)
+                .testing_node(runtime)
+                .node(EthereumNode::default())
+                .launch()
+        })
+        .await?;
         assert!(!node.data_dir.jwt().exists());
     }
     assert!(!missing.exists());
@@ -1222,8 +1220,6 @@ async fn test_disable_auth_server_skips_jwt_secret() -> eyre::Result<()> {
 #[reth_concurrency::test]
 async fn test_admin_node_info_uses_discv5_port_when_discv4_is_disabled() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
-
-    let runtime = Runtime::test();
 
     let chain_spec = Arc::new(test_chain_spec_builder().build());
 
@@ -1238,11 +1234,10 @@ async fn test_admin_node_info_uses_discv5_port_when_discv4_is_disabled() -> eyre
         .with_network(network)
         .with_rpc(RpcServerArgs::default().with_unused_ports().with_http());
 
-    let NodeHandle { node, node_exit_future: _ } = NodeBuilder::new(node_config)
-        .testing_node(runtime)
-        .node(EthereumNode::default())
-        .launch()
-        .await?;
+    let NodeHandle { node, node_exit_future: _ } = launch_node(|runtime| {
+        NodeBuilder::new(node_config).testing_node(runtime).node(EthereumNode::default()).launch()
+    })
+    .await?;
 
     assert!(node.network.discv4().is_none());
     let discv5_port = node.network.discv5().expect("discv5 should be enabled").local_port();
@@ -1266,8 +1261,6 @@ async fn test_admin_node_info_discv5_enr_uses_nat_extip_when_discv4_is_disabled(
 {
     reth_tracing::init_test_tracing();
 
-    let runtime = Runtime::test();
-
     let chain_spec = Arc::new(test_chain_spec_builder().build());
 
     let mut network = NetworkArgs::default().with_unused_ports();
@@ -1282,11 +1275,10 @@ async fn test_admin_node_info_discv5_enr_uses_nat_extip_when_discv4_is_disabled(
         .with_network(network)
         .with_rpc(RpcServerArgs::default().with_unused_ports().with_http());
 
-    let NodeHandle { node, node_exit_future: _ } = NodeBuilder::new(node_config)
-        .testing_node(runtime)
-        .node(EthereumNode::default())
-        .launch()
-        .await?;
+    let NodeHandle { node, node_exit_future: _ } = launch_node(|runtime| {
+        NodeBuilder::new(node_config).testing_node(runtime).node(EthereumNode::default()).launch()
+    })
+    .await?;
 
     assert!(node.network.discv4().is_none());
     let discv5 = node.network.discv5().expect("discv5 should be enabled");

@@ -4,6 +4,7 @@ use crate::{
     payload::PayloadTestContext,
     receipt::ensure_successful,
     rpc::RpcTestContext,
+    teardown::LaunchedNode,
     wait::{poll_until, POLL_INTERVAL, WAIT_TIMEOUT},
     TmpDB,
 };
@@ -1492,7 +1493,7 @@ where
         mut self,
         release_timeout: Duration,
     ) -> eyre::Result<StoppedNode<Node, AddOns>> {
-        let Some(NodeRestart { database, relaunch }) = self.restart.take() else {
+        let Some(NodeRestart { database, launched, relaunch }) = self.restart.take() else {
             bail!(
                 "the node is not restartable, launch it with \
                  `E2ETestSetupBuilder::with_restartable_nodes` to stop it"
@@ -1504,6 +1505,7 @@ where
         // the database open.
         let _ = self.inner.rpc_server_handle().clone().stop();
         let _ = self.inner.auth_server_handle().clone().stop();
+        launched.release();
         drop(self);
 
         // The consensus engine is a graceful task that persists the canonical chain before it
@@ -1822,6 +1824,9 @@ where
 pub(crate) struct NodeRestart<Ctx> {
     /// A handle of the database of the node, to wait until the stopped node released it.
     pub(crate) database: TmpDB,
+    /// The node as registered for the shutdown at the end of the test, which holds its database
+    /// too.
+    pub(crate) launched: LaunchedNode,
     /// Launches the node again on its datadir.
     pub(crate) relaunch: Relaunch<Ctx>,
 }
@@ -1834,11 +1839,13 @@ pub(crate) type Relaunch<Ctx> =
 mod tests {
     use super::*;
     use crate::{
+        launch_node,
         snap::SnapControl,
         wait::{assert_holds_for, poll_until_with, PollOpts},
         NodeHelperType,
     };
     use alloy_consensus::TxEnvelope;
+    use reth_node_builder::{NodeBuilder, NodeConfig};
     use reth_node_ethereum::{EthEngineTypes, EthereumNode};
     use reth_transaction_pool::test_utils::{testing_pool, MockTransaction};
 
@@ -1893,6 +1900,12 @@ mod tests {
         assert_send(assert_holds_for(Duration::ZERO, "", || async { Ok(true) }));
         let gate = SnapControl::default().pause_on(|_| true);
         assert_send(gate.reached());
+        assert_send(launch_node(|runtime| {
+            NodeBuilder::new(NodeConfig::test())
+                .testing_node(runtime)
+                .node(EthereumNode::default())
+                .launch()
+        }));
     }
 
     /// Like [`test_helper_futures_are_send`], for the helpers that stop and restart a node.

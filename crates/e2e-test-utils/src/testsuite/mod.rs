@@ -395,27 +395,12 @@ where
         N: NodeBuilderHelper<Payload = I, ChainSpec: From<ChainSpec>>,
         PayloadAttrTy<N>: From<PayloadAttributes>,
     {
-        let mut setup = self.setup.take();
-
-        let result = async {
-            if let Some(setup) = &mut setup {
-                setup.apply::<N>(&mut self.env).await?;
-            }
-            for action in std::mem::take(&mut self.actions) {
-                action.execute(&mut self.env).await?;
-            }
-            Ok(())
+        if let Some(setup) = &mut self.setup {
+            setup.apply::<N>(&mut self.env).await?;
         }
-        .await;
-
-        // Close the databases even after an error, since the test process can crash if it exits
-        // while RocksDB is in use. The clients in the environment keep them open.
-        drop(self.env);
-        let stopped = match setup {
-            Some(setup) => setup.stop().await,
-            None => Ok(()),
-        };
-
-        result.and(stopped)
+        for action in self.actions {
+            action.execute(&mut self.env).await?;
+        }
+        Ok(())
     }
 }

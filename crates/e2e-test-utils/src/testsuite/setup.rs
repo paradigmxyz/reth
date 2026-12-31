@@ -3,16 +3,15 @@
 use crate::{
     testsuite::{actions::expect_fcu_valid, Environment},
     wait::{poll_until, poll_until_with, PollOpts},
-    E2ETestSetupExt, NodeBuilderHelper, NodeHelperType,
+    E2ETestSetupExt, NodeBuilderHelper,
 };
 use alloy_eips::BlockNumberOrTag;
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated, PayloadAttributes};
 use eyre::{eyre, Result};
-use futures_util::future::BoxFuture;
 use reth_chainspec::ChainSpec;
 use reth_node_api::{EngineTypes, PayloadAttrTy, PayloadTypes, TreeConfig};
 use reth_node_core::args::StorageArgs;
-use std::{marker::PhantomData, sync::Arc, time::Duration};
+use std::{any::Any, marker::PhantomData, sync::Arc, time::Duration};
 use tracing::debug;
 
 #[cfg(feature = "chain-import")]
@@ -29,9 +28,9 @@ pub struct Setup<I> {
     pub network: NetworkSetup,
     /// Engine tree configuration
     pub tree_config: TreeConfig,
-    // Owns the launched nodes and stops them when called. Dropping it only drops the nodes.
+    // Keeps the launched nodes, whose type is not known here, and their servers running.
     #[debug(skip)]
-    stop_nodes: Option<StopNodes>,
+    nodes: Option<Box<dyn Any + Send + Sync>>,
     /// Is this setup in dev mode
     pub is_dev: bool,
     /// Whether to use v2 storage mode (hashed keys, static file changesets, rocksdb history).
@@ -50,7 +49,7 @@ impl<I> Default for Setup<I> {
             chain_spec: None,
             network: NetworkSetup::default(),
             tree_config: TreeConfig::default(),
-            stop_nodes: None,
+            nodes: None,
             is_dev: true,
             storage_v2: StorageArgs::default().v2,
             _phantom: Default::default(),
@@ -136,12 +135,7 @@ where
             node_clients.push(crate::testsuite::NodeClient::new(rpc, auth, url));
         }
 
-        self.stop_nodes = Some(Box::new(move || {
-            Box::pin(async move {
-                let ChainImportResult { nodes, _temp_dirs, .. } = import_result;
-                stop_nodes(nodes).await
-            })
-        }));
+        self.nodes = Some(Box::new(import_result.nodes));
 
         // Finalize setup - this will wait for nodes and initialize states
         self.finalize_setup(env, node_clients, true).await
@@ -188,7 +182,6 @@ where
         .with_dev_mode(self.is_dev)
         .with_storage_v2(self.storage_v2)
         .with_connect_nodes(self.network.connect_nodes)
-        .with_restartable_nodes()
         .build()
         .await;
 
@@ -200,7 +193,7 @@ where
                     node_clients.push(node.to_node_client()?);
                 }
 
-                self.stop_nodes = Some(Box::new(move || Box::pin(stop_nodes(nodes))));
+                self.nodes = Some(Box::new(nodes));
             }
             Err(e) => {
                 return Err(eyre!("Failed to setup nodes: {}", e));
@@ -209,15 +202,6 @@ where
 
         // Finalize setup
         self.finalize_setup(env, node_clients, false).await
-    }
-
-    /// Stops the launched nodes and waits until their databases are closed.
-    ///
-    /// Drop every [`NodeClient`](crate::testsuite::NodeClient) of the nodes first, since it keeps
-    /// their database open.
-    pub async fn stop(self) -> Result<()> {
-        let Some(stop_nodes) = self.stop_nodes else { return Ok(()) };
-        stop_nodes().await
     }
 
     /// Create nodes with imported chain data
@@ -405,17 +389,4 @@ impl NetworkSetup {
     pub const fn multi_node_unconnected(count: usize) -> Self {
         Self { node_count: count, connect_nodes: false }
     }
-}
-
-// Stops the nodes it owns when called. A closure, since a boxed future would not be `Sync`.
-type StopNodes = Box<dyn FnOnce() -> BoxFuture<'static, Result<()>> + Send + Sync>;
-
-// Stops `nodes` one after the other, waiting until the database of each is closed.
-async fn stop_nodes<N: NodeBuilderHelper>(nodes: Vec<NodeHelperType<N>>) -> Result<()> {
-    for node in nodes {
-        // Otherwise a backfill in flight can end the engine loop before it sees the shutdown.
-        node.shutdown_engine().await?;
-        node.stop().await?;
-    }
-    Ok(())
 }
