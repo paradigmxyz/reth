@@ -1,6 +1,9 @@
 //! Database access for `eth_` block RPC methods. Loads block and receipt data w.r.t. network.
 
-use super::{bal::can_trace_with_bal, LoadPendingBlock, SpawnBlocking};
+use super::{
+    bal::can_trace_with_bal, transaction::ensure_receipts_not_pruned, LoadPendingBlock,
+    SpawnBlocking,
+};
 use crate::{
     node::RpcNodeCoreExt, EthApiTypes, FromEthApiError, FullEthApiTypes, RpcBlock, RpcNodeCore,
     RpcReceipt,
@@ -98,16 +101,42 @@ pub trait EthBlocks: LoadBlock<RpcConvert: RpcConvert<Primitives = Self::Primiti
 
     /// Helper function for `eth_getBlockReceipts`.
     ///
-    /// Returns all transaction receipts in block, or `None` if block wasn't found.
+    /// Returns all receipts in transaction order, or `None` if the block or receipts are missing.
+    /// Returns a pruned history error if the block's receipts were fully or partially pruned.
     fn block_receipts(
         &self,
         block_id: BlockId,
     ) -> impl Future<Output = BlockReceiptsResult<Self::NetworkTypes, Self::Error>> + Send {
         async move {
-            self.load_block_and_receipts(block_id)
-                .await?
-                .map(|(block, receipts)| self.convert_block_receipts(&block, receipts))
-                .transpose()
+            let (block, receipts) = if block_id.is_pending() {
+                let Some(pair) = self.load_block_and_receipts(block_id).await? else {
+                    return Ok(None)
+                };
+                pair
+            } else {
+                let Some(hash) = self
+                    .provider()
+                    .block_hash_for_id(block_id)
+                    .map_err(Self::Error::from_eth_err)?
+                else {
+                    return Ok(None)
+                };
+
+                // Keep the block when only its receipts are missing.
+                let cache = self.cache();
+                let (Some(block), receipts) =
+                    futures::try_join!(cache.get_recovered_block(hash), cache.get_receipts(hash))
+                        .map_err(Self::Error::from_eth_err)?
+                else {
+                    return Ok(None)
+                };
+                let Some(receipts) = receipts else {
+                    ensure_receipts_not_pruned(self, block.number()).await?;
+                    return Ok(None)
+                };
+                (block, receipts.into())
+            };
+            self.convert_block_receipts(&block, receipts).map(Some)
         }
     }
 
