@@ -17,7 +17,6 @@ async fn testing_rpc_build_block_returns_amsterdam_payload_fields() -> eyre::Res
     {
         let chain_spec = test_chain_spec(fork);
         let (node, _) = EthereumNode::test_setup(1, chain_spec.clone())
-            .with_restartable_nodes()
             .with_rpc_modifier(|rpc| {
                 rpc.with_http_api(RpcModuleSelection::from_iter([RethRpcModule::Testing]))
             })
@@ -54,9 +53,6 @@ async fn testing_rpc_build_block_returns_amsterdam_payload_fields() -> eyre::Res
                 assert_eq!(block.header.hash_slow(), block_hash);
             }
         }
-
-        // Close the database first: the process can crash if it exits while RocksDB is in use.
-        node.stop().await?;
     }
 
     Ok(())

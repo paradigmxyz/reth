@@ -18,7 +18,7 @@ use alloy_dyn_abi::TypedData;
 use alloy_eip7928::bal::DecodedBal;
 use alloy_eips::{eip2718::Encodable2718, BlockId};
 use alloy_network::{TransactionBuilder, TransactionBuilder4844};
-use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
+use alloy_primitives::{Address, BlockNumber, Bytes, TxHash, B256, U256};
 use alloy_rpc_types_eth::{state::EvmOverrides, TransactionInfo, TransactionRequest};
 use evm2::evm::Bal as EvmBal;
 use futures::{Future, StreamExt};
@@ -369,43 +369,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
             let Some((receipt, all_receipts)) = all_receipts.and_then(|all_receipts| {
                 Some((all_receipts.get(meta.index as usize).cloned()?, all_receipts))
             }) else {
-                // A mined transaction up to the receipts prune checkpoint has pruned history
-                let block_number = meta.block_number;
-                return self
-                    .spawn_blocking_io(move |this| {
-                        let provider = this.provider();
-                        // Same checkpoints as `eth_capabilities`, adjusted for retained receipts
-                        let checkpoint = provider
-                            .get_prune_checkpoints_for_availability()
-                            .map_err(Self::Error::from_eth_err)?
-                            .into_iter()
-                            .find_map(|(segment, checkpoint)| {
-                                (segment == PruneSegment::Receipts).then_some(checkpoint)
-                            });
-                        let Some(checkpoint) = checkpoint else { return Ok(None) };
-                        // First block whose receipts the checkpoint does not fully cover
-                        let mut earliest_available =
-                            checkpoint.block_number.map_or(0, |number| number + 1);
-                        // A pruner run that stops inside a block leaves that block partially pruned
-                        if let Some(tx_number) = checkpoint.tx_number &&
-                            provider
-                                .block_body_indices(earliest_available)
-                                .map_err(Self::Error::from_eth_err)?
-                                .is_some_and(|indices| indices.contains_tx(tx_number))
-                        {
-                            earliest_available += 1;
-                        }
-                        if block_number < earliest_available {
-                            return Err(Self::Error::from_eth_err(
-                                EthApiError::PrunedHistoryUnavailable {
-                                    requested: block_number,
-                                    earliest_available,
-                                },
-                            ))
-                        }
-                        Ok(None)
-                    })
-                    .await;
+                ensure_receipts_not_pruned(self, meta.block_number).await?;
+                return Ok(None);
             };
 
             Ok(Some((tx, meta, receipt, Some(all_receipts), None)))
@@ -1020,4 +985,41 @@ const fn ensure_no_conflicting_fee_fields(request: &TransactionRequest) -> EthRe
         return Err(EthApiError::ConflictingFeeFieldsInRequest)
     }
     Ok(())
+}
+
+/// Checks whether missing receipts for a known block are covered by the prune checkpoint.
+pub(super) async fn ensure_receipts_not_pruned<Eth: RpcNodeCore + SpawnBlocking>(
+    eth: &Eth,
+    requested: BlockNumber,
+) -> Result<(), Eth::Error> {
+    eth.spawn_blocking_io(move |this| {
+        let provider = this.provider();
+        // Use the same checkpoints as `eth_capabilities`, adjusted for retained receipts.
+        let Some((_, checkpoint)) = provider
+            .get_prune_checkpoints_for_availability()
+            .map_err(Eth::Error::from_eth_err)?
+            .into_iter()
+            .find(|(segment, _)| *segment == PruneSegment::Receipts)
+        else {
+            return Ok(());
+        };
+
+        // A pruner run that stops inside a block leaves that block partially pruned.
+        let mut earliest_available = checkpoint.block_number.map_or(0, |number| number + 1);
+        if let Some(tx_number) = checkpoint.tx_number &&
+            provider
+                .block_body_indices(earliest_available)
+                .map_err(Eth::Error::from_eth_err)?
+                .is_some_and(|indices| indices.contains_tx(tx_number))
+        {
+            earliest_available += 1;
+        }
+        if requested < earliest_available {
+            return Err(
+                EthApiError::PrunedHistoryUnavailable { requested, earliest_available }.into()
+            )
+        }
+        Ok(())
+    })
+    .await
 }

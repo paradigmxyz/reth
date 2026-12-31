@@ -455,6 +455,11 @@ impl Discovery {
         }
     }
 
+    /// Returns the last address discovered for the node, and how much of it is proven.
+    pub(crate) fn discovered_addr(&self, peer_id: &PeerId) -> Option<(PeerAddr, AddrTrust)> {
+        self.discovered_nodes.peek(peer_id).copied()
+    }
+
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<QueuedDiscoveryEvent> {
         loop {
             // Drain all buffered events first
@@ -591,6 +596,15 @@ pub(crate) enum AddrTrust {
 
 #[cfg(test)]
 impl Discovery {
+    /// Returns a [`Self::noop`] instance that already forwarded `node`.
+    pub(crate) fn noop_with_node(node: NodeRecord, trust: AddrTrust) -> Self {
+        let mut discovery = Self::noop();
+        discovery.discovered_nodes = LruMap::new(1);
+        discovery.on_node_record_update(node, None, trust);
+        discovery.queued_events.clear();
+        discovery
+    }
+
     /// Returns a Discovery instance that does nothing and is intended for testing purposes.
     ///
     /// NOTE: This instance does nothing

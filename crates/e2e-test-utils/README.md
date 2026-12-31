@@ -71,6 +71,7 @@ RUST_LOG=info,engine::tree=debug cargo nextest run -p reth-node-ethereum --test 
 | Choose the storage layout | `with_storage_v2(bool)`, defaults to the node default |
 | Sync with another backfill, e.g. snap with `--snap.v2` | `with_backfill(EthereumBackfill::new)`, which picks the backfill from the final node config like the binary, so snap needs `config.network.snap_v2 = true` and `with_storage_v2(true)`; a `--snap.v2` node without `with_backfill` fails to launch; not combinable with `with_dev_mining` |
 | Let a local miner build the blocks | `with_dev_mining(block_time)`, `map_dev_payload_attributes`; `with_dev_mode` only sets `--dev` |
+| Launch a node with `NodeBuilder`, to test the builder itself | `launch_node`, whose closure receives the runtime to launch the node on; shuts the node down after the test like the setup builder does |
 | **Accounts and transactions** | |
 | Sign transactions from a funded account that tracks its nonce | `wallet.account(i)` (a `TestAccount`), then `account.transfer(to, value).await`, `account.call(to, input)` or `account.deploy(init_code)` |
 | Set the nonce, gas or fees of one transaction | the `TestTx` setters, e.g. `.nonce(n)`, `.gas_limit(g)`, `.fees(max, priority)`, `.map_request(f)`; per account `with_gas_limit`, `with_fees` |
@@ -103,7 +104,7 @@ RUST_LOG=info,engine::tree=debug cargo nextest run -p reth-node-ethereum --test 
 | Give a node the block of another node | `follower.import_payload(payload)`; the parent must be known |
 | Let a node download a chain from its peers | `follower.sync_to(hash)`, which makes the block head, safe and finalized; `sync_to_forkchoice(state)` to keep the finalized block below the head; after a forkchoice update of the test's own, `wait_for_head(hash)` |
 | **Stopping and restarting** | |
-| Make nodes restartable | `with_restartable_nodes()`; opt-in because each node then runs on a runtime of its own, which costs a few threads per node; not combinable with `with_runtime` |
+| Make nodes restartable | `with_restartable_nodes()`; opt-in because each node then runs on a runtime of its own, which costs a few threads per node |
 | Stop a node and keep its datadir | `node.stop()`, which returns a `StoppedNode`; `stopped.data_dir()` while it is stopped; dropping it removes the datadir |
 | Launch a stopped node again | `stopped.start()`, which returns a new `NodeTestContext` |
 | Stop and start in one step | `node.restart()` |
@@ -513,6 +514,15 @@ async fn builds_with_fee_recipient() -> eyre::Result<()> {
   later commit, see `wait_for_prune_checkpoint`. The account history checkpoint is the last pruned
   block that changed an account, so it can stay below the pruning target if the last blocks in
   the range changed none, e.g. empty blocks.
+- **Nodes outlive the test body.** They do not run on the tokio runtime of the test, and are shut
+  down when the thread that launched them ends, which is after the test returned or panicked. The
+  harness then waits until their databases are closed, since the process can crash if it exits while
+  `RocksDB` is open. This does not cover a node that a test launches with `NodeBuilder` on
+  `Runtime::test`, so launch it with `launch_node`. After 30 seconds, the harness aborts the process
+  with an error: either a thread of the test still holds a provider, e.g. a clone of
+  `inner.provider`, so join such threads, or the engine of a node exited on a fatal error, which
+  leaves its thread running. A node that is still syncing logs `Fatal error in consensus engine`
+  during the shutdown, which says nothing about the test: the harness terminates its engine first.
 - **`stop` needs the database to itself.** `stop` and `restart` consume the context and wait until
   the harness holds the last handle of the node's database. A clone of `inner.provider`, a
   `NodeClient` from `to_node_client`, or a handle of `inner.provider.rocksdb_provider()` makes them
@@ -541,8 +551,8 @@ async fn builds_with_fee_recipient() -> eyre::Result<()> {
 - No fixed sleeps. Wait for the condition with `poll_until` or a `wait_for_*` helper, and assert
   that something does not happen with `assert_holds_for`.
 - Set nodes up with `E2ETestSetupBuilder`. Use `NodeBuilder` directly only to test the builder
-  itself, as `crates/ethereum/node/tests/it` does. If the setup builder can't express a setup, add
-  the option to it.
+  itself, as `crates/ethereum/node/tests/it` does, and launch the node with `launch_node`. If the
+  setup builder can't express a setup, add the option to it.
 - Assert exact errors: compare the whole error message or match the typed error, not `is_err()` or
   a substring.
 - Test one behaviour per test, and name the test after it.

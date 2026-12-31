@@ -753,6 +753,7 @@ impl PeersManager {
                     *peer_id,
                     self.backoff_durations.backoff_until(BackoffKind::Low, failures),
                 );
+                self.retry_discovered(*peer_id);
                 self.fill_outbound_slots();
             }
             return
@@ -855,7 +856,13 @@ impl PeersManager {
             }
         }
 
-        self.on_connection_failure(remote_addr, peer_id, err, ReputationChangeKind::FailedToConnect)
+        self.on_connection_failure(
+            remote_addr,
+            peer_id,
+            err,
+            ReputationChangeKind::FailedToConnect,
+        );
+        self.retry_discovered(*peer_id);
     }
 
     fn on_connection_failure(
@@ -985,6 +992,14 @@ impl PeersManager {
         }
     }
 
+    // Requests the last discovered address of a peer after a dial didn't reach it, because a new IP
+    // was ignored while the dials worked.
+    fn retry_discovered(&mut self, peer_id: PeerId) {
+        if self.peers.get(&peer_id).is_some_and(Peer::may_have_moved) {
+            self.queued_actions.push_back(PeerAction::RetryDiscovered(peer_id));
+        }
+    }
+
     /// Invoked if a pending session was disconnected because there's already a connection to the
     /// peer.
     ///
@@ -1029,7 +1044,7 @@ impl PeersManager {
             .filter(|peer| !(peer.state.is_incoming() && peer.remove_after_disconnect));
         let addr = match (known, trust) {
             (Some(peer), AddrTrust::Referred) => peer.addr,
-            // An ignored IP isn't offered again until discv5, DNS or a discv4 eviction.
+            // An ignored IP is offered again once a basic peer can't be reached.
             (Some(peer), AddrTrust::Port)
                 if !peer.may_have_moved() &&
                     peer.addr.tcp().ip().to_canonical() != addr.tcp().ip().to_canonical() =>
@@ -1770,6 +1785,8 @@ pub enum PeerAction {
     PeerAdded(PeerId),
     /// Emit peerRemoved event
     PeerRemoved(PeerId),
+    /// Apply the last discovered address of a basic peer again, after a dial didn't reach it.
+    RetryDiscovered(PeerId),
 }
 
 /// Error thrown when an incoming connection is rejected right away
@@ -2326,6 +2343,42 @@ mod tests {
         .await;
 
         assert!(!peers.peers.contains_key(&peer));
+    }
+
+    #[reth_concurrency::test]
+    async fn test_only_unreachable_basic_peer_retries_discovered_address() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
+        for (kind, was_reached, is_temporary, expected) in [
+            (PeerKind::Basic, false, false, true),
+            (PeerKind::Basic, true, false, false),
+            (PeerKind::Basic, false, true, false),
+            (PeerKind::Static, false, false, false),
+            (PeerKind::Trusted, false, false, false),
+        ] {
+            let mut peers = PeersManager::default();
+            let peer_id = PeerId::random();
+            peers.add_and_connect_kind(peer_id, kind, PeerAddr::from_tcp(addr), None);
+            let peer = peers.peers.get_mut(&peer_id).unwrap();
+            peer.severe_backoff_counter = 1;
+            peer.remove_after_disconnect = is_temporary;
+
+            if was_reached {
+                let err = PendingSessionHandshakeError::Eth(EthStreamError::P2PStreamError(
+                    P2PStreamError::HandshakeError(P2PHandshakeError::Disconnected(
+                        DisconnectReason::TooManyPeers,
+                    )),
+                ));
+                peers.on_outgoing_pending_session_dropped(&addr, &peer_id, &err);
+            } else {
+                let err = io::Error::from(io::ErrorKind::ConnectionRefused);
+                peers.on_outgoing_connection_failure(&addr, &peer_id, &err);
+            }
+            let retried = peers
+                .queued_actions
+                .iter()
+                .any(|action| matches!(action, PeerAction::RetryDiscovered(_)));
+            assert_eq!(retried, expected, "{kind:?} {was_reached} {is_temporary}");
+        }
     }
 
     #[reth_concurrency::test]
@@ -4957,7 +5010,10 @@ mod tests {
             assert_eq!(peer.severe_backoff_counter, 0);
             assert!(peer.backed_off);
             assert!(!peers.ban_list.is_banned_peer(&peer_id));
-            assert!(peers.queued_actions.is_empty());
+            assert!(matches!(
+                peers.queued_actions.make_contiguous(),
+                [PeerAction::RetryDiscovered(retried)] if *retried == peer_id
+            ));
             assert_eq!(peers.connection_info.num_pending_out, 0);
 
             // Inbound errors remain attributable to the actual remote IP.
