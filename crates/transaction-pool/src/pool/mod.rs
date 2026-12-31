@@ -793,10 +793,10 @@ where
                     }
                 };
 
-                if transaction.frame_validation().is_some() &&
-                    self.frame_revalidation
-                        .lock()
-                        .contains_other_nonce(sender, transaction.nonce())
+                let validated_frame = transaction.frame_validation().is_some();
+                if validated_frame &&
+                    transaction.nonce() != state_nonce &&
+                    self.frame_revalidation.lock().contains_sender(sender)
                 {
                     return (
                         Err(PoolError::other(
@@ -829,14 +829,13 @@ where
                     sidecar.availability().set(Default::default());
                 }
                 let hash = *added.hash();
-                let transaction = match &added {
-                    AddedTransaction::Pending(added) => &added.transaction,
-                    AddedTransaction::Parked { transaction, .. } => transaction,
+                // Insertion checked the validation head. A withdrawn frame at another nonce
+                // is now stale, even if its revalidation is still running.
+                let cancelled_frame = if validated_frame {
+                    self.frame_revalidation.lock().cancel_sender(sender)
+                } else {
+                    self.frame_revalidation.lock().cancel_replaced(sender, added.id().nonce)
                 };
-                let cancelled_frame = self
-                    .frame_revalidation
-                    .lock()
-                    .cancel_replaced(transaction.sender(), transaction.nonce());
                 let state = added.transaction_state();
 
                 let meta = AddedTransactionMeta { added, blob_sidecar, cancelled_frame };
@@ -983,7 +982,13 @@ where
             cancelled.hash() != meta.added.hash()
         {
             self.delete_discarded_blobs(std::iter::once(&cancelled));
-            self.with_event_listener(|listener| listener.replaced(cancelled, *meta.added.hash()));
+            self.with_event_listener(|listener| {
+                if cancelled.nonce() == meta.added.id().nonce {
+                    listener.replaced(cancelled, *meta.added.hash());
+                } else {
+                    listener.discarded(cancelled.hash());
+                }
+            });
         }
         // Handle blob sidecar storage and notifications for EIP-4844 transactions
         if let Some(sidecar) = meta.blob_sidecar {
@@ -1945,7 +1950,6 @@ impl<T: PoolTransaction> AddedTransaction<T> {
     }
 
     /// Returns the [`TransactionId`] of the added transaction
-    #[cfg(test)]
     pub(crate) fn id(&self) -> &TransactionId {
         match self {
             Self::Pending(added) => added.transaction.id(),
@@ -3178,29 +3182,46 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    fn frame_revalidation_rejects_another_nonce_without_losing_sidecars() {
+    async fn frame_revalidation_only_yields_to_the_current_nonce() {
         let (pool, old) = frame_revalidation_pool(PoolConfig::default());
-        let new = frame_revalidation_transaction(
-            pool.block_info().last_seen_block_hash,
-            100,
-            old.sender(),
-            1,
-        );
-        let result = pool
-            .add_transactions(
+        let head = pool.block_info().last_seen_block_hash;
+        let (release, gate) = oneshot::channel();
+        *pool.validator.gate.lock() = Some(gate);
+        pool.validator.outcomes.lock().push_back(frame_revalidation_outcome(old.clone(), head));
+        let revalidation = pool.revalidate_frame_transactions();
+        tokio::pin!(revalidation);
+        assert!(revalidation.as_mut().now_or_never().is_none());
+
+        let insert = |tx, hash| {
+            pool.add_transactions(
                 TransactionOrigin::External,
-                [frame_revalidation_outcome(new, pool.block_info().last_seen_block_hash)],
+                [frame_revalidation_outcome(tx, hash)],
             )
             .pop()
-            .unwrap();
+            .unwrap()
+        };
+        let new = frame_revalidation_transaction(head, 100, old.sender(), 1);
+        let mut future = new.clone();
+        Arc::make_mut(future.frame_validation.as_mut().unwrap()).state_nonce = 0;
         assert_eq!(
-            result.unwrap_err().kind.to_string(),
+            insert(future, head).unwrap_err().kind.to_string(),
             "sender frame transaction awaits revalidation"
         );
+        assert!(insert(new.clone(), B256::ZERO).is_err());
         assert_eq!(pool.frame_revalidation.lock().snapshot()[0].hash(), old.hash());
         assert!(pool.blob_store.get(*old.hash()).unwrap().is_some());
-        pool.remove_transactions(vec![*old.hash()]);
+
+        let mut events = pool.add_all_transactions_event_listener();
+        insert(new.clone(), head).unwrap();
+        release.send(()).unwrap();
+        revalidation.await;
+        assert!(pool.get(old.hash()).is_none());
+        assert!(pool.get(new.hash()).is_some());
         assert!(pool.frame_revalidation.lock().snapshot().is_empty());
+        assert!(pool.blob_store.get(*old.hash()).unwrap().is_none());
+        assert!(
+            matches!(events.next().now_or_never(), Some(Some(FullTransactionEvent::Discarded(hash))) if hash == *old.hash())
+        );
     }
 
     #[reth_concurrency::test]
