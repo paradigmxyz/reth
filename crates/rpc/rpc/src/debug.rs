@@ -30,7 +30,7 @@ use parking_lot::RwLock;
 use reth_chainspec::{chain_config, ChainSpecProvider, EthereumHardforks};
 use reth_consensus::ConsensusError;
 use reth_engine_primitives::ConsensusEngineEvent;
-use reth_errors::RethError;
+use reth_errors::{ProviderError, ProviderResult, RethError};
 use reth_evm::{
     execute::{BlockExecutor, BlockTransactionResult, Executor},
     witness::ExecutionWitnessRecord,
@@ -53,9 +53,9 @@ use reth_rpc_eth_types::{
 };
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use reth_storage_api::{
-    BlockBodyIndicesProvider, BlockIdReader, BlockReaderIdExt, HeaderProvider, ProviderBlock,
-    ProviderHeader, PruneCheckpointReader, ReceiptProviderIdExt, StateProviderFactory,
-    StateRootProvider, StorageRootProvider, TransactionVariant,
+    BlockBodyIndicesProvider, BlockHashReader, BlockIdReader, BlockReaderIdExt, HeaderProvider,
+    ProviderBlock, ProviderHeader, PruneCheckpointReader, ReceiptProviderIdExt,
+    StateProviderFactory, StateRootProvider, StorageRootProvider, TransactionVariant,
 };
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard, Runtime};
 use reth_transaction_pool::TransactionPool;
@@ -1290,7 +1290,8 @@ where
     async fn raw_block(&self, block_id: BlockId) -> RpcResult<Bytes> {
         let block = self
             .read_raw_blocking(move |provider| {
-                let Some(block) = provider.block_by_id(block_id)? else { return Ok(None) };
+                let block = expired_or_unknown(provider, provider.block_by_id(block_id))?;
+                let Some(block) = block else { return Ok(None) };
                 let mut res = Vec::new();
                 block.encode(&mut res);
                 Ok(Some(res.into()))
@@ -1322,7 +1323,8 @@ where
     /// Returns the bytes of the transaction for the given hash.
     async fn raw_transactions(&self, block_id: BlockId) -> RpcResult<Vec<Bytes>> {
         self.read_raw_blocking(move |provider| {
-            let block = provider.block_with_senders_by_id(block_id, TransactionVariant::NoHash)?;
+            let block = provider.block_with_senders_by_id(block_id, TransactionVariant::NoHash);
+            let block = expired_or_unknown(provider, block)?;
             let txs = block.unwrap_or_default().into_transactions_recovered();
             Ok(txs.map(|tx| tx.encoded_2718().into()).collect())
         })
@@ -1333,8 +1335,11 @@ where
     async fn raw_receipts(&self, block_id: BlockId) -> RpcResult<Vec<Bytes>> {
         self.read_raw_blocking(move |provider| {
             let Some(receipts) = provider.receipts_by_block_id(block_id)? else {
-                // Receipts missing below the prune checkpoint are pruned history.
-                if let Some(number) = provider.block_number_for_id(block_id)? {
+                // Receipts missing below the prune checkpoint are pruned history. Any number
+                // resolves, so the hash lookup tells whether the block is known.
+                if let Some(number) = provider.block_number_for_id(block_id)? &&
+                    provider.block_hash(number)?.is_some()
+                {
                     ensure_receipts_not_pruned(provider, number)?;
                 }
                 return Err(EthApiError::HeaderNotFound(block_id))
@@ -1858,6 +1863,22 @@ struct DebugApiInner<Eth: RpcNodeCore> {
     bad_block_store: BadBlockStore<BlockTy<Eth::Primitives>>,
 }
 
+/// Turns [`ProviderError::BlockExpired`] into `None` if the block has no header.
+///
+/// The provider reports every number below its first body as expired. On a chain with a nonzero
+/// genesis number, that includes blocks that never existed.
+fn expired_or_unknown<B>(
+    provider: &impl BlockHashReader,
+    block: ProviderResult<Option<B>>,
+) -> ProviderResult<Option<B>> {
+    if let Err(ProviderError::BlockExpired { requested, .. }) = &block &&
+        provider.block_hash(*requested)?.is_none()
+    {
+        return Ok(None)
+    }
+    block
+}
+
 /// Returns [`EthApiError::PrunedHistoryUnavailable`] if the receipts of `number` are pruned.
 fn ensure_receipts_not_pruned(
     provider: &(impl PruneCheckpointReader + BlockBodyIndicesProvider),
@@ -2094,6 +2115,7 @@ mod tests {
         static_file::{SegmentHeader, SegmentRangeInclusive},
         test_utils::{
             create_test_provider_factory, create_test_provider_factory_with_chain_spec,
+            create_test_provider_factory_with_genesis_block_number,
             create_test_provider_factory_with_in_memory_state_writer, ExtendedAccount,
             MockEthProvider, MockNodeTypesWithDB, NoopProvider,
         },
@@ -3215,6 +3237,37 @@ mod tests {
             );
         }
         assert!(api.raw_block(BlockId::number(2)).await.is_ok());
+    }
+
+    #[reth_concurrency::test]
+    async fn raw_getters_report_blocks_below_genesis_as_unknown() {
+        let factory = create_test_provider_factory_with_genesis_block_number(10);
+        init_genesis_with_settings(&factory, StorageSettings::v2()).unwrap();
+        let provider_rw = factory.provider_rw().unwrap();
+        provider_rw
+            .save_prune_checkpoint(
+                PruneSegment::Receipts,
+                PruneCheckpoint {
+                    block_number: Some(10),
+                    tx_number: None,
+                    prune_mode: PruneMode::Before(11),
+                },
+            )
+            .unwrap();
+        provider_rw.commit().unwrap();
+        // A restarted node takes the first body from the static files, here the genesis block.
+        let static_provider = factory.static_file_provider();
+        static_provider.initialize_index().unwrap();
+        assert_eq!(static_provider.earliest_history_height(), 10);
+
+        let api = database_debug_api(factory);
+        let id = BlockId::number(5);
+        for err in [api.raw_block(id).await.unwrap_err(), api.raw_receipts(id).await.unwrap_err()] {
+            assert_eq!(err.code(), EthRpcErrorCode::ResourceNotFound.code());
+            assert_eq!(err.message(), "block not found: 0x5");
+        }
+        assert_eq!(api.raw_transactions(id).await.unwrap(), Vec::<Bytes>::new());
+        assert!(api.raw_block(BlockId::number(10)).await.is_ok());
     }
 
     #[reth_concurrency::test]
