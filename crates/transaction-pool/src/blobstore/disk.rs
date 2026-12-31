@@ -165,6 +165,31 @@ impl DiskFileBlobStore {
             }
         }
 
+        // Cleanup can unlink a selected sidecar before removing it from the index.
+        // Only try other indexed copies for blobs the first disk read did not find.
+        let fallback_txs = self.inner.indexed_fallback_txs(
+            versioned_hashes,
+            result.iter().enumerate().filter_map(|(idx, blob)| blob.is_none().then_some(idx)),
+            &seen_missing_tx_hashes,
+        );
+        let mut read_fallback_txs = B256Set::default();
+        for (idx, tx) in fallback_txs {
+            if result[idx].is_some() || !read_fallback_txs.insert(tx) {
+                continue
+            }
+            if let Some((_, StoredSidecar::Full(sidecar))) =
+                self.inner.read_many_decoded(vec![tx]).pop() &&
+                let Some(sidecar) = sidecar.as_eip7594()
+            {
+                for (idx, blob) in sidecar.match_versioned_hashes(versioned_hashes) {
+                    result[idx].get_or_insert(blob);
+                }
+            }
+            if result.iter().all(Option::is_some) {
+                break
+            }
+        }
+
         let mut missing = missing_hashes(versioned_hashes, &result);
         for tx in self.inner.cell_txs_matching(&missing, true) {
             if missing.is_empty() {
@@ -254,6 +279,34 @@ impl DiskFileBlobStore {
                         }
                     }
                 }
+            }
+        }
+
+        let fallback_txs = self.inner.indexed_fallback_txs(
+            versioned_hashes,
+            result.iter().enumerate().filter_map(|(idx, cells)| cells.is_none().then_some(idx)),
+            &seen_missing_tx_hashes,
+        );
+        let mut read_fallback_txs = B256Set::default();
+        for (idx, tx) in fallback_txs {
+            if result[idx].is_some() || !read_fallback_txs.insert(tx) {
+                continue
+            }
+            if let Some((tx, StoredSidecar::Full(sidecar))) =
+                self.inner.read_many_decoded(vec![tx]).pop() &&
+                let Some(sidecar) = sidecar.as_eip7594()
+            {
+                for (idx, cells) in self.inner.computed.match_versioned_hashes(
+                    tx,
+                    sidecar,
+                    versioned_hashes,
+                    cell_mask,
+                )? {
+                    result[idx].get_or_insert(cells);
+                }
+            }
+            if result.iter().all(Option::is_some) {
+                break
             }
         }
 
@@ -490,6 +543,29 @@ impl BlobStore for DiskFileBlobStore {
             }
         }
 
+        let fallback_txs = self.inner.indexed_fallback_txs(
+            versioned_hashes,
+            result.iter().enumerate().filter_map(|(idx, blob)| blob.is_none().then_some(idx)),
+            &seen_missing_tx_hashes,
+        );
+        let mut read_fallback_txs = B256Set::default();
+        for (idx, tx) in fallback_txs {
+            if result[idx].is_some() || !read_fallback_txs.insert(tx) {
+                continue
+            }
+            if let Some((_, StoredSidecar::Full(sidecar))) =
+                self.inner.read_many_decoded(vec![tx]).pop() &&
+                let Some(sidecar) = sidecar.as_eip4844()
+            {
+                for (idx, blob) in sidecar.match_versioned_hashes(versioned_hashes) {
+                    result[idx].get_or_insert(blob);
+                }
+            }
+            if result.iter().all(Option::is_some) {
+                break
+            }
+        }
+
         Ok(result)
     }
 
@@ -555,10 +631,35 @@ impl BlobStore for DiskFileBlobStore {
 
         // Held for both checks, so a promotion from cells to full in between is not missed.
         let cell_sidecars = self.inner.cell_sidecars.read();
-        for (idx, tx_hash) in missing_tx_hashes {
+        for &(idx, tx_hash) in &missing_tx_hashes {
             // The index can point to a transaction now stored as cells, which only count below.
             if !cell_sidecars.contains_key(&tx_hash) && self.inner.contains(tx_hash)? {
                 result[idx] = true;
+            }
+        }
+
+        if !missing_tx_hashes.is_empty() && result.iter().any(|available| !available) {
+            // The newest indexed file may have been unlinked while cleanup is still running.
+            let fallback_txs = {
+                let mut index = self.inner.versioned_hashes_to_txhash.lock();
+                let mut fallback_txs = Vec::new();
+                for &(idx, selected) in &missing_tx_hashes {
+                    if !result[idx] &&
+                        let Some(txs) = index.get(&versioned_hashes[idx])
+                    {
+                        for &tx in txs.iter().rev() {
+                            if tx != selected {
+                                fallback_txs.push((idx, tx));
+                            }
+                        }
+                    }
+                }
+                fallback_txs
+            };
+            for (idx, tx) in fallback_txs {
+                if !result[idx] && !cell_sidecars.contains_key(&tx) && self.inner.contains(tx)? {
+                    result[idx] = true;
+                }
             }
         }
 
@@ -632,7 +733,7 @@ struct DiskFileBlobStoreInner {
     /// Tracks known versioned hashes and the transactions they exist in.
     ///
     /// Entries are added once the sidecar file is written and dropped by `cleanup`, both under
-    /// `file_lock`. Every listed transaction has a file, so lookups read only the newest.
+    /// `file_lock`. Lookups normally read the newest, then try another indexed copy on a miss.
     versioned_hashes_to_txhash: Mutex<LruMap<B256, SmallVec<[TxHash; 1]>, FbBuildHasher<32>>>,
     // Transactions stored as cell sidecars. They are not in `versioned_hashes_to_txhash`, which
     // only points to full sidecars.
@@ -785,6 +886,34 @@ impl DiskFileBlobStoreInner {
             txs.shrink_to_fit();
             !txs.is_empty()
         });
+    }
+
+    // On a miss, try other indexed copies without adding reads to the usual lookup path.
+    fn indexed_fallback_txs(
+        &self,
+        hashes: &[B256],
+        missing: impl Iterator<Item = usize>,
+        attempted: &B256Set,
+    ) -> Vec<(usize, TxHash)> {
+        if attempted.is_empty() {
+            return Vec::new()
+        }
+        let mut missing = missing.peekable();
+        if missing.peek().is_none() {
+            return Vec::new()
+        }
+        let mut fallback = Vec::new();
+        let mut index = self.versioned_hashes_to_txhash.lock();
+        for idx in missing {
+            if let Some(txs) = index.get(&hashes[idx]) {
+                for &tx in txs.iter().rev() {
+                    if !attempted.contains(&tx) {
+                        fallback.push((idx, tx));
+                    }
+                }
+            }
+        }
+        fallback
     }
 
     // Replaces the cell file of `tx` at `path` with its full sidecar, returning `false` if there
@@ -2124,5 +2253,117 @@ mod tests {
                 store.inner.versioned_hashes_to_txhash.lock().get(&versioned_hash).cloned();
             assert_eq!(indexed.unwrap().as_slice(), [surviving]);
         }
+    }
+
+    #[reth_concurrency::test]
+    fn disk_cleanup_does_not_hide_surviving_duplicate() {
+        let (store, _dir) = tmp_uncached_store();
+        let (sidecar, versioned_hash, expected) = eip7594_single_blob_sidecar();
+        let (surviving, deleted) = (TxHash::random(), TxHash::random());
+        store.insert(surviving, sidecar.clone().into()).unwrap();
+        for _ in 0..2 {
+            store.insert(TxHash::random(), sidecar.clone().into()).unwrap();
+        }
+        store.insert(deleted, sidecar.into()).unwrap();
+
+        assert!(store.get_by_versioned_hashes_v3(&[versioned_hash]).unwrap()[0].is_some());
+        assert_eq!(store.inner.files_read.load(Ordering::Relaxed), 1);
+
+        store.delete(deleted).unwrap();
+        // Cleanup removes the file before updating the index at the end of the batch.
+        {
+            let _lock = store.inner.file_lock.write();
+            fs::remove_file(store.inner.blob_disk_file(deleted)).unwrap();
+        }
+
+        let absent = B256::random();
+        let found = store.get_by_versioned_hashes_v3(&[versioned_hash, absent]).unwrap();
+        assert_eq!(found.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(store.inner.files_read.load(Ordering::Relaxed), 2);
+        let found = store
+            .get_by_versioned_hashes_v4(&[versioned_hash, absent], BlobCellMask::from_bits(1))
+            .unwrap();
+        assert_eq!(found.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(store.inner.files_read.load(Ordering::Relaxed), 3);
+
+        assert_eq!(
+            store.get_by_versioned_hashes_v3(&[versioned_hash]).unwrap(),
+            vec![Some(expected)]
+        );
+        assert!(store.get_by_versioned_hashes_v2(&[versioned_hash]).unwrap().is_some());
+        assert!(store
+            .get_by_versioned_hashes_v4(&[versioned_hash], BlobCellMask::from_bits(1))
+            .unwrap()[0]
+            .is_some());
+        assert_eq!(store.has_versioned_hashes(&[versioned_hash]).unwrap(), vec![true]);
+    }
+
+    #[reth_concurrency::test]
+    fn disk_cleanup_does_not_hide_surviving_eip4844_duplicate() {
+        let (store, _dir) = tmp_uncached_store();
+        let commitment = Bytes48::default();
+        let versioned_hash = kzg_to_versioned_hash(commitment.as_slice());
+        let sidecar = BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar {
+            blobs: vec![Blob::default()],
+            commitments: vec![commitment],
+            proofs: vec![Bytes48::default()],
+        });
+        let (surviving, deleted) = (TxHash::random(), TxHash::random());
+        store.insert(surviving, sidecar.clone().into()).unwrap();
+        for _ in 0..2 {
+            store.insert(TxHash::random(), sidecar.clone().into()).unwrap();
+        }
+        store.insert(deleted, sidecar.into()).unwrap();
+
+        store.delete(deleted).unwrap();
+        {
+            let _lock = store.inner.file_lock.write();
+            fs::remove_file(store.inner.blob_disk_file(deleted)).unwrap();
+        }
+        let found = store.get_by_versioned_hashes_v1(&[versioned_hash, B256::random()]).unwrap();
+        assert_eq!(found.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(store.inner.files_read.load(Ordering::Relaxed), 1);
+        assert!(store.get_by_versioned_hashes_v1(&[versioned_hash]).unwrap()[0].is_some());
+        assert_eq!(store.has_versioned_hashes(&[versioned_hash]).unwrap(), vec![true]);
+    }
+
+    #[reth_concurrency::test]
+    fn disk_cleanup_fallback_keeps_shared_sidecar_for_two_hashes() {
+        let (store, _dir) = tmp_uncached_store();
+        let (single_a, shared_hash, _) = eip7594_single_blob_sidecar();
+        let other_commitment = Bytes48::from([1; 48]);
+        let other_hash = kzg_to_versioned_hash(other_commitment.as_slice());
+        let shared = BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594::new(
+            vec![Blob::default(); 2],
+            vec![Bytes48::default(), other_commitment],
+            vec![Bytes48::default(); 2 * CELLS_PER_EXT_BLOB],
+        ));
+        let single_b = BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594::new(
+            vec![Blob::default()],
+            vec![other_commitment],
+            vec![Bytes48::default(); CELLS_PER_EXT_BLOB],
+        ));
+        let (surviving, newer, deleted_a, deleted_b) =
+            (TxHash::random(), TxHash::random(), TxHash::random(), TxHash::random());
+        store.insert(surviving, shared.into()).unwrap();
+        store.insert(newer, single_a.clone().into()).unwrap();
+        store.insert(deleted_a, single_a.into()).unwrap();
+        store.insert(deleted_b, single_b.into()).unwrap();
+
+        store.delete_all(vec![deleted_a, deleted_b]).unwrap();
+        {
+            let _lock = store.inner.file_lock.write();
+            fs::remove_file(store.inner.blob_disk_file(deleted_a)).unwrap();
+            fs::remove_file(store.inner.blob_disk_file(deleted_b)).unwrap();
+        }
+        assert_eq!(store.has_versioned_hashes(&[shared_hash, other_hash]).unwrap(), vec![true; 2]);
+        let found = store.get_by_versioned_hashes_v3(&[shared_hash, other_hash]).unwrap();
+        assert_eq!(found.iter().map(Option::is_some).collect::<Vec<_>>(), [true; 2]);
+        assert_eq!(store.inner.files_read.load(Ordering::Relaxed), 2);
+        let found = store
+            .get_by_versioned_hashes_v4(&[shared_hash, other_hash], BlobCellMask::from_bits(1))
+            .unwrap();
+        assert_eq!(found.iter().map(Option::is_some).collect::<Vec<_>>(), [true; 2]);
+        assert_eq!(store.inner.files_read.load(Ordering::Relaxed), 4);
     }
 }
