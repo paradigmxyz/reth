@@ -1,6 +1,10 @@
 //! Transactions management for the p2p network.
 
-use alloy_consensus::{constants::EIP4844_TX_TYPE_ID, transaction::TxHashRef, Transaction as _};
+use alloy_consensus::{
+    constants::{EIP4844_TX_TYPE_ID, EIP8141_TX_TYPE_ID},
+    transaction::TxHashRef,
+    Transaction as _,
+};
 use reth_concurrency::sync::rayon::iter::{IntoParallelIterator, ParallelIterator};
 use smallvec::SmallVec;
 
@@ -198,7 +202,7 @@ impl<N: NetworkPrimitives> TransactionsHandle<N> {
     /// Manually propagate the given transactions to all peers.
     ///
     /// It's up to the [`TransactionsManager`] whether the transactions are sent as hashes or in
-    /// full. Blob announcements require a propagatable pool entry.
+    /// full. Blob and frame transactions require a propagatable pool entry.
     pub fn broadcast_transactions(
         &self,
         transactions: impl IntoIterator<Item = N::BroadcastedTransaction>,
@@ -958,7 +962,7 @@ where
         // filter all transactions unknown to the peer
         let mut full_transactions = FullTransactionsBuilder::new(peer.version);
 
-        let to_propagate = self.pool.get_all(txs).into_iter().map(PropagateTransaction::pool_tx);
+        let to_propagate = PropagateTransaction::from_pool(&self.pool, txs);
 
         if propagation_mode.is_forced() {
             // skip cache check if forced
@@ -1030,8 +1034,7 @@ where
                 return
             };
 
-            let to_propagate =
-                self.pool.get_all(hashes).into_iter().map(PropagateTransaction::pool_tx);
+            let to_propagate = PropagateTransaction::from_pool(&self.pool, hashes);
 
             let mut propagated = PropagatedTransactions::default();
 
@@ -1183,7 +1186,7 @@ where
             return
         }
         let propagated = self.propagate_transactions(
-            self.pool.get_all(hashes).into_iter().map(PropagateTransaction::pool_tx).collect(),
+            PropagateTransaction::from_pool(&self.pool, hashes).collect(),
             PropagationMode::Basic,
         );
 
@@ -1256,18 +1259,14 @@ where
             }
             TransactionsCommand::PropagateTransactions(txs) => self.propagate_all(txs),
             TransactionsCommand::BroadcastTransactions(mut txs) => {
-                // Use the pooled sizes and only announce blobs the pool allows peers to fetch.
-                let blob_txs = txs
-                    .extract_if(.., |tx| !tx.is_broadcastable_in_full())
+                // Blobs need pooled sizes and frames need public admission of this exact payload.
+                let hashes = txs
+                    .extract_if(.., |tx| {
+                        !tx.is_broadcastable_in_full() || tx.tx_type() == EIP8141_TX_TYPE_ID
+                    })
                     .map(|tx| *tx.tx_hash())
                     .collect();
-                txs.extend(
-                    self.pool
-                        .get_all(blob_txs)
-                        .into_iter()
-                        .filter(|tx| tx.propagate)
-                        .map(PropagateTransaction::pool_tx),
-                );
+                txs.extend(PropagateTransaction::from_pool(&self.pool, hashes));
                 let propagated = self.propagate_transactions(txs, PropagationMode::Forced);
                 self.pool.on_propagated(propagated);
             }
@@ -2132,6 +2131,11 @@ impl PropagateTransaction {
             cell_mask: (!is_broadcastable_in_full).then(BlobCellMask::default),
             transaction: LazyEncoded::from_signed(transaction),
         }
+    }
+
+    /// Forced sends may bypass peer deduplication, but still require public pool eligibility.
+    fn from_pool(pool: &impl TransactionPool, hashes: Vec<TxHash>) -> impl Iterator<Item = Self> {
+        pool.get_all(hashes).into_iter().filter(|tx| tx.propagate).map(Self::pool_tx)
     }
 
     /// Create a new instance from a pooled transaction.
@@ -4571,7 +4575,7 @@ mod tests {
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(flavor = "multi_thread"))]
     #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(flavor = "multi_thread"))]
-    async fn broadcast_announces_blob_transactions_from_the_pool() {
+    async fn broadcast_requires_propagatable_pool_entries_for_blobs_and_frames() {
         let sidecar = BlobTransactionSidecarEip7594::new(
             vec![Blob::default()],
             vec![Bytes48::ZERO],
@@ -4590,6 +4594,14 @@ mod tests {
             Address::ZERO,
         ));
         let unpooled = TransactionGenerator::new(rand::rng()).gen_eip4844_pooled();
+        let sender = Address::repeat_byte(1);
+        let mut frame = TxEip8141 { sender, ..Default::default() };
+        frame.fees.max_fee = U256::from(frame.gas_limit()) * U256::from(MIN_PROTOCOL_BASE_FEE);
+        let encoded_length = frame.eip2718_encoded_length();
+        let frame = EthPooledTransaction::new(
+            TransactionSigned::Eip8141(frame.seal_slow()).with_signer(sender),
+            encoded_length,
+        );
         for propagate in [true, false] {
             let validator = OkValidator::default().set_propagate_transactions(propagate);
             let (mut tx_manager, network) = new_eth_tx_manager(validator).await;
@@ -4604,13 +4616,32 @@ mod tests {
                 .insert(*pooled.hash(), pooled.blob_sidecar().unwrap().clone())
                 .unwrap();
 
-            let txs = [&pooled, &unpooled]
+            tx_manager.pool.add_external_transaction(frame.clone()).await.unwrap();
+            let txs = [&pooled, &unpooled, &frame]
                 .map(|tx| PropagateTransaction::new(tx.clone_into_consensus().into_inner()));
             assert!(!txs[0].can_announce_to(EthVersion::Eth72));
             tx_manager.on_command(TransactionsCommand::BroadcastTransactions(txs.into()));
             let seen = &tx_manager.peers[&peer_id].seen_transactions;
             assert_eq!(seen.contains(pooled.hash()), propagate);
             assert!(!seen.contains(unpooled.hash()));
+            assert_eq!(seen.contains(frame.hash()), propagate);
+
+            for command in [
+                TransactionsCommand::PropagateHashesTo(vec![*frame.hash()], peer_id),
+                TransactionsCommand::PropagateTransactionsTo(vec![*frame.hash()], peer_id),
+                TransactionsCommand::PropagateTransactions(vec![*frame.hash()]),
+            ] {
+                tx_manager.peers.get_mut(&peer_id).unwrap().seen_transactions.remove(frame.hash());
+                tx_manager.on_command(command);
+                let seen = &tx_manager.peers[&peer_id].seen_transactions;
+                assert_eq!(seen.contains(frame.hash()), propagate);
+            }
+            tx_manager.pool.remove_transactions(vec![*frame.hash()]);
+            tx_manager.peers.get_mut(&peer_id).unwrap().seen_transactions.remove(frame.hash());
+            tx_manager.on_command(TransactionsCommand::BroadcastTransactions(vec![
+                PropagateTransaction::new(frame.clone_into_consensus().into_inner()),
+            ]));
+            assert!(!tx_manager.peers[&peer_id].seen_transactions.contains(frame.hash()));
 
             let (response, mut received) = oneshot::channel();
             tx_manager.on_get_pooled_transactions(
@@ -4738,7 +4769,8 @@ mod tests {
     async fn test_propagate_pending_txs_while_initially_syncing() {
         reth_tracing::init_test_tracing();
 
-        let (mut tx_manager, network) = new_eth_tx_manager(OkValidator::default()).await;
+        let validator = OkValidator::default().set_propagate_transactions(true);
+        let (mut tx_manager, network) = new_eth_tx_manager(validator).await;
         let peer_id = PeerId::random();
 
         // Keep the node in initial sync mode.
