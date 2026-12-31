@@ -1,14 +1,11 @@
 //! Public frame-prefix trace restrictions. This inspector never warms EVM state.
 
-use super::{
-    frame_policy::FrameValidationPolicy,
-    frame_state::{FrameDependencies, FrameSignerDependency},
-};
+use super::{frame_policy::FrameValidationPolicy, frame_state::FrameDependencies};
 use alloy_eips::eip8141::{
-    is_protocol_verifier, Frame, FrameReceipt, FrameStatus, DEFAULT_ACCOUNT,
-    DEFAULT_ACCOUNT_KEY_SLOT, EXPIRY_VERIFIER, EXPIRY_VERIFIER_RUNTIME,
+    Frame, FrameReceipt, FrameStatus, DEFAULT_ACCOUNT, DEFAULT_ACCOUNT_KEY_SLOT, EXPIRY_VERIFIER,
+    EXPIRY_VERIFIER_RUNTIME,
 };
-use alloy_primitives::{Address, Bytes, B256, KECCAK256_EMPTY, U256};
+use alloy_primitives::{Address, Bytes, KECCAK256_EMPTY, U256};
 use evm2::{
     constants::FRAMEPARAM_EXECUTION_GAS_USED,
     evm::AccountInfo,
@@ -33,7 +30,6 @@ pub struct FrameValidationInspector {
     storage: BTreeSet<(Address, U256)>,
     expiry: Option<u64>,
     keyed_default_account: Option<Address>,
-    signers: BTreeSet<FrameSignerDependency>,
 }
 
 impl FrameValidationInspector {
@@ -49,7 +45,6 @@ impl FrameValidationInspector {
             storage: BTreeSet::new(),
             expiry: None,
             keyed_default_account: None,
-            signers: BTreeSet::new(),
         }
     }
 
@@ -68,12 +63,11 @@ impl FrameValidationInspector {
         self.expiry
     }
 
-    /// Returns the code, storage and signer dependencies observed while executing the prefix.
+    /// Returns the code and storage dependencies observed while executing the prefix.
     pub fn dependencies(&self) -> FrameDependencies {
         FrameDependencies {
             code: self.code.iter().copied().collect(),
             storage: self.storage.iter().copied().collect(),
-            signers: self.signers.iter().copied().collect(),
             ..Default::default()
         }
     }
@@ -106,6 +100,10 @@ impl FrameValidationInspector {
         self.error.get_or_insert(reason);
     }
 
+    fn in_expiry_frame(&self) -> bool {
+        self.current_frame.is_some() && self.current_frame == self.policy.expiry_index
+    }
+
     fn record_default_account_slots(&mut self, address: Address, first: U256) {
         // A 20-byte verifier and the one-byte length leave 43 key bytes in the first two slots.
         self.storage.insert((address, DEFAULT_ACCOUNT_KEY_SLOT));
@@ -126,7 +124,6 @@ impl FrameValidationInspector {
         &mut self,
         host: &mut Evm<'_, T>,
         address: Address,
-        allow_empty: bool,
         sender_entry: bool,
     ) -> bool {
         if host.precompiles().contains(&address) {
@@ -141,10 +138,10 @@ impl FrameValidationInspector {
             }
         };
         if info.code_hash == KECCAK256_EMPTY || info.code_hash.is_zero() {
-            if !allow_empty {
+            if !sender_entry {
                 self.reject("validation accessed an account without code");
             }
-            return allow_empty
+            return sender_entry
         }
         let code = match info.code {
             Some(code) => code,
@@ -163,9 +160,7 @@ impl FrameValidationInspector {
             return true;
         }
         if let Some(delegate) = code.eip7702_address() &&
-            !(sender_entry &&
-                address == self.sender &&
-                self.check_code(host, delegate, false, false))
+            !(sender_entry && address == self.sender && self.check_code(host, delegate, false))
         {
             self.reject("validation accessed delegated code");
             return false
@@ -183,18 +178,8 @@ impl FrameValidationInspector {
 }
 
 impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
-    fn ecrecover(&mut self, address: Address, _: B256, permitted: bool) {
-        if address != self.sender {
-            self.signers.insert(FrameSignerDependency { address, permitted });
-        }
-    }
-
-    fn frame_start(&mut self, index: usize, frame: &Frame, host: &mut Evm<'_, T>) {
+    fn frame_start(&mut self, index: usize, _: &Frame, _: &mut Evm<'_, T>) {
         self.current_frame = Some(index);
-        let target = frame.target_address().unwrap_or(self.sender);
-        if !host.precompiles().contains(&target) && !is_protocol_verifier(target) {
-            self.code.insert(target);
-        }
         if index >= self.policy.prefix_end {
             self.reject("execution escaped validation prefix");
         }
@@ -218,29 +203,19 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         let opcode = interp.opcode();
         let address = interp.message().destination;
-        let expiry_timestamp = opcode == 0x42 &&
-            self.policy.expiry_index.is_some() &&
-            self.policy.expiry_index == self.current_frame &&
-            interp.message().code_address == EXPIRY_VERIFIER &&
-            interp.original_bytecode_slice() == EXPIRY_VERIFIER_RUNTIME;
 
+        // Only the rules EIP-8141 adds to static execution, which already fails on state changes.
         match opcode {
-            0x31 | 0x3a | 0x40 | 0x41 | 0x43..=0x45 | 0x47 | 0x48 | 0x4a | 0xfe | 0xff => {
-                self.reject("banned opcode in validation prefix")
-            }
-            0x42 if !expiry_timestamp => self.reject("TIMESTAMP outside canonical expiry verifier"),
-            0x4b => self.reject("SLOTNUM in validation prefix"),
+            // `call` admits only the canonical runtime in the expiry frame.
+            op::TIMESTAMP if self.in_expiry_frame() => {}
+            _ if reads_chain_state(opcode) => self.reject("chain state read in validation prefix"),
             op::GAS
                 if interp.original_bytecode_slice().get(interp.pc() + 1) !=
                     Some(&op::STATICCALL) =>
             {
                 self.reject("GAS must immediately precede a STATICCALL")
             }
-            0xf0 | 0xf5 | 0xf6 | op::SETSELFDELEGATE => {
-                self.reject("code installation in validation prefix")
-            }
-            0x55 => self.reject("storage write in validation prefix"),
-            0x54 => {
+            op::SLOAD => {
                 if address != self.sender {
                     self.reject("validation accessed storage outside sender")
                 } else if let Some(slot) = interp.stack().peek(0) {
@@ -279,22 +254,11 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
         message: &mut Message<T>,
     ) -> Option<MessageResult<T>> {
         let top_level = message.depth == 0;
-        if self.current_frame.is_none_or(|index| index >= self.policy.prefix_end) {
-            self.reject("execution escaped validation prefix");
-        }
         if !message.value.is_zero() {
             self.reject("value transfer in validation prefix");
         }
-        self.check_code(
-            interp.host(),
-            message.call_target,
-            top_level || message.call_target == self.sender,
-            top_level,
-        );
-        if top_level &&
-            self.current_frame.is_some() &&
-            self.current_frame == self.policy.expiry_index
-        {
+        self.check_code(interp.host(), message.call_target, top_level);
+        if top_level && self.in_expiry_frame() {
             if message.call_target != EXPIRY_VERIFIER ||
                 message.code.original_byte_slice() != EXPIRY_VERIFIER_RUNTIME
             {
@@ -331,11 +295,31 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
     }
 }
 
+// Block, fee and balance reads, which can change between admission and inclusion.
+const fn reads_chain_state(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        op::BALANCE |
+            op::SELFBALANCE |
+            op::GASPRICE |
+            op::BASEFEE |
+            op::BLOBBASEFEE |
+            op::BLOCKHASH |
+            op::COINBASE |
+            op::TIMESTAMP |
+            op::NUMBER |
+            op::DIFFICULTY |
+            op::GASLIMIT |
+            op::SLOTNUM
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy_consensus::{transaction::Recovered, TxEip8141};
     use alloy_eips::eip8141::{FrameAddress, FrameLimits, FrameMode};
+    use alloy_primitives::B256;
     use evm2::{
         bytecode::Bytecode,
         env::BlockEnvExt,
@@ -440,7 +424,7 @@ mod tests {
             Precompiles::base(SpecId::BOGOTA),
         );
         let mut inspector = FrameValidationInspector::new(sender, policy());
-        assert!(!inspector.check_code(&mut evm, sender, true, true));
+        assert!(!inspector.check_code(&mut evm, sender, true));
         assert_eq!(inspector.error(), None);
         let error = inspector.database_error().unwrap();
         assert!(error.is_fatal());
@@ -454,24 +438,18 @@ mod tests {
     #[test]
     fn rejects_environment_reads_and_requires_immediate_staticcall_after_gas() {
         for opcode in [
-            0x31,
-            0x3a,
-            0x40,
-            0x41,
-            0x42,
-            0x43,
-            0x44,
-            0x45,
-            0x47,
-            0x48,
-            0x4a,
-            0x4b,
-            op::SETSELFDELEGATE,
-            0xf0,
-            0xf5,
-            0xf6,
-            0xfe,
-            0xff,
+            op::BALANCE,
+            op::GASPRICE,
+            op::BLOCKHASH,
+            op::COINBASE,
+            op::TIMESTAMP,
+            op::NUMBER,
+            op::DIFFICULTY,
+            op::GASLIMIT,
+            op::SELFBALANCE,
+            op::BASEFEE,
+            op::BLOBBASEFEE,
+            op::SLOTNUM,
         ] {
             let mut inspector = FrameValidationInspector::new(Address::ZERO, policy());
             let message = Message::<BaseEvmTypes> {
@@ -480,15 +458,11 @@ mod tests {
             };
             let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
             inspector.step(&mut interp);
-            let reason = match opcode {
-                0x42 => "TIMESTAMP outside canonical expiry verifier",
-                0x4b => "SLOTNUM in validation prefix",
-                0xf0 | 0xf5 | 0xf6 | op::SETSELFDELEGATE => {
-                    "code installation in validation prefix"
-                }
-                _ => "banned opcode in validation prefix",
-            };
-            assert_eq!(inspector.error(), Some(reason), "opcode {opcode:#x}");
+            assert_eq!(
+                inspector.error(),
+                Some("chain state read in validation prefix"),
+                "opcode {opcode:#x}"
+            );
             assert_eq!(interp.result(), Err(InstrStop::Revert));
         }
         for (next, expected) in [
@@ -500,12 +474,32 @@ mod tests {
         ] {
             let mut inspector = FrameValidationInspector::new(Address::ZERO, policy());
             let message = Message::<BaseEvmTypes> {
-                code: Bytecode::new_legacy(Bytes::from(vec![0x5a, next])),
+                code: Bytecode::new_legacy(Bytes::from(vec![op::GAS, next])),
                 ..Default::default()
             };
             let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
             inspector.step(&mut interp);
             assert_eq!(inspector.error(), expected, "next {next:#x}");
+        }
+    }
+
+    #[test]
+    fn static_execution_rejects_state_changes() {
+        assert_eq!(wallet_error(&[op::PUSH0; 4]), None);
+        for opcode in [
+            op::SSTORE,
+            op::CREATE,
+            op::CREATE2,
+            op::SETSELFDELEGATE,
+            op::SELFDESTRUCT,
+            op::INVALID,
+        ] {
+            let code = [[op::PUSH0; 4].as_slice(), &[opcode]].concat();
+            assert_eq!(
+                wallet_error(&code),
+                Some("validation prefix frame failed"),
+                "opcode {opcode:#x}"
+            );
         }
     }
 
@@ -589,15 +583,13 @@ mod tests {
     #[test]
     fn only_sender_storage_reads_are_allowed() {
         let sender = Address::repeat_byte(1);
-        for (address, opcode, expected) in [
-            (sender, 0x54, None),
-            (Address::ZERO, 0x54, Some("validation accessed storage outside sender")),
-            (sender, 0x55, Some("storage write in validation prefix")),
-        ] {
+        for (address, expected) in
+            [(sender, None), (Address::ZERO, Some("validation accessed storage outside sender"))]
+        {
             let mut inspector = FrameValidationInspector::new(sender, policy());
             let message = Message::<BaseEvmTypes> {
                 destination: address,
-                code: Bytecode::new_legacy(Bytes::from(vec![opcode])),
+                code: Bytecode::new_legacy(Bytes::from(vec![op::SLOAD])),
                 ..Default::default()
             };
             let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
@@ -623,7 +615,7 @@ mod tests {
             ),
             (
                 &[0x42, 0x60, 3, 0x5f, 0x5f, 0xaa, 0x00][..],
-                Some("TIMESTAMP outside canonical expiry verifier"),
+                Some("chain state read in validation prefix"),
             ),
         ] {
             let payload = TxEip8141 {
@@ -711,7 +703,7 @@ mod tests {
                     Precompiles::base(spec),
                 );
                 let mut inspector = FrameValidationInspector::new(sender, policy());
-                assert!(inspector.check_code(&mut evm, address, false, entry));
+                assert!(inspector.check_code(&mut evm, address, entry));
                 assert_eq!(inspector.error(), None);
                 assert_eq!(inspector.dependencies().code, vec![address]);
             }
@@ -788,7 +780,7 @@ mod tests {
                 );
                 let mut inspector = FrameValidationInspector::new(sender, policy());
                 for _ in 0..2 {
-                    assert!(inspector.check_code(&mut evm, helper, false, false));
+                    assert!(inspector.check_code(&mut evm, helper, false));
                 }
                 assert_eq!(inspector.dependencies().code, vec![helper]);
             }
@@ -829,36 +821,6 @@ mod tests {
         assert_eq!(inspector.validate_result(&result, 10), Err("frame transaction expired"));
         inspector.error = Some("validation opcode is forbidden");
         assert_eq!(inspector.validate_result(&result, 10), Err("validation opcode is forbidden"));
-    }
-
-    #[test]
-    fn recovered_signers_track_code_permission_independently_of_digest() {
-        let sender = Address::repeat_byte(1);
-        let signer = Address::repeat_byte(2);
-        let hash = B256::repeat_byte(4);
-        let mut inspector = FrameValidationInspector::new(sender, policy());
-        <FrameValidationInspector as Inspector<BaseEvmTypes>>::ecrecover(
-            &mut inspector,
-            sender,
-            hash,
-            true,
-        );
-        <FrameValidationInspector as Inspector<BaseEvmTypes>>::ecrecover(
-            &mut inspector,
-            signer,
-            hash,
-            true,
-        );
-        <FrameValidationInspector as Inspector<BaseEvmTypes>>::ecrecover(
-            &mut inspector,
-            signer,
-            B256::ZERO,
-            true,
-        );
-        assert_eq!(
-            inspector.dependencies().signers,
-            vec![FrameSignerDependency { address: signer, permitted: true }]
-        );
     }
 
     #[test]

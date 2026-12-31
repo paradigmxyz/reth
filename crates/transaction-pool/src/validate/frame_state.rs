@@ -37,18 +37,6 @@ pub struct FrameValidation {
     pub expires_at: Option<u64>,
 }
 
-/// A recovered signer and its observed code class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct FrameSignerDependency {
-    /// Address whose raw code was read after a paid recovery.
-    pub address: Address,
-    /// Whether empty code or a delegation indicator permitted this recovery.
-    pub permitted: bool,
-}
-
-/// Bound the number of transactions that a single signer code change can invalidate.
-const MAX_PENDING_PER_SIGNER: usize = 64;
-
 /// State addresses and slots observed by the validation prefix.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FrameDependencies {
@@ -58,8 +46,6 @@ pub struct FrameDependencies {
     pub code: Vec<Address>,
     /// Storage slots whose values can affect validation.
     pub storage: Vec<(Address, U256)>,
-    /// Paid recovered-signer reads, retained even when their call reverts.
-    pub signers: Vec<FrameSignerDependency>,
 }
 
 /// State-independent inputs that can change public frame validation between heads.
@@ -85,7 +71,6 @@ pub struct FrameReservations {
     storage: HashMap<(Address, U256), B256Set, RandomState>,
     storage_address: AddressMap<B256Set>,
     expiry: BTreeMap<u64, B256Set>,
-    signers: AddressMap<B256Set>,
 }
 
 /// Aggregate exposure held against one payer.
@@ -164,14 +149,6 @@ impl FrameReservations {
             .frame_count
             .checked_sub(usize::from(old.as_ref().is_some_and(|f| f.payer == metadata.payer)))
             .ok_or("reservation accounting error")?;
-        for signer in &metadata.dependencies.signers {
-            if let Some(hashes) = self.signers.get(&signer.address) &&
-                hashes.len() >= MAX_PENDING_PER_SIGNER &&
-                !replaces.is_some_and(|old| hashes.contains(&old))
-            {
-                return Err("recovered signer dependency capacity exceeded");
-            }
-        }
         self.remove_inner(replaces);
         self.frames.insert(hash, metadata.clone());
         self.sender_nonce.insert((metadata.sender, metadata.sender_nonce), hash);
@@ -192,9 +169,6 @@ impl FrameReservations {
         }
         for a in metadata.dependencies.storage.iter().map(|(address, _)| *address) {
             self.storage_address.entry(a).or_default().insert(hash);
-        }
-        for signer in &metadata.dependencies.signers {
-            self.signers.entry(signer.address).or_default().insert(hash);
         }
         if let Some(t) = metadata.expires_at {
             self.expiry.entry(t).or_default().insert(hash);
@@ -231,7 +205,6 @@ impl FrameReservations {
             dependencies.storage.iter().map(|(address, _)| *address),
             &hash,
         );
-        unindex(&mut self.signers, dependencies.signers.iter().map(|signer| signer.address), &hash);
         if let Some(t) = m.expires_at &&
             let Some(v) = self.expiry.get_mut(&t)
         {
@@ -258,13 +231,6 @@ impl FrameReservations {
         state: Option<&evm2::block::BundleState>,
     ) -> B256Set {
         let mut out = B256Set::default();
-        for address in changed.accounts.iter().chain(&changed.code) {
-            if let Some(hashes) = self.signers.get(address) &&
-                state.is_none_or(|state| signer_permission_may_have_changed(state, address))
-            {
-                out.extend(hashes.iter().copied());
-            }
-        }
         for a in &changed.accounts {
             if let Some(v) = self.accounts.get(a) {
                 out.extend(v.iter().copied())
@@ -294,29 +260,6 @@ impl FrameReservations {
         }
         out
     }
-}
-
-/// EIP-8151 permits empty code and the original EIP-7702 delegation designator.
-fn signer_permission_may_have_changed(state: &evm2::block::BundleState, address: &Address) -> bool {
-    use alloy_eips::eip7702::constants::EIP7702_DELEGATION_DESIGNATOR;
-    use evm2::{constants::EIP7702_BYTECODE_LEN, evm::AccountInfo};
-    if !code_may_have_changed(state, address) {
-        return false
-    }
-    let Some(account) = state.account(address) else { return true };
-    let old = account.original_info.as_ref();
-    let new = account.info.as_ref();
-    let permitted = |info: Option<&AccountInfo>| {
-        let Some(info) = info.filter(|info| !info.is_empty_code_hash()) else { return Some(true) };
-        let code = info.code.as_ref().or_else(|| state.contracts.get(&info.code_hash))?;
-        let raw = code.original_byte_slice();
-        Some(
-            raw.is_empty() ||
-                (raw.len() == EIP7702_BYTECODE_LEN &&
-                    raw.starts_with(&EIP7702_DELEGATION_DESIGNATOR)),
-        )
-    };
-    !matches!((permitted(old), permitted(new)), (Some(old), Some(new)) if old == new)
 }
 
 // Returns false only if `state` shows the code hash of `address` unchanged.
@@ -361,7 +304,6 @@ mod tests {
             dependencies: FrameDependencies {
                 accounts: vec![Address::repeat_byte(9), Address::repeat_byte(9)],
                 code: vec![],
-                signers: vec![],
                 storage: vec![],
             },
             expires_at: None,
@@ -563,88 +505,6 @@ mod tests {
         assert!(reservations.frames.is_empty());
         assert!(reservations.code.is_empty());
         assert!(reservations.payer.is_empty());
-    }
-
-    #[test]
-    fn signer_limit_allows_replacement_and_releases_on_removal() {
-        let signer = Address::repeat_byte(0xf0);
-        let dependency = FrameSignerDependency { address: signer, permitted: true };
-        let mut reservations = FrameReservations::default();
-        for n in 1..=MAX_PENDING_PER_SIGNER as u8 {
-            let mut metadata = m(n, 0, n, 1);
-            metadata.dependencies.signers.push(dependency);
-            put(&mut reservations, n, metadata).unwrap();
-        }
-        let mut next = m(0x80, 0, 0x80, 1);
-        next.dependencies.signers.push(dependency);
-        assert_eq!(
-            put(&mut reservations, 0x80, next.clone()),
-            Err("recovered signer dependency capacity exceeded")
-        );
-        let mut replacement = m(1, 0, 1, 1);
-        replacement.dependencies.signers.push(dependency);
-        reservations
-            .replace(
-                B256::repeat_byte(0x81),
-                Arc::new(replacement),
-                Some(B256::repeat_byte(1)),
-                U256::ZERO,
-                B256::ZERO,
-            )
-            .unwrap();
-        let touched = FrameDependencies { code: vec![signer], ..Default::default() };
-        assert_eq!(reservations.affected(&touched, 0).len(), MAX_PENDING_PER_SIGNER);
-        reservations.remove(&B256::repeat_byte(0x81));
-        put(&mut reservations, 0x80, next).unwrap();
-        assert_eq!(reservations.affected(&touched, 0).len(), MAX_PENDING_PER_SIGNER);
-    }
-
-    #[test]
-    fn signer_revalidation_tracks_code_permission() {
-        use evm2::{
-            block::{
-                bundle_state::{AccountStatus, BundleAccount},
-                BundleState,
-            },
-            bytecode::Bytecode,
-            evm::AccountInfo,
-        };
-
-        let signer = Address::repeat_byte(0xf0);
-        let mut reservations = FrameReservations::default();
-        let mut metadata = m(1, 0, 1, 1);
-        metadata
-            .dependencies
-            .signers
-            .push(FrameSignerDependency { address: signer, permitted: true });
-        put(&mut reservations, 1, metadata).unwrap();
-        let changes = FrameDependencies { accounts: vec![signer], ..Default::default() };
-        let empty = AccountInfo::empty();
-        let funded = AccountInfo { balance: U256::from(1), nonce: 2, ..empty.clone() };
-        let delegated = empty.clone().with_code(Bytecode::new_eip7702(signer));
-        let contract = empty.clone().with_code(Bytecode::new_legacy(vec![0x00].into()));
-        let unknown = AccountInfo { code_hash: B256::repeat_byte(7), ..empty.clone() };
-
-        for (old, new, affected) in [
-            (Some(empty), Some(funded), false),
-            (None, Some(delegated.clone()), false),
-            (Some(delegated), Some(contract.clone()), true),
-            (Some(contract.clone()), None, true),
-            (Some(contract), Some(unknown), true),
-        ] {
-            let mut state = BundleState::default();
-            state.state.insert(
-                signer,
-                BundleAccount::new(old, new, Default::default(), AccountStatus::Changed),
-            );
-            assert_eq!(
-                reservations
-                    .affected_with_state(&changes, 0, Some(&state))
-                    .contains(&B256::repeat_byte(1)),
-                affected
-            );
-        }
-        assert!(reservations.affected(&changes, 0).contains(&B256::repeat_byte(1)));
     }
 
     #[test]
