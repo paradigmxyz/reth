@@ -1,38 +1,22 @@
 use crate::traits::PoolTransaction;
-use std::{cmp::Ordering, fmt::Debug, marker::PhantomData};
+use std::{fmt::Debug, marker::PhantomData};
 
 /// Priority of the transaction that can be missing.
 ///
 /// Transactions with missing priorities are ranked lower.
-#[derive(PartialEq, Eq, Clone, Debug)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Debug)]
 pub enum Priority<T: Ord + Clone> {
+    /// Missing priority due to ordering internals.
+    ///
+    /// Declared first so that it orders below every [`Priority::Value`].
+    None,
     /// The value of the priority of the transaction.
     Value(T),
-    /// Missing priority due to ordering internals.
-    None,
 }
 
 impl<T: Ord + Clone> From<Option<T>> for Priority<T> {
     fn from(value: Option<T>) -> Self {
         value.map_or(Self::None, Priority::Value)
-    }
-}
-
-impl<T: Ord + Clone> PartialOrd for Priority<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<T: Ord + Clone> Ord for Priority<T> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Value(a), Self::Value(b)) => a.cmp(b),
-            // Note: None should be smaller than Value.
-            (Self::Value(_), Self::None) => Ordering::Greater,
-            (Self::None, Self::Value(_)) => Ordering::Less,
-            (Self::None, Self::None) => Ordering::Equal,
-        }
     }
 }
 

@@ -292,7 +292,7 @@ impl EthApiError {
 
     /// Returns `true` if error is [`RpcInvalidTransactionError::GasTooLow`]
     pub const fn is_gas_too_low(&self) -> bool {
-        matches!(self, Self::InvalidTransaction(RpcInvalidTransactionError::GasTooLow))
+        matches!(self, Self::InvalidTransaction(RpcInvalidTransactionError::GasTooLow { .. }))
     }
 
     /// Returns the [`RpcInvalidTransactionError`] if this is a [`EthApiError::InvalidTransaction`]
@@ -724,8 +724,13 @@ pub enum RpcInvalidTransactionError {
     GasUintOverflow,
     /// Thrown if the transaction is specified to use less gas than required to start the
     /// invocation.
-    #[error("intrinsic gas too low")]
-    GasTooLow,
+    #[error("intrinsic gas too low: have {got}, want {required}")]
+    GasTooLow {
+        /// Gas the transaction requires, either its intrinsic gas or the EIP-7623 calldata floor.
+        required: u64,
+        /// Gas limit of the transaction.
+        got: u64,
+    },
     /// Thrown if the transaction gas exceeds the limit
     #[error("intrinsic gas too high")]
     GasTooHigh,
@@ -850,7 +855,7 @@ impl RpcInvalidTransactionError {
     pub const fn error_code(&self) -> i32 {
         match self {
             Self::InvalidChainId |
-            Self::GasTooLow |
+            Self::GasTooLow { .. } |
             Self::GasTooHigh |
             Self::GasRequiredExceedsAllowance { .. } |
             Self::NonceTooLow { .. } |
@@ -904,7 +909,11 @@ impl From<InvalidTransactionError> for RpcInvalidTransactionError {
             InvalidTransactionError::Eip7702Disabled |
             InvalidTransactionError::TxTypeNotSupported => Self::TxTypeNotSupported,
             InvalidTransactionError::GasUintOverflow => Self::GasUintOverflow,
-            InvalidTransactionError::GasTooLow => Self::GasTooLow,
+            // This variant doesn't carry the gas values.
+            err @ InvalidTransactionError::GasTooLow => Self::other(rpc_error_with_code(
+                EthRpcErrorCode::InvalidInput.code(),
+                err.to_string(),
+            )),
             InvalidTransactionError::GasTooHigh => Self::GasTooHigh,
             InvalidTransactionError::TipAboveFeeCap => Self::TipAboveFeeCap,
             InvalidTransactionError::FeeCapTooLow => Self::FeeCapTooLow,
@@ -924,9 +933,8 @@ impl From<HandlerError> for RpcInvalidTransactionError {
             HandlerError::InvalidChainId { .. } | HandlerError::MissingChainId => {
                 Self::InvalidChainId
             }
-            HandlerError::IntrinsicGasTooLow { .. } | HandlerError::GasLimitBelowFloor { .. } => {
-                Self::GasTooLow
-            }
+            HandlerError::IntrinsicGasTooLow { required, got } |
+            HandlerError::GasLimitBelowFloor { required, got } => Self::GasTooLow { required, got },
             HandlerError::InsufficientFunds { fee, balance } => {
                 Self::InsufficientFunds { cost: fee, balance }
             }
@@ -1126,8 +1134,8 @@ impl From<InvalidPoolTransactionError> for RpcPoolError {
             InvalidPoolTransactionError::ExceedsMaxInitCodeSize(_, _) => {
                 Self::ExceedsMaxInitCodeSize
             }
-            InvalidPoolTransactionError::IntrinsicGasTooLow => {
-                Self::Invalid(RpcInvalidTransactionError::GasTooLow)
+            InvalidPoolTransactionError::IntrinsicGasTooLow { required, got } => {
+                Self::Invalid(RpcInvalidTransactionError::GasTooLow { required, got })
             }
             InvalidPoolTransactionError::OversizedData { size, limit } => {
                 Self::OversizedData { size, limit }
@@ -1207,7 +1215,7 @@ mod tests {
                 required: 2,
                 got: 1
             }),
-            RpcInvalidTransactionError::GasTooLow
+            RpcInvalidTransactionError::GasTooLow { required: 2, got: 1 }
         ));
         assert!(matches!(
             RpcInvalidTransactionError::from(HandlerError::IntrinsicGasGreaterThanCap {
@@ -1216,6 +1224,17 @@ mod tests {
             }),
             RpcInvalidTransactionError::GasTooHigh
         ));
+    }
+
+    #[test]
+    fn pool_gas_too_low_error_reports_gas_values() {
+        let err = PoolError::new(
+            B256::ZERO,
+            InvalidPoolTransactionError::IntrinsicGasTooLow { required: 25_000, got: 24_000 },
+        );
+        let err = jsonrpsee_types::ErrorObject::from(EthApiError::from(err));
+        assert_eq!(err.code(), EthRpcErrorCode::InvalidInput.code());
+        assert_eq!(err.message(), "intrinsic gas too low: have 24000, want 25000");
     }
 
     #[test]

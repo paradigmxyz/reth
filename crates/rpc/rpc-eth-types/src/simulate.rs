@@ -105,8 +105,13 @@ pub enum EthSimulateError {
     #[error("max fee per gas less than block base fee")]
     BaseFeePerGasTooLow,
     /// Not enough gas provided to pay for intrinsic gas.
-    #[error("intrinsic gas too low")]
-    IntrinsicGasTooLow,
+    #[error("intrinsic gas too low: have {got}, want {required}")]
+    IntrinsicGasTooLow {
+        /// Gas the transaction requires, either its intrinsic gas or the EIP-7623 calldata floor.
+        required: u64,
+        /// Gas limit of the transaction.
+        got: u64,
+    },
     /// Insufficient funds to pay for gas fees and value.
     #[error("insufficient funds for gas * price + value: have {balance} want {cost}")]
     InsufficientFunds {
@@ -137,7 +142,7 @@ impl EthSimulateError {
             Self::NonceTooHigh => -38011,
             Self::NonceMaxValue => INTERNAL_ERROR_CODE,
             Self::BaseFeePerGasTooLow => -38012,
-            Self::IntrinsicGasTooLow => -38013,
+            Self::IntrinsicGasTooLow { .. } => -38013,
             Self::InsufficientFunds { .. } => -38014,
             Self::BlockGasLimitExceeded => -38015,
             Self::BlockNumberInvalid { .. } => -38020,
@@ -785,6 +790,27 @@ impl SimulatedState {
         let (root, updates) = provider.state_root_from_nodes_with_updates(input)?;
         Arc::make_mut(&mut self.trie_input.nodes).extend_ref_and_sort(&updates.clone_into_sorted());
         Ok((root, updates))
+    }
+
+    /// Adds the changes of each transaction in order and returns the state root after each one.
+    ///
+    /// Each root revisits only the paths changed since the previous root.
+    pub fn intermediate_roots(
+        &mut self,
+        provider: &(impl StateRootProvider + HashedPostStateProvider),
+        transaction_states: &[BundleState],
+    ) -> Result<Vec<B256>, EthApiError> {
+        transaction_states
+            .iter()
+            .map(|changes| {
+                if is_cancelled() {
+                    return Err(EthApiError::InternalEthError)
+                }
+                self.extend(provider, changes)?;
+                let (root, _) = self.state_root_with_updates(provider)?;
+                Ok(root)
+            })
+            .collect()
     }
 }
 

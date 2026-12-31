@@ -1,7 +1,6 @@
-use super::extract::static_file_relative_path;
+use super::{extract::static_file_relative_path, source::metadata_client};
 use blake3::Hasher;
 use eyre::{Result, WrapErr};
-use reqwest::Client;
 use reth_concurrency::sync::rayon::prelude::*;
 use reth_db::static_file::{iter_static_files, StaticFileEntry};
 use reth_static_file_types::{SegmentRangeInclusive, StaticFileSegment};
@@ -740,7 +739,7 @@ impl SingleArchive {
 
 /// Fetches a snapshot manifest from a URL, rejecting zero blocks per archive.
 pub async fn fetch_manifest(manifest_url: &str) -> Result<SnapshotManifest> {
-    let client = Client::new();
+    let client = metadata_client()?;
     let manifest: SnapshotManifest =
         client.get(manifest_url).send().await?.error_for_status()?.json().await?;
     manifest.validate_blocks_per_file()?;
