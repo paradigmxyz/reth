@@ -61,8 +61,8 @@ pub trait EthFees:
 
     /// Reports the fee history, for the given amount of blocks, up until the given newest block.
     ///
-    /// If `reward_percentiles` are provided the [`FeeHistory`] will include the _approximated_
-    /// rewards for the requested range.
+    /// If `reward_percentiles` are provided the [`FeeHistory`] will include the rewards for the
+    /// requested range.
     fn fee_history(
         &self,
         mut block_count: u64,
@@ -157,8 +157,19 @@ pub trait EthFees:
                 Vec::new()
             };
 
+            // The cache only holds rewards at multiples of `1 / resolution`, so any other
+            // percentile is computed from the blocks and receipts below.
+            let resolution = self.fee_history_cache().resolution() as f64;
+            let off_grid = reward_percentiles.as_ref().is_some_and(|percentiles| {
+                percentiles.iter().any(|p| (p * resolution).fract() != 0.0)
+            });
+
             // Check if the requested range is within the cache bounds
-            let fee_entries = self.fee_history_cache().get_history(start_block, end_block).await;
+            let fee_entries = if off_grid {
+                None
+            } else {
+                self.fee_history_cache().get_history(start_block, end_block).await
+            };
 
             if let Some(fee_entries) = fee_entries {
                 if fee_entries.len() != block_count as usize {
