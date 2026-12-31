@@ -375,12 +375,14 @@ pub enum TransactionListenerKind {
     ///
     /// See also [`ValidPoolTransaction`]
     PropagateOnly,
+    /// Propagatable transactions identified by their user-facing RPC hash.
+    Rpc,
 }
 
 impl TransactionListenerKind {
     /// Returns true if we're only interested in transactions that are allowed to be propagated.
     #[inline]
     pub const fn is_propagate_only(&self) -> bool {
-        matches!(self, Self::PropagateOnly)
+        matches!(self, Self::PropagateOnly | Self::Rpc)
     }
 }

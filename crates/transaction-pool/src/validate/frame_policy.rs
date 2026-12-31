@@ -2,7 +2,7 @@
 
 use super::constants::MAX_VERIFY_GAS;
 use alloy_consensus::TxEip8141;
-use alloy_eips::eip8141::{Frame, FrameMode, MAX_VERIFY_STATE_GAS};
+use alloy_eips::eip8141::{is_protocol_verifier, Frame, FrameMode, MAX_VERIFY_STATE_GAS};
 use alloy_primitives::Address;
 
 /// The structurally recognized public-mempool validation prefix.
@@ -10,8 +10,6 @@ use alloy_primitives::Address;
 pub struct FrameValidationPolicy {
     /// Exclusive end of the validation prefix in `tx.frames`.
     pub prefix_end: usize,
-    /// Index of the optional deploy frame.
-    pub deploy_index: Option<usize>,
     /// Index of the optional canonical expiry frame.
     pub expiry_index: Option<usize>,
     /// Sum of execution gas limits in the prefix.
@@ -21,7 +19,7 @@ pub struct FrameValidationPolicy {
 }
 
 impl FrameValidationPolicy {
-    /// Recognizes one of the four public validation-prefix shapes.
+    /// Recognizes a sender-paid prefix with optional proofs and expiry.
     ///
     /// This is deliberately structural: approval success and receipt semantics are checked by
     /// execution later, and are not inferred from frame flags here.
@@ -37,6 +35,12 @@ impl FrameValidationPolicy {
         let max_verify_gas = max_verify_gas.min(MAX_VERIFY_GAS);
         let mut start = alloy_eips::eip8141::validate_proof_prefix(&tx.frames)
             .map_err(|_| "invalid proof frame prefix")?;
+        if !tx.frames[..start]
+            .iter()
+            .all(|frame| frame.target_address().is_some_and(is_protocol_verifier))
+        {
+            return Err("proof frame must target a protocol verifier");
+        }
         let expiry_index = if tx.frames.get(start).is_some_and(Frame::is_expiry_verifier) {
             let frame = &tx.frames[start];
             if !frame.has_valid_expiry_verifier_fields() {
@@ -49,24 +53,11 @@ impl FrameValidationPolicy {
             None
         };
 
-        let rest = &tx.frames[start..];
-        let (prefix_len, deploy_index) = match rest {
-            [self_verify, ..] if is_sender_verify(self_verify, tx.sender, 3) => (1, None),
-            [deploy, self_verify, ..]
-                if is_deploy(deploy) && is_sender_verify(self_verify, tx.sender, 3) =>
-            {
-                (2, Some(start))
-            }
-            [only, pay, ..] if is_sender_verify(only, tx.sender, 2) && is_pay(pay) => (2, None),
-            [deploy, only, pay, ..]
-                if is_deploy(deploy) && is_sender_verify(only, tx.sender, 2) && is_pay(pay) =>
-            {
-                (3, Some(start))
-            }
-            _ => return Err("unrecognized validation prefix"),
-        };
+        if !tx.frames.get(start).is_some_and(|frame| is_sender_verify(frame, tx.sender)) {
+            return Err("unrecognized validation prefix");
+        }
 
-        let prefix_end = start + prefix_len;
+        let prefix_end = start + 1;
         if tx.frames[prefix_end..].iter().any(|frame| frame.mode == FrameMode::Verify) {
             return Err("verify frame after validation prefix");
         }
@@ -87,28 +78,23 @@ impl FrameValidationPolicy {
             return Err("state gas budget exceeded");
         }
 
-        Ok(Self { prefix_end, deploy_index, expiry_index, declared_execution_gas, state_gas })
+        Ok(Self { prefix_end, expiry_index, declared_execution_gas, state_gas })
     }
 }
 
-fn is_deploy(frame: &Frame) -> bool {
-    frame.mode == FrameMode::Default && frame.flags == 0
-}
-
-fn is_sender_verify(frame: &Frame, sender: Address, flags: u8) -> bool {
+fn is_sender_verify(frame: &Frame, sender: Address) -> bool {
     frame.mode == FrameMode::Verify &&
-        frame.flags == flags &&
+        frame.flags == 3 &&
         frame.target_address().is_none_or(|target| target == sender)
-}
-
-fn is_pay(frame: &Frame) -> bool {
-    frame.mode == FrameMode::Verify && frame.flags == 1
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_eips::eip8141::{FrameAddress, FrameLimits, EXPIRY_DATA_LENGTH, EXPIRY_VERIFIER};
+    use alloy_eips::eip8141::{
+        FrameAddress, FrameLimits, EXPIRY_DATA_LENGTH, EXPIRY_VERIFIER, LEANSPHINCS_VERIFIER,
+        SECP256K1_VERIFIER,
+    };
     use alloy_primitives::{Bytes, U256};
 
     fn frame(mode: FrameMode, flags: u8, target: FrameAddress) -> Frame {
@@ -138,23 +124,23 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_all_four_shapes() {
+    fn admits_only_sender_paid_verification_without_deployment() {
         let s = sender();
         let cases = [
-            (vec![frame(FrameMode::Verify, 3, s)], 1),
+            (vec![frame(FrameMode::Verify, 3, s)], Ok(1)),
             (
                 vec![
                     frame(FrameMode::Default, 0, FrameAddress::default()),
                     frame(FrameMode::Verify, 3, s),
                 ],
-                2,
+                Err("unrecognized validation prefix"),
             ),
             (
                 vec![
                     frame(FrameMode::Verify, 2, s),
                     frame(FrameMode::Verify, 1, FrameAddress::default()),
                 ],
-                2,
+                Err("unrecognized validation prefix"),
             ),
             (
                 vec![
@@ -162,11 +148,37 @@ mod tests {
                     frame(FrameMode::Verify, 2, s),
                     frame(FrameMode::Verify, 1, FrameAddress::default()),
                 ],
-                3,
+                Err("unrecognized validation prefix"),
             ),
         ];
         for (frames, expected) in cases {
-            assert_eq!(FrameValidationPolicy::new(&tx(frames)).unwrap().prefix_end, expected);
+            assert_eq!(FrameValidationPolicy::new(&tx(frames)).map(|p| p.prefix_end), expected);
+        }
+    }
+
+    #[test]
+    fn proof_frames_must_target_protocol_verifiers() {
+        let contract = Address::repeat_byte(0x22);
+        let not_protocol = Err("proof frame must target a protocol verifier");
+        for (targets, expected) in [
+            (vec![SECP256K1_VERIFIER], Ok(2)),
+            (vec![LEANSPHINCS_VERIFIER], Ok(2)),
+            (vec![SECP256K1_VERIFIER, LEANSPHINCS_VERIFIER], Ok(3)),
+            (vec![contract], not_protocol),
+            (vec![SECP256K1_VERIFIER, contract], not_protocol),
+        ] {
+            let mut frames = targets
+                .into_iter()
+                .map(|target| {
+                    let mut proof = frame(FrameMode::Proof, 0, target.into());
+                    proof.limits.state = 0;
+                    proof.data = Bytes::from([&[32, 32][..], &[1; 64]].concat());
+                    proof
+                })
+                .collect::<Vec<_>>();
+            frames.push(frame(FrameMode::Verify, 3, sender()));
+            let t = tx(frames);
+            assert_eq!(FrameValidationPolicy::new(&t).map(|p| p.prefix_end), expected);
         }
     }
 

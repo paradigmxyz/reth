@@ -1348,12 +1348,19 @@ where
         for entry in entries {
             let rlp = Bytes::from(alloy_rlp::encode(entry.block.sealed_block()));
             let hash = entry.block.hash();
+            let excess_blob_gas = entry.block.header().excess_blob_gas();
 
             let block = entry
                 .block
                 .clone_into_rpc_block(
                     BlockTransactionsKind::Full,
-                    |tx, tx_info| self.eth_api().converter().fill(tx, tx_info),
+                    |tx, tx_info| {
+                        self.eth_api().converter().fill_with_excess_blob_gas(
+                            tx,
+                            tx_info,
+                            excess_blob_gas,
+                        )
+                    },
                     |header, block_size| {
                         self.eth_api().converter().convert_header(header, Some(block_size))
                     },

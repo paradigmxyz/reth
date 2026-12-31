@@ -349,7 +349,7 @@ where
 
             let blob_sidecar_result = 'sidecar: {
                 let Some(sidecar) =
-                    pool.get_blob(*tx.hash()).map_err(PayloadBuilderError::other)?
+                    pool.get_blob(*pool_tx.hash()).map_err(PayloadBuilderError::other)?
                 else {
                     break 'sidecar Err(Eip4844PoolTransactionError::MissingEip4844BlobSidecar)
                 };

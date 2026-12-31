@@ -3,7 +3,7 @@
 use crate::{EthMessage, EthVersion, NetworkPrimitives};
 use alloc::{sync::Arc, vec::Vec};
 use alloy_consensus::transaction::TxHashRef;
-use alloy_eips::eip2718::Typed2718;
+use alloy_eips::eip2718::{Encodable2718, Typed2718};
 use alloy_primitives::{bytes::BufMut, Bytes, TxHash, B128, B256, U128};
 use alloy_rlp::{
     decode_append, Decodable, Encodable, Header, RlpDecodable, RlpDecodableWrapper, RlpEncodable,
@@ -274,6 +274,15 @@ impl<T: ?Sized> Clone for LazyEncoded<T> {
 }
 
 impl LazyEncoded<dyn BroadcastPoolTransaction> {
+    /// Broadcast a signed transaction using the witness-inclusive hash for frames.
+    pub fn from_signed<T: SignedTransaction>(tx: T) -> Self {
+        if let Some(frame) = tx.frame_transaction() {
+            Self::new(BroadcastFrame { hash: frame.trie_hash(), tx })
+        } else {
+            Self::new(tx)
+        }
+    }
+
     /// Wraps a transaction-like value and lazily caches its encoded bytes.
     pub fn new<T>(value: T) -> Self
     where
@@ -282,6 +291,38 @@ impl LazyEncoded<dyn BroadcastPoolTransaction> {
         let value: Arc<dyn BroadcastPoolTransaction> = Arc::new(value);
         Self { value, encoded: Arc::new(OnceLock::new()) }
     }
+}
+
+/// A directly broadcast frame has no pool entry to cache its network hash.
+struct BroadcastFrame<T> {
+    hash: TxHash,
+    tx: T,
+}
+
+impl<T> TxHashRef for BroadcastFrame<T> {
+    fn tx_hash(&self) -> &TxHash {
+        &self.hash
+    }
+}
+
+impl<T: Typed2718> Typed2718 for BroadcastFrame<T> {
+    fn ty(&self) -> u8 {
+        self.tx.ty()
+    }
+}
+
+impl<T: Encodable> Encodable for BroadcastFrame<T> {
+    fn encode(&self, out: &mut dyn BufMut) {
+        self.tx.encode(out)
+    }
+
+    fn length(&self) -> usize {
+        self.tx.length()
+    }
+}
+
+fn network_hash<T: SignedTransaction>(tx: &T) -> TxHash {
+    tx.frame_transaction().map_or_else(|| *tx.tx_hash(), Encodable2718::trie_hash)
 }
 
 impl<T: Encodable + ?Sized> Encodable for LazyEncoded<T> {
@@ -683,7 +724,7 @@ impl NewPooledTransactionHashes68 {
 
     /// Appends a transaction
     pub fn push<T: SignedTransaction>(&mut self, tx: &T) {
-        self.hashes.push(*tx.tx_hash());
+        self.hashes.push(network_hash(tx));
         self.sizes.push(tx.encode_2718_len());
         self.types.push(tx.ty());
     }
@@ -877,7 +918,7 @@ impl NewPooledTransactionHashes72 {
 
     /// Appends a transaction
     pub fn push<T: SignedTransaction>(&mut self, tx: &T) {
-        self.hashes.push(*tx.tx_hash());
+        self.hashes.push(network_hash(tx));
         self.sizes.push(tx.encode_2718_len());
         self.types.push(tx.ty());
         if !tx.is_broadcastable_in_full() {
@@ -1043,7 +1084,7 @@ impl<T: SignedTransaction> HandleMempoolData for Vec<T> {
     }
 
     fn retain_by_hash(&mut self, mut f: impl FnMut(&TxHash) -> bool) {
-        self.retain(|tx| f(tx.tx_hash()))
+        self.retain(|tx| f(&network_hash(tx)))
     }
 }
 

@@ -79,7 +79,9 @@ mod tests {
 
         assert!(pooled.as_eip8141().unwrap().sidecar().is_none());
         assert_eq!(pooled.as_eip8141().unwrap().tx(), &tx);
-        assert_eq!(pooled.tx_hash(), consensus.tx_hash());
+        assert_eq!(*consensus.tx_hash(), tx.signature_hash());
+        assert_eq!(*pooled.tx_hash(), consensus.trie_hash());
+        assert_ne!(pooled.tx_hash(), consensus.tx_hash());
     }
 
     #[test]
@@ -98,12 +100,14 @@ mod tests {
             vec![Bytes48::default()],
             vec![Bytes48::default(); CELLS_PER_EXT_BLOB],
         );
+        let network_hash = tx.trie_hash();
         let pooled: PooledTransactionVariant = TxEip8141WithSidecar::new(tx, sidecar).into();
 
         let encoded = pooled.encoded_2718();
         let decoded = PooledTransactionVariant::decode_2718(&mut encoded.as_ref()).unwrap();
 
         assert_eq!(decoded, pooled);
+        assert_eq!(*decoded.tx_hash(), network_hash);
         assert!(decoded.as_eip8141().unwrap().sidecar().is_some());
     }
 }

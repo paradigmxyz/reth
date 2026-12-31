@@ -79,9 +79,10 @@ pub trait EthBlocks: LoadBlock<RpcConvert: RpcConvert<Primitives = Self::Primiti
         block: &RecoveredBlock<ProviderBlock<Self::Provider>>,
         full: bool,
     ) -> Result<RpcBlock<Self::NetworkTypes>, Self::Error> {
+        let excess_blob_gas = block.header().excess_blob_gas();
         Ok(block.clone_into_rpc_block(
             full.into(),
-            |tx, tx_info| self.converter().fill(tx, tx_info),
+            |tx, tx_info| self.converter().fill_with_excess_blob_gas(tx, tx_info, excess_blob_gas),
             |header, block_size| self.converter().convert_header(header, Some(block_size)),
         )?)
     }

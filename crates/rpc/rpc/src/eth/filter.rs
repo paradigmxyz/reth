@@ -504,7 +504,9 @@ where
                             self.inner.pending_transaction_hashes.subscribe(
                                 &self.inner.task_spawner,
                                 || {
-                                    let listener = self.pool().pending_transactions_listener();
+                                    let listener = self.pool().pending_transactions_listener_for(
+                                        reth_transaction_pool::TransactionListenerKind::Rpc,
+                                    );
                                     let capacity = listener.max_capacity();
                                     (ReceiverStream::new(listener), capacity)
                                 },

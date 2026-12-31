@@ -717,7 +717,7 @@ where
     }
 
     fn get(&self, tx_hash: &TxHash) -> Option<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        self.inner().get(tx_hash)
+        self.inner().get_pool_data().get_by_id_or_hash(tx_hash)
     }
 
     fn get_all(&self, txs: Vec<TxHash>) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
