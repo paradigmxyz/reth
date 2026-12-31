@@ -489,6 +489,7 @@ mod tests {
             PEER_A,
             PooledTransactions(txs[..2].to_vec()),
             crate::transactions::TransactionSource::Response {
+                current_session: true,
                 version: EthVersion::Eth68,
                 client_version: Arc::from(""),
             },

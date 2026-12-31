@@ -8,7 +8,7 @@
 //! Every tracked hash is in exactly one of two states:
 //!
 //! - _pending_: waiting for one of the peers that announced it, its _candidates_, to become idle
-//! - _fetching_: part of exactly one inflight request
+//! - _fetching_: part of one request, including validation of a returned full sidecar
 //!
 //! A hash remembers the peers that announced it as candidates. Each peer keeps a FIFO queue of
 //! hashes to request, and the first peers to announce a hash get it queued right away. Later
@@ -20,7 +20,7 @@
 //! total number of pending hashes. FIFO refers to the fetcher's input order; callers may
 //! reorder or deduplicate hashes within a wire announcement.
 //!
-//! When a request resolves, delivered hashes are dropped from tracking. Undelivered hashes go back
+//! Delivered hashes are dropped after any full sidecar is checked. Undelivered hashes go back
 //! to pending and are queued for their remaining candidates, most recent announcers first, or are
 //! dropped if none remain. The responding peer is dropped as a candidate for every undelivered
 //! hash that precedes the last delivered hash of the request, treating it as skipped, and for
@@ -63,7 +63,10 @@ use super::{
     PeerMetadata,
 };
 use crate::metrics::TransactionFetcherMetrics;
-use alloy_consensus::transaction::PooledTransaction;
+use alloy_consensus::{
+    transaction::{PooledTransaction, TxHashRef},
+    Transaction,
+};
 use alloy_eips::eip7594::MAX_BLOBS_PER_TX_FUSAKA;
 use alloy_primitives::{
     map::{B256Map, B256Set, Entry, FbBuildHasher, HashMap},
@@ -172,7 +175,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         self.hashes.len().saturating_sub(self.num_fetching)
     }
 
-    /// Returns the number of hashes that are part of an inflight request.
+    /// Returns the number of hashes being fetched or awaiting full sidecar validation.
     pub const fn num_fetching_hashes(&self) -> usize {
         self.num_fetching
     }
@@ -452,6 +455,18 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
     pub fn on_transactions_received<'a>(&mut self, hashes: impl IntoIterator<Item = &'a TxHash>) {
         for hash in hashes {
             self.remove_hash(hash);
+        }
+    }
+
+    /// Settle a full sidecar delivery using the original candidates and attempt count.
+    pub(super) fn on_sidecar_result(&mut self, hash: TxHash, retry: bool) {
+        let Some(entry) = self.hashes.get(&hash).filter(|entry| entry.awaiting_sidecar) else {
+            return
+        };
+        if retry && let Some((key, request_id)) = entry.fetching_by {
+            self.on_delivery(key, request_id, &[hash], &B256Set::default(), false, false);
+        } else {
+            self.remove_hash(&hash);
         }
     }
 
@@ -828,6 +843,25 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             (transactions, check)
         });
 
+        let mut sidecars = Vec::new();
+        // A matching payload hash does not authenticate its sidecar. Keep the original
+        // request assigned until the pool checks it. Eth/72 verifies cells separately.
+        if !version.is_eth72_or_newer() &&
+            let Ok((transactions, check)) = &outcome &&
+            !check.mismatched &&
+            check.blobs > 0
+        {
+            for tx in &transactions.0 {
+                if tx.blob_count().unwrap_or_default() > 0 &&
+                    let Some(entry) = self.hashes.get_mut(tx.tx_hash()) &&
+                    entry.fetching_by == Some((key, request_id))
+                {
+                    entry.awaiting_sidecar = true;
+                    sidecars.push(*tx.tx_hash());
+                }
+            }
+        }
+
         let timed_out = matches!(&outcome, Err(RequestError::Timeout));
         let blob_capped =
             matches!(&outcome, Ok((_, check)) if check.blobs >= MAX_SIDECAR_BLOBS_SERVE);
@@ -855,7 +889,9 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                         version,
                         client_version,
                         transactions,
+                        sidecars,
                         report_peer: unsolicited > 0,
+                        current_session: self.peer_keys.get(&peer_id) == Some(&key),
                     }
                 } else if unsolicited > 0 {
                     // the peer only sent transactions we didn't ask for
@@ -917,8 +953,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         FetchEvent::AnnouncementMismatch { peer_id }
     }
 
-    /// Settles the requested hashes of a resolved request: delivered hashes are dropped and
-    /// undelivered hashes are rescheduled for their remaining candidates.
+    /// Keep unchecked sidecars assigned, drop completed hashes and reschedule failures.
     fn on_delivery(
         &mut self,
         key: PeerKey,
@@ -948,17 +983,18 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
 
         // iterate in reverse so that queueing at the front of a queue preserves the request order
         for (idx, hash) in requested.iter().enumerate().rev() {
-            if delivered.contains(hash) {
-                self.remove_hash(hash);
-                continue
-            }
-
-            // the hash was received elsewhere in the meantime, or was even announced and assigned
-            // to another peer again
+            // A newer request for the same hash has its own candidates.
             let Some(entry) = self.hashes.get_mut(hash) else { continue };
             if entry.fetching_by != Some((key, request_id)) {
                 continue
             }
+            if delivered.contains(hash) {
+                if !entry.awaiting_sidecar {
+                    self.remove_hash(hash);
+                }
+                continue
+            }
+            entry.awaiting_sidecar = false;
             entry.fetching_by = None;
             self.num_fetching -= 1;
 
@@ -1081,9 +1117,10 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             assert!(ordered.contains(hash), "{hash} is missing from the eviction order");
             if let Some((peer, request_id)) = entry.fetching_by {
                 assert!(
-                    self.inflight.iter().any(|request| request.peer == peer &&
-                        request.request_id == request_id &&
-                        request.hashes.contains(hash)),
+                    entry.awaiting_sidecar ||
+                        self.inflight.iter().any(|request| request.peer == peer &&
+                            request.request_id == request_id &&
+                            request.hashes.contains(hash)),
                     "fetching hash has no matching request"
                 );
             }
@@ -1243,6 +1280,10 @@ pub enum FetchEvent<T = PooledTransaction> {
     TransactionsFetched {
         /// The ID of the peer from which transactions were fetched.
         peer_id: PeerId,
+        /// Full sidecars whose requests remain open until pool validation.
+        sidecars: Vec<TxHash>,
+        /// Whether the original session is still tracked when the response is processed.
+        current_session: bool,
         /// The negotiated protocol of the session that served the response.
         version: EthVersion,
         /// The client version of the session that served the response.
@@ -1319,6 +1360,8 @@ struct TxEntry {
     generation: u64,
     /// The peer and request currently fetching the transaction, if any.
     fetching_by: Option<(PeerKey, u64)>,
+    /// The response arrived but the pool has not checked its full sidecar yet.
+    awaiting_sidecar: bool,
     /// Sent requests for this entry, bounded independently of candidate replacement.
     attempts: usize,
     /// Peers dropped as candidates after failing to deliver the hash, whose announcements of it
@@ -1331,7 +1374,14 @@ impl TxEntry {
     fn new(peer: PeerKey, metadata: Option<TransactionMetadata>, generation: u64) -> Self {
         let mut candidates = SmallVec::new();
         candidates.push(Candidate::queued(peer, metadata));
-        Self { candidates, generation, fetching_by: None, attempts: 0, failed: SmallVec::new() }
+        Self {
+            candidates,
+            generation,
+            fetching_by: None,
+            awaiting_sidecar: false,
+            attempts: 0,
+            failed: SmallVec::new(),
+        }
     }
 
     fn has_candidate(&self, key: PeerKey) -> bool {

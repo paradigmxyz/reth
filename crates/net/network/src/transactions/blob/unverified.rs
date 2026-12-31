@@ -253,7 +253,9 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
 }
 
 // Returns whether a check failed because of the data checked, not of the KZG library itself.
-fn is_peer_fault(result: Result<(), BlobTransactionValidationError>) -> bool {
+pub(in crate::transactions) fn is_peer_fault(
+    result: Result<(), BlobTransactionValidationError>,
+) -> bool {
     !matches!(
         result,
         Ok(()) |

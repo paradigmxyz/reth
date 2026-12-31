@@ -305,8 +305,13 @@ pub use crate::{
         ValidPoolTransaction,
     },
 };
-use crate::{identifier::TransactionId, pool::PoolInner};
+use crate::{
+    error::{PoolError, PoolErrorKind},
+    identifier::TransactionId,
+    pool::PoolInner,
+};
 use alloy_eips::{
+    eip2718::Typed2718,
     eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{
         BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
@@ -385,13 +390,56 @@ where
         self.inner().validator()
     }
 
-    /// Validates the given transaction
+    /// The signing ID commits to the chain, prefix and proof lengths. Only proof bytes
+    /// can differ from a validated incumbent. Leave malformed input to the validator.
+    fn known_frame(&self, tx: &V::Transaction) -> bool
+    where
+        V::Transaction: EthPoolTransaction,
+    {
+        if !tx.is_eip8141() {
+            return false
+        }
+        let id = tx.rpc_hash();
+        let known = self.pool.get_pool_data().has_validated_frame(id);
+        known && tx.validate_eip8141_structure().is_ok()
+    }
+
+    /// Keep the original positions for the batch result. No allocation for new transactions.
+    fn remove_known_frames<I>(
+        &self,
+        batch: &mut Vec<I>,
+        transaction: impl Fn(&I) -> &V::Transaction,
+    ) -> Vec<(usize, TxHash)>
+    where
+        V::Transaction: EthPoolTransaction,
+    {
+        let mut duplicates = Vec::new();
+        let mut index = 0;
+        batch.retain(|item| {
+            let tx = transaction(item);
+            let known = self.known_frame(tx);
+            if known {
+                duplicates.push((index, *tx.hash()));
+            }
+            index += 1;
+            !known
+        });
+        duplicates
+    }
+
+    /// Validates the given transaction.
     async fn validate(
         &self,
         origin: TransactionOrigin,
         transaction: V::Transaction,
-    ) -> TransactionValidationOutcome<V::Transaction> {
-        self.pool.validator().validate_transaction(origin, transaction).await
+    ) -> PoolResult<TransactionValidationOutcome<V::Transaction>>
+    where
+        V::Transaction: EthPoolTransaction,
+    {
+        if self.known_frame(&transaction) {
+            return Err(PoolError::new(*transaction.hash(), PoolErrorKind::AlreadyImported))
+        }
+        Ok(self.pool.validator().validate_transaction(origin, transaction).await)
     }
 
     /// Number of transactions in the entire pool
@@ -470,6 +518,24 @@ where
     }
 }
 
+/// Restore input order without allocating a second results buffer for ordinary batches.
+fn with_frame_duplicates(
+    results: Vec<PoolResult<AddedTransactionOutcome>>,
+    duplicates: Vec<(usize, TxHash)>,
+) -> Vec<PoolResult<AddedTransactionOutcome>> {
+    if duplicates.is_empty() {
+        return results
+    }
+    let mut ordered = Vec::with_capacity(results.len() + duplicates.len());
+    let mut results = results.into_iter();
+    for (index, hash) in duplicates {
+        ordered.extend(results.by_ref().take(index - ordered.len()));
+        ordered.push(Err(PoolError::new(hash, PoolErrorKind::AlreadyImported)));
+    }
+    ordered.extend(results);
+    ordered
+}
+
 /// implements the `TransactionPool` interface for various transaction pool API consumers.
 impl<V, T, S> TransactionPool for Pool<V, T, S>
 where
@@ -493,7 +559,7 @@ where
         origin: TransactionOrigin,
         transaction: Self::Transaction,
     ) -> PoolResult<TransactionEvents> {
-        let tx = self.validate(origin, transaction).await;
+        let tx = self.validate(origin, transaction).await?;
         self.pool.add_transaction_and_subscribe(origin, tx)
     }
 
@@ -502,7 +568,7 @@ where
         origin: TransactionOrigin,
         transaction: Self::Transaction,
     ) -> PoolResult<AddedTransactionOutcome> {
-        let tx = self.validate(origin, transaction).await;
+        let tx = self.validate(origin, transaction).await?;
         let mut results = self.pool.add_transactions(origin, std::iter::once(tx));
         results.pop().expect("result length is the same as the input")
     }
@@ -510,26 +576,31 @@ where
     async fn add_transactions(
         &self,
         origin: TransactionOrigin,
-        transactions: Vec<Self::Transaction>,
+        mut transactions: Vec<Self::Transaction>,
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
+        let duplicates = self.remove_known_frames(&mut transactions, |tx| tx);
         if transactions.is_empty() {
-            return Vec::new()
+            return with_frame_duplicates(Vec::new(), duplicates)
         }
         let validated =
             self.pool.validator().validate_transactions_with_origin(origin, transactions).await;
-        self.pool.add_transactions(origin, validated)
+        with_frame_duplicates(self.pool.add_transactions(origin, validated), duplicates)
     }
 
     async fn add_transactions_with_origins(
         &self,
-        transactions: Vec<(TransactionOrigin, Self::Transaction)>,
+        mut transactions: Vec<(TransactionOrigin, Self::Transaction)>,
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
+        let duplicates = self.remove_known_frames(&mut transactions, |(_, tx)| tx);
         if transactions.is_empty() {
-            return Vec::new()
+            return with_frame_duplicates(Vec::new(), duplicates)
         }
         let origins: Vec<_> = transactions.iter().map(|(origin, _)| *origin).collect();
         let validated = self.pool.validator().validate_transactions(transactions).await;
-        self.pool.add_transactions_with_origins(origins.into_iter().zip(validated))
+        with_frame_duplicates(
+            self.pool.add_transactions_with_origins(origins.into_iter().zip(validated)),
+            duplicates,
+        )
     }
 
     fn transaction_event_listener(&self, tx_hash: TxHash) -> Option<TransactionEvents> {

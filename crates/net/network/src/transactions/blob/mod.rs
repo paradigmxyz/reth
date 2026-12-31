@@ -9,3 +9,4 @@ mod unverified;
 
 pub(crate) use custody::{fetch_missing_columns, MAX_CUSTODY_PROVIDERS};
 pub(crate) use fetcher::BlobFetcher;
+pub(super) use unverified::is_peer_fault;

@@ -1135,7 +1135,10 @@ impl From<InvalidPoolTransactionError> for RpcPoolError {
     fn from(err: InvalidPoolTransactionError) -> Self {
         match err {
             InvalidPoolTransactionError::Consensus(err) => Self::Invalid(err.into()),
-            InvalidPoolTransactionError::ExceedsGasLimit(_, _) => Self::ExceedsGasLimit,
+            InvalidPoolTransactionError::ExceedsGasLimit(_, _) |
+            InvalidPoolTransactionError::Eip8141(
+                Eip8141PoolTransactionError::ExceedsBlockGasLimit(_, _),
+            ) => Self::ExceedsGasLimit,
             InvalidPoolTransactionError::MaxTxGasLimitExceeded(_, _) => Self::MaxTxGasLimitExceeded,
             InvalidPoolTransactionError::ExceedsFeeCap { max_tx_fee_wei, tx_fee_cap_wei } => {
                 Self::ExceedsFeeCap { max_tx_fee_wei, tx_fee_cap_wei }

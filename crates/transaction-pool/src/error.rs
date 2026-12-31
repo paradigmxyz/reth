@@ -266,6 +266,9 @@ pub enum Eip8141PoolTransactionError {
     /// The current head has not activated EIP-8141 yet.
     #[error("EIP-8141 is not activated")]
     NotActivated,
+    /// A later head may have room for both gas reservations.
+    #[error("frame gas reservation {0} exceeds block gas limit {1}")]
+    ExceedsBlockGasLimit(u64, u64),
     /// A native protocol proof failed verification.
     #[error("EIP-8141 protocol proof failed")]
     ProofFailed,
@@ -351,6 +354,15 @@ pub enum InvalidPoolTransactionError {
 // === impl InvalidPoolTransactionError ===
 
 impl InvalidPoolTransactionError {
+    /// Classify the same capacity check at validation and at insertion after a head change.
+    pub(crate) const fn exceeds_block_gas_limit(is_frame: bool, gas: u64, limit: u64) -> Self {
+        if is_frame {
+            Self::Eip8141(Eip8141PoolTransactionError::ExceedsBlockGasLimit(gas, limit))
+        } else {
+            Self::ExceedsGasLimit(gas, limit)
+        }
+    }
+
     /// Returns a new [`InvalidPoolTransactionError::Other`] instance with the given
     /// [`PoolTransactionError`].
     pub fn other<E: PoolTransactionError + 'static>(err: E) -> Self {
@@ -473,6 +485,7 @@ impl InvalidPoolTransactionError {
                 Eip8141PoolTransactionError::ProofFailed => true,
                 Eip8141PoolTransactionError::PublicMempoolValidationUnavailable |
                 Eip8141PoolTransactionError::PublicMempoolPolicy(_) |
+                Eip8141PoolTransactionError::ExceedsBlockGasLimit(_, _) |
                 Eip8141PoolTransactionError::NotActivated => false,
             },
             Self::PriorityFeeBelowMinimum { .. } => false,

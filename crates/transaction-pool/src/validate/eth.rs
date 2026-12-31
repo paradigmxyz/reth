@@ -638,7 +638,8 @@ where
         let block_reservation = execution_reservation.max(state_reservation);
         let block_gas_limit = self.max_gas_limit();
         if block_reservation > block_gas_limit {
-            return Err(InvalidPoolTransactionError::ExceedsGasLimit(
+            return Err(InvalidPoolTransactionError::exceeds_block_gas_limit(
+                transaction.is_eip8141(),
                 block_reservation,
                 block_gas_limit,
             ))
@@ -2299,6 +2300,43 @@ mod tests {
             assert_eq!(metadata.payer_balance, balance);
             assert_eq!(provider.basic_account(&sender).unwrap().unwrap().balance, balance);
         }
+    }
+
+    #[reth_concurrency::test]
+    fn frame_state_reservation_can_fit_a_later_head() {
+        let limit = ETHEREUM_BLOCK_GAS_LIMIT_30M;
+        let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
+            .set_bogota(true)
+            .build(InMemoryBlobStore::default())
+            .with_frame_validation();
+        let frame = TxEip8141 {
+            chain_id: validator.chain_id(),
+            frames: vec![
+                Frame { mode: FrameMode::Verify, flags: 3, ..Default::default() },
+                Frame {
+                    limits: FrameLimits { execution: 0, state: limit + 1 },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let tx = EthPooledTransaction::new(
+            Recovered::new_unchecked(
+                reth_ethereum_primitives::TransactionSigned::Eip8141(frame.seal_slow()),
+                Address::ZERO,
+            ),
+            0,
+        );
+        let error = validator.validate_stateless(TransactionOrigin::External, &tx).unwrap_err();
+        assert!(matches!(
+            error,
+            InvalidPoolTransactionError::Eip8141(Eip8141PoolTransactionError::ExceedsBlockGasLimit(
+                gas, block
+            )) if gas == limit + 1 && block == limit
+        ));
+        assert!(!PoolError::new(*tx.hash(), error).is_bad_transaction());
+        validator.on_new_head_block(&Header { gas_limit: limit + 1, ..Default::default() });
+        validator.validate_stateless(TransactionOrigin::External, &tx).unwrap();
     }
 
     #[reth_concurrency::test]

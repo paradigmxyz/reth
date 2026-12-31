@@ -2119,7 +2119,10 @@ mod tests {
             BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarEip7594,
             BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA,
         },
-        eip8141::{Frame, TransactionFees},
+        eip8141::{
+            Frame, FrameMode, TransactionFees, MIN_PROOF_CLAIM_LENGTH, SECP256K1_SIGNATURE_LENGTH,
+            SECP256K1_VERIFIER,
+        },
     };
     use alloy_primitives::{Address, Sealable, Signature, B256, U256};
     use futures_util::{FutureExt, StreamExt};
@@ -2705,6 +2708,81 @@ mod tests {
             propagate: true,
             authorities: None,
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn validated_frame_id_skips_other_proofs() {
+        let pool = crate::Pool::new(
+            FrameRevalidationValidator::default(),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            PoolConfig::default(),
+        );
+        let sender = Address::repeat_byte(1);
+        let template = frame_revalidation_transaction(B256::ZERO, 100, sender, 0);
+        let variant = |byte| {
+            let mut frame = template.frame_transaction().unwrap().clone();
+            frame.blob_versioned_hashes.clear();
+            let mut data = vec![0; MIN_PROOF_CLAIM_LENGTH + SECP256K1_SIGNATURE_LENGTH];
+            data[..3].copy_from_slice(&[32, 32, 1]);
+            data[MIN_PROOF_CLAIM_LENGTH] = byte;
+            frame.frames = vec![
+                Frame {
+                    mode: FrameMode::Proof,
+                    target: SECP256K1_VERIFIER.into(),
+                    data: data.into(),
+                    ..Default::default()
+                },
+                Frame { mode: FrameMode::Verify, flags: 3, ..Default::default() },
+            ];
+            let mut tx = EthPooledTransaction::new(
+                Recovered::new_unchecked(TransactionSigned::Eip8141(frame.seal_slow()), sender),
+                0,
+            );
+            tx.set_frame_validation(template.frame_validation().unwrap().clone()).unwrap();
+            tx
+        };
+        let (a, b) = (variant(1), variant(2));
+        assert_eq!(a.rpc_hash(), b.rpc_hash());
+        assert_ne!(a.hash(), b.hash());
+
+        // B starts first. A can still enter, and B must check the ID again under the lock.
+        let (release, gate) = oneshot::channel();
+        *pool.validator().gate.lock() = Some(gate);
+        pool.validator()
+            .outcomes
+            .lock()
+            .extend([a.clone(), b.clone()].map(|tx| frame_revalidation_outcome(tx, B256::ZERO)));
+        let pending = pool.add_external_transaction(b.clone());
+        tokio::pin!(pending);
+        assert!(pending.as_mut().now_or_never().is_none());
+        pool.add_external_transaction(a.clone()).await.unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(pending.await.unwrap_err().kind, PoolErrorKind::AlreadyImported));
+
+        // No scripted validations remain. A call to the validator would panic.
+        let err = pool.add_external_transaction(b.clone()).await.unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
+        let results =
+            pool.add_transactions_with_origins(vec![(TransactionOrigin::Local, b.clone())]).await;
+        assert!(matches!(results[0].as_ref().unwrap_err().kind, PoolErrorKind::AlreadyImported));
+        // A mixed batch must validate only the unrelated transaction and keep input order.
+        pool.validator().outcomes.lock().push_back(TransactionValidationOutcome::Invalid(
+            template.clone(),
+            InvalidPoolTransactionError::Underpriced,
+        ));
+        let results =
+            pool.add_external_transactions(vec![b.clone(), template.clone(), b.clone()]).await;
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[1].as_ref().unwrap_err().hash, *template.hash());
+        for index in [0, 2] {
+            assert!(matches!(
+                results[index].as_ref().unwrap_err().kind,
+                PoolErrorKind::AlreadyImported
+            ));
+        }
+        assert!(pool.contains(a.hash()));
+        assert!(!pool.contains(b.hash()));
     }
 
     fn frame_revalidation_pool(config: PoolConfig) -> (FrameTestPool, EthPooledTransaction) {

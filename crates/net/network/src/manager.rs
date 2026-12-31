@@ -713,10 +713,12 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 self.on_eth_request(peer_id, req);
             }
             PeerMessage::ReceivedTransaction(msg) => {
-                self.notify_tx_manager(NetworkTransactionEvent::IncomingTransactions {
-                    peer_id,
-                    msg,
-                });
+                if let Some(session) = self.swarm.state().session_requests(&peer_id) {
+                    self.notify_tx_manager(NetworkTransactionEvent::IncomingTransactions {
+                        session: session.clone(),
+                        msg,
+                    });
+                }
             }
             PeerMessage::SendTransactions(_) | PeerMessage::SendBroadcastPoolTransactions(_) => {
                 unreachable!("Not emitted by session")
@@ -784,6 +786,22 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                     active.to_session_tx.same_channel(&requests.to_session_tx)
                 }) {
                     self.swarm.sessions().disconnect(peer_id, Some(reason));
+                }
+            }
+            NetworkHandleMessage::InvalidFrame(requests) => {
+                let peer_id = requests.peer_id;
+                let sessions = self.swarm.sessions();
+                // A compatible handshake can still span a fork boundary. Check the sending
+                // channel and the advertised fork again after asynchronous pool validation.
+                if let Some(active) = self.swarm.state().session_requests(&peer_id) &&
+                    active.to_session_tx.same_channel(&requests.to_session_tx) &&
+                    let Some(peer) = sessions.active_sessions().get(&peer_id) &&
+                    peer.status.forkid.hash == sessions.fork_id().hash
+                {
+                    sessions.disconnect(peer_id, Some(DisconnectReason::ProtocolBreach));
+                    self.swarm
+                        .peers_mut()
+                        .apply_reputation_change(&peer_id, ReputationChangeKind::BadTransactions);
                 }
             }
             NetworkHandleMessage::BanPeer(peer_id) => {
@@ -1463,13 +1481,13 @@ mod tests {
                 let requests = local.swarm.state().session_requests(&remote_peer).unwrap();
                 local.handle().send_message(NetworkHandleMessage::DisconnectSession(
                     requests.clone(),
-                    DisconnectReason::ProtocolBreach,
+                    DisconnectReason::DisconnectRequested,
                 ));
                 // Pause command handling until the remote has reconnected under the same ID.
                 let Poll::Ready(Some(command)) = futures::poll!(local.from_handle_rx.next()) else {
                     panic!("expected a queued disconnect")
                 };
-                queued_disconnect = Some(command);
+                queued_disconnect = Some((command, requests.clone()));
                 local.swarm.sessions().disconnect(remote_peer, None);
             }
 
@@ -1492,13 +1510,25 @@ mod tests {
         }
 
         let mut events = remote.handle().event_listener();
-        local.on_handle_message(queued_disconnect.unwrap());
-        let requests = local.swarm.state().session_requests(&remote_peer).unwrap();
-        // A distinct reason distinguishes this disconnect from the stale one.
-        local.handle().send_message(NetworkHandleMessage::DisconnectSession(
-            requests.clone(),
-            DisconnectReason::DisconnectRequested,
-        ));
+        let (command, old) = queued_disconnect.unwrap();
+        local.on_handle_message(command);
+        let reputation = local.swarm.peers().get_reputation(&remote_peer);
+        local.on_handle_message(NetworkHandleMessage::InvalidFrame(old));
+        assert_eq!(local.swarm.peers().get_reputation(&remote_peer), reputation);
+
+        // A session established before a fork may still be following the old rules.
+        let requests = local.swarm.state().session_requests(&remote_peer).unwrap().clone();
+        let fork = local.swarm.sessions().fork_id();
+        local.swarm.sessions_mut().on_status_update(reth_ethereum_forks::Head {
+            number: fork.next,
+            ..Default::default()
+        });
+        assert_ne!(local.swarm.sessions().fork_id().hash, fork.hash);
+        local.on_handle_message(NetworkHandleMessage::InvalidFrame(requests.clone()));
+        assert_eq!(local.swarm.peers().get_reputation(&remote_peer), reputation);
+
+        local.swarm.sessions_mut().on_status_update(Default::default());
+        local.handle().send_message(NetworkHandleMessage::InvalidFrame(requests));
 
         let closed = reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
@@ -1516,6 +1546,6 @@ mod tests {
         )
         .await
         .expect("the replacement session must close only for its own disconnect");
-        assert_eq!(closed, (local_peer, Some(DisconnectReason::DisconnectRequested)));
+        assert_eq!(closed, (local_peer, Some(DisconnectReason::ProtocolBreach)));
     }
 }
