@@ -856,7 +856,13 @@ impl PeersManager {
             }
         }
 
-        self.on_connection_failure(remote_addr, peer_id, err, ReputationChangeKind::FailedToConnect)
+        self.on_connection_failure(
+            remote_addr,
+            peer_id,
+            err,
+            ReputationChangeKind::FailedToConnect,
+        );
+        self.retry_discovered(*peer_id);
     }
 
     fn on_connection_failure(
@@ -984,14 +990,10 @@ impl PeersManager {
             // otherwise, backoff the peer if marked as such
             self.backoff_peer_until(peer_id, backoff_until);
         }
-
-        if !had_session {
-            self.retry_discovered(peer_id);
-        }
     }
 
-    // Requests the last discovered address of a peer after a failed dial, because a new IP was
-    // ignored while the dials worked.
+    // Requests the last discovered address of a peer after a dial didn't reach it, because a new IP
+    // was ignored while the dials worked.
     fn retry_discovered(&mut self, peer_id: PeerId) {
         if self.peers.get(&peer_id).is_some_and(Peer::may_have_moved) {
             self.queued_actions.push_back(PeerAction::RetryDiscovered(peer_id));
@@ -1042,7 +1044,7 @@ impl PeersManager {
             .filter(|peer| !(peer.state.is_incoming() && peer.remove_after_disconnect));
         let addr = match (known, trust) {
             (Some(peer), AddrTrust::Referred) => peer.addr,
-            // An ignored IP is offered again once a dial fails.
+            // An ignored IP is offered again once a basic peer can't be reached.
             (Some(peer), AddrTrust::Port)
                 if !peer.may_have_moved() &&
                     peer.addr.tcp().ip().to_canonical() != addr.tcp().ip().to_canonical() =>
@@ -1783,7 +1785,7 @@ pub enum PeerAction {
     PeerAdded(PeerId),
     /// Emit peerRemoved event
     PeerRemoved(PeerId),
-    /// Apply the last discovered address of a basic peer again, after a dial to it failed.
+    /// Apply the last discovered address of a basic peer again, after a dial didn't reach it.
     RetryDiscovered(PeerId),
 }
 
@@ -2344,9 +2346,9 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn test_only_failed_dial_of_basic_peer_retries_discovered_address() {
+    async fn test_only_unreachable_basic_peer_retries_discovered_address() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
-        for (kind, had_session, is_temporary, expected) in [
+        for (kind, was_reached, is_temporary, expected) in [
             (PeerKind::Basic, false, false, true),
             (PeerKind::Basic, true, false, false),
             (PeerKind::Basic, false, true, false),
@@ -2360,19 +2362,22 @@ mod tests {
             peer.severe_backoff_counter = 1;
             peer.remove_after_disconnect = is_temporary;
 
-            let err = io::Error::from(io::ErrorKind::TimedOut);
-            if had_session {
-                peers.on_active_outgoing_established(peer_id);
-                let err = EthStreamError::P2PStreamError(P2PStreamError::Io(err));
-                peers.on_active_session_dropped(&addr, &peer_id, &err);
+            if was_reached {
+                let err = PendingSessionHandshakeError::Eth(EthStreamError::P2PStreamError(
+                    P2PStreamError::HandshakeError(P2PHandshakeError::Disconnected(
+                        DisconnectReason::TooManyPeers,
+                    )),
+                ));
+                peers.on_outgoing_pending_session_dropped(&addr, &peer_id, &err);
             } else {
+                let err = io::Error::from(io::ErrorKind::ConnectionRefused);
                 peers.on_outgoing_connection_failure(&addr, &peer_id, &err);
             }
             let retried = peers
                 .queued_actions
                 .iter()
                 .any(|action| matches!(action, PeerAction::RetryDiscovered(_)));
-            assert_eq!(retried, expected, "{kind:?} {had_session} {is_temporary}");
+            assert_eq!(retried, expected, "{kind:?} {was_reached} {is_temporary}");
         }
     }
 

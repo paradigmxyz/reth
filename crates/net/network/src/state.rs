@@ -403,7 +403,7 @@ impl<N: NetworkPrimitives> NetworkState<N> {
             }
             PeerAction::RetryDiscovered(peer_id) => {
                 // Only an unproven IP is ignored for the known one. A proven address that the peer
-                // doesn't have was rejected for its fork ID.
+                // doesn't have was rejected, e.g. for its fork ID.
                 if let Some((addr, AddrTrust::Port)) = self.discovery.discovered_addr(&peer_id) {
                     self.peers_manager.add_discovered_peer(peer_id, addr, None, AddrTrust::Port);
                 }
@@ -946,7 +946,7 @@ mod tests {
         assert!(state.active_peers.contains_key(&peer));
     }
 
-    // A new IP that was ignored while the dials worked is used once one fails.
+    // A new IP that was ignored while the dials worked is used once one doesn't reach the peer.
     #[reth_concurrency::test]
     async fn a_failed_dial_moves_the_peer_to_its_discovered_address() {
         let old = NodeRecord::new("10.0.0.1:30303".parse().unwrap(), PeerId::random());
