@@ -401,6 +401,13 @@ impl<N: NetworkPrimitives> NetworkState<N> {
             PeerAction::PeerRemoved(peer_id) => {
                 self.queued_messages.push_back(StateAction::PeerRemoved(peer_id))
             }
+            PeerAction::RetryDiscovered(peer_id) => {
+                // Only an unproven IP is ignored for the known one. A proven address that the peer
+                // doesn't have was rejected, e.g. for its fork ID.
+                if let Some((addr, AddrTrust::Port)) = self.discovery.discovered_addr(&peer_id) {
+                    self.peers_manager.add_discovered_peer(peer_id, addr, None, AddrTrust::Port);
+                }
+            }
             PeerAction::BanPeer { .. } | PeerAction::UnBanPeer { .. } => {}
         }
     }
@@ -700,11 +707,11 @@ pub(crate) enum StateAction<N: NetworkPrimitives> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        discovery::Discovery,
+        discovery::{AddrTrust, Discovery},
         fetch::StateFetcher,
         peers::PeersManager,
         state::{BlockNumReader, NetworkState, SessionActivation},
-        PeerRequest,
+        PeerRequest, PendingSessionHandshakeError,
     };
     use alloy_consensus::Header;
     use alloy_primitives::B256;
@@ -720,10 +727,12 @@ mod tests {
         error::RequestError,
         snap::client::{SnapClient, SnapResponse},
     };
-    use reth_network_peers::PeerId;
+    use reth_network_peers::{NodeRecord, PeerId};
+    use reth_network_types::PeerAddr;
     use reth_storage_api::noop::NoopProvider;
     use std::{
         future::poll_fn,
+        io,
         sync::{atomic::AtomicU64, Arc},
         task::Context,
     };
@@ -935,5 +944,40 @@ mod tests {
         drop(request);
         assert!(state.poll(&mut cx).is_pending());
         assert!(state.active_peers.contains_key(&peer));
+    }
+
+    // A new IP that was ignored while the dials worked is used once one doesn't reach the peer.
+    #[reth_concurrency::test]
+    async fn a_failed_dial_moves_the_peer_to_its_discovered_address() {
+        let old = NodeRecord::new("10.0.0.1:30303".parse().unwrap(), PeerId::random());
+        let new = NodeRecord::new("10.0.0.2:30303".parse().unwrap(), old.id);
+        for (timed_out, trust, expected) in [
+            (false, AddrTrust::Port, new),
+            (true, AddrTrust::Port, new),
+            (true, AddrTrust::Endpoint, old),
+        ] {
+            let mut state = state();
+            state.discovery = Discovery::noop_with_node(new, trust);
+            state.peers_manager.add_and_connect(old.id, PeerAddr::from_tcp(old.tcp_addr()), None);
+
+            if timed_out {
+                state.peers_manager.on_outgoing_pending_session_dropped(
+                    &old.tcp_addr(),
+                    &old.id,
+                    &PendingSessionHandshakeError::Timeout,
+                );
+            } else {
+                state.peers_manager.on_outgoing_connection_failure(
+                    &old.tcp_addr(),
+                    &old.id,
+                    &io::Error::from(io::ErrorKind::ConnectionRefused),
+                );
+            }
+
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            while state.poll(&mut cx).is_ready() {}
+            let (record, _) = state.peers_manager.peer_by_id(old.id).unwrap();
+            assert_eq!(record.tcp_addr(), expected.tcp_addr(), "{timed_out} {trust:?}");
+        }
     }
 }
