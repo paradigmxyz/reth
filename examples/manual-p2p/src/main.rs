@@ -116,7 +116,7 @@ async fn handshake_eth(
         .build();
 
     let status = UnifiedStatus {
-        version: p2p_stream.shared_capabilities().eth()?.version().try_into()?,
+        version: p2p_stream.shared_capabilities().eth_version()?,
         ..unified_status
     };
     let eth_unauthed = UnauthedEthStream::new(p2p_stream);

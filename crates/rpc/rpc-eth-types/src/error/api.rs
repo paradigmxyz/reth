@@ -87,7 +87,9 @@ pub trait AsEthApiError {
                 RpcInvalidTransactionError::FeeCapTooLow => {
                     Some(EthSimulateError::BaseFeePerGasTooLow)
                 }
-                RpcInvalidTransactionError::GasTooLow => Some(EthSimulateError::IntrinsicGasTooLow),
+                RpcInvalidTransactionError::GasTooLow { required, got } => {
+                    Some(EthSimulateError::IntrinsicGasTooLow { required: *required, got: *got })
+                }
                 RpcInvalidTransactionError::InsufficientFunds { cost, balance } => {
                     Some(EthSimulateError::InsufficientFunds { cost: *cost, balance: *balance })
                 }

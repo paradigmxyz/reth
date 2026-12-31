@@ -578,17 +578,19 @@ mod tests {
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::{
-        crypto::secp256k1::sign_message, SealedHeader, SignerRecoverable,
+        crypto::secp256k1::sign_message, RecoveredBlock, SealedHeader, SignerRecoverable,
     };
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{
             create_test_provider_factory_with_chain_spec, ExtendedAccount, MockEthProvider,
-            NoopProvider,
+            MockNodeTypesWithDB, NoopProvider,
         },
-        BlockWriter, ExecutionOutcome, PruneCheckpointReader, StageCheckpointReader,
-        StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
+        BlockWriter, ExecutionOutcome, PruneCheckpointReader, PruneCheckpointWriter,
+        StageCheckpointReader, StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment,
+        StaticFileWriter,
     };
+    use reth_prune_types::{PruneCheckpoint, PruneMode, PruneModes, PruneSegment};
     use reth_rpc_api::MevSimApiServer;
     use reth_rpc_convert::{EthTxEnvError, TryIntoTxEnv};
     use reth_rpc_eth_api::{
@@ -2318,7 +2320,10 @@ mod tests {
         let err = create_access_list_for_code(code, 24_000).await.unwrap_err();
         assert!(matches!(
             err,
-            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow)
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow {
+                required: 25_300,
+                got: 24_000
+            })
         ));
     }
 
@@ -2469,6 +2474,136 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn create_access_list_keeps_successful_rerun() {
+        // if gasleft() > 8000 { SLOAD(1); SLOAD(2) } else if gasleft() > 3500 { REVERT } else {
+        // SLOAD(3) }. The third run only lists slot 3 and reverts.
+        let reverts: &[u8] = &[
+            op::GAS,
+            op::PUSH2,
+            0x1f,
+            0x40,
+            op::LT,
+            op::PUSH1,
+            0x14,
+            op::JUMPI,
+            op::GAS,
+            op::PUSH2,
+            0x0d,
+            0xac,
+            op::LT,
+            op::PUSH1,
+            0x1c,
+            op::JUMPI,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::REVERT,
+        ];
+        // BALANCE(0x20); if gasleft() > 6400 { SLOAD(1); SLOAD(2); SLOAD(3) }. The third run's
+        // list costs more than the gas limit.
+        let exceeds_gas_limit: &[u8] = &[
+            op::PUSH1,
+            0x20,
+            op::BALANCE,
+            op::POP,
+            op::GAS,
+            op::PUSH2,
+            0x19,
+            0x00,
+            op::LT,
+            op::PUSH1,
+            0x0d,
+            op::JUMPI,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::STOP,
+        ];
+        let contract = Address::repeat_byte(0xaa);
+        for (code, address, slots, gas_used) in [
+            (
+                reverts,
+                contract,
+                vec![B256::with_last_byte(1), B256::with_last_byte(2)],
+                21_000 + 2_400 + 2 * 1_900 + 2_100 + 45,
+            ),
+            (
+                exceeds_gas_limit,
+                Address::with_last_byte(0x20),
+                vec![],
+                21_000 + 2_400 + 100 + 3 * 2_100 + 36,
+            ),
+        ] {
+            let result = create_access_list_for_code(code, 30_000).await.unwrap();
+            assert_eq!(result.error, None);
+            assert_eq!(
+                result.access_list,
+                AccessList(vec![AccessListItem { address, storage_keys: slots }])
+            );
+            assert_eq!(result.gas_used, U256::from(gas_used));
+        }
+
+        // The same code, but the branch reverts. Neither the first run, which had no list, nor the
+        // reverted second run may hide the error.
+        let code = &[
+            op::PUSH1,
+            0x20,
+            op::BALANCE,
+            op::POP,
+            op::GAS,
+            op::PUSH2,
+            0x19,
+            0x00,
+            op::LT,
+            op::PUSH1,
+            0x0d,
+            op::JUMPI,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::REVERT,
+        ];
+        let err = create_access_list_for_code(code, 30_000).await.unwrap_err();
+        assert!(matches!(
+            err,
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow {
+                required: 31_500,
+                got: 30_000
+            })
+        ));
+    }
+
+    #[reth_concurrency::test]
     async fn create_access_list_preserves_gas_cap_on_revert() {
         // Four cold SLOADs followed by REVERT cost 29,418 gas. With the list the intrinsic
         // cost alone is 31,000, above the RPC cap of 30,000 but below the requested 100,000.
@@ -2479,7 +2614,10 @@ mod tests {
         let err = create_access_list_for_code(code, 100_000).await.unwrap_err();
         assert!(matches!(
             err,
-            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow)
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow {
+                required: 31_000,
+                got: 30_000
+            })
         ));
     }
 
@@ -2853,6 +2991,134 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+            // Missing receipts without a prune checkpoint are not evidence of pruning.
+            assert_eq!(
+                EthBlocks::block_receipts(&api, blocks[1].hash().into()).await.unwrap(),
+                None
+            );
+        }
+    }
+
+    fn eth_api_with_pruned_receipts() -> (
+        FakeEthApi<BlockchainProvider<MockNodeTypesWithDB>>,
+        Vec<RecoveredBlock<Block<TransactionSigned>>>,
+    ) {
+        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(Genesis::default()).build());
+        let mut rng = generators::rng();
+        // Receipts pruning keeps v1 receipts in the database.
+        let factory =
+            create_test_provider_factory_with_chain_spec(chain_spec).with_prune_modes(PruneModes {
+                receipts: Some(PruneMode::Before(2)),
+                ..Default::default()
+            });
+        let mut parent = init_genesis_with_settings(&factory, StorageSettings::v1()).unwrap();
+        let blocks = (1..=3)
+            .map(|number| {
+                let block = random_block(
+                    &mut rng,
+                    number,
+                    BlockParams {
+                        parent: Some(parent),
+                        tx_count: Some(3),
+                        ommers_count: Some(0),
+                        ..Default::default()
+                    },
+                );
+                parent = block.hash();
+                block.try_recover().unwrap()
+            })
+            .collect::<Vec<_>>();
+        let receipts = blocks
+            .iter()
+            .map(|block| {
+                let mut cumulative_gas_used = 0;
+                block
+                    .body()
+                    .transactions
+                    .iter()
+                    .map(|tx| {
+                        let mut receipt = random_receipt(&mut rng, tx, Some(2), None);
+                        cumulative_gas_used += receipt.cumulative_gas_used;
+                        receipt.cumulative_gas_used = cumulative_gas_used;
+                        receipt
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let provider_rw = factory.provider_rw().unwrap();
+        provider_rw
+            .append_blocks_with_state(
+                blocks.clone(),
+                &ExecutionOutcome { first_block: 1, receipts, ..Default::default() },
+                Default::default(),
+            )
+            .unwrap();
+        // Prune block 1 (transactions 0 to 2) and stop inside block 2 (transactions 3 to 5).
+        for tx_number in 0..5 {
+            provider_rw.tx_ref().delete::<tables::Receipts>(tx_number, None).unwrap();
+        }
+        provider_rw
+            .save_prune_checkpoint(
+                PruneSegment::Receipts,
+                PruneCheckpoint {
+                    block_number: Some(1),
+                    tx_number: Some(4),
+                    prune_mode: PruneMode::Before(2),
+                },
+            )
+            .unwrap();
+        provider_rw.update_pipeline_stages(3, false).unwrap();
+        provider_rw.commit().unwrap();
+
+        (build_test_eth_api(BlockchainProvider::new(factory).unwrap()), blocks)
+    }
+
+    #[reth_concurrency::test]
+    async fn transaction_receipt_reports_pruned_receipts() {
+        let (api, blocks) = eth_api_with_pruned_receipts();
+        let receipt = |hash| {
+            <EthApi<_, _> as EthApiServer<_, _, _, _, _, _>>::transaction_receipt(&api, hash)
+        };
+
+        let err = receipt(*blocks[0].body().transactions[0].tx_hash()).await.unwrap_err();
+        assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+        assert_eq!(err.message(), "pruned history unavailable: requested 1, earliest available 3");
+        let err = receipt(*blocks[1].body().transactions[0].tx_hash()).await.unwrap_err();
+        assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+        assert_eq!(err.message(), "pruned history unavailable: requested 2, earliest available 3");
+        assert!(receipt(*blocks[2].body().transactions[0].tx_hash()).await.unwrap().is_some());
+        assert_eq!(receipt(B256::random()).await.unwrap(), None);
+    }
+
+    #[reth_concurrency::test]
+    async fn block_receipts_report_pruned_receipts() {
+        let (api, blocks) = eth_api_with_pruned_receipts();
+        let receipts = |id| EthApiServer::block_receipts(&api, id);
+
+        for id in [BlockId::number(99), BlockId::hash(B256::random())] {
+            assert_eq!(receipts(id).await.unwrap(), None);
+        }
+        for id in [BlockId::number(0), BlockId::hash(blocks[0].parent_hash())] {
+            assert_eq!(receipts(id).await.unwrap(), Some(vec![]));
+        }
+        for id in [BlockId::number(3), BlockId::hash(blocks[2].hash())] {
+            let actual = receipts(id).await.unwrap().unwrap();
+            assert_eq!(actual.len(), 3);
+            for (receipt, tx) in actual.iter().zip(&blocks[2].body().transactions) {
+                assert_eq!(receipt.transaction_hash, *tx.tx_hash());
+            }
+        }
+        for block in &blocks[..2] {
+            let number = block.number();
+            for id in [BlockId::number(number), BlockId::hash(block.hash())] {
+                let err = receipts(id).await.unwrap_err();
+                assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+                assert_eq!(
+                    err.message(),
+                    format!("pruned history unavailable: requested {number}, earliest available 3")
+                );
+            }
         }
     }
 

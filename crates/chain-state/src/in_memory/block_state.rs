@@ -8,18 +8,12 @@ use std::sync::Arc;
 
 /// State after applying the given block, this block is part of the canonical chain that partially
 /// stored in memory and can be traced back to a canonical block on disk.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BlockState<N: NodePrimitives = EthPrimitives> {
     /// The executed block that determines the state after this block has been executed.
     pub(super) block: ExecutedBlock<N>,
     /// The block's parent block if it exists.
     pub(super) parent: Option<Arc<Self>>,
-}
-
-impl<N: NodePrimitives> PartialEq for BlockState<N> {
-    fn eq(&self, other: &Self) -> bool {
-        self.block == other.block && self.parent == other.parent
-    }
 }
 
 impl<N: NodePrimitives> BlockState<N> {
