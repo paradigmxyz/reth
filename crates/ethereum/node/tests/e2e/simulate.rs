@@ -513,6 +513,57 @@ async fn test_simulate_v1_base_fee_override_bounds() -> eyre::Result<()> {
 }
 
 #[reth_concurrency::test]
+async fn test_simulate_v1_error_on_difficulty_override_after_merge() -> eyre::Result<()> {
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider();
+
+    let block: SimBlock = SimBlock::default()
+        .with_block_overrides(BlockOverrides { difficulty: Some(U256::ONE), ..Default::default() });
+
+    let payload = SimulatePayload::default().extend(block);
+    let err = provider
+        .raw_request::<_, Vec<SimulatedBlock>>("eth_simulateV1".into(), (&payload, "latest"))
+        .await
+        .unwrap_err();
+    let err = err.as_error_resp().unwrap();
+
+    assert_eq!(err.code, -32602);
+    assert_eq!(err.message, "block 1: difficulty override is not allowed after the merge");
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
+async fn test_simulate_v1_difficulty_override_valid_before_merge() -> eyre::Result<()> {
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::London).build_single().await?;
+    let provider = node.rpc_provider();
+
+    let contract_account = Address::with_last_byte(0x42);
+    let difficulty_value = U256::ONE;
+    let block = SimBlock::default()
+        .with_state_overrides(StateOverride::from_iter([(
+            contract_account,
+            // Code to return current block's `PREVRANDAO`/`DIFFICULTY` value.
+            AccountOverride::default().with_code(bytes!("0x4460005260206000f3")),
+        )]))
+        .with_block_overrides(BlockOverrides {
+            difficulty: Some(difficulty_value),
+            ..Default::default()
+        })
+        .call(TransactionRequest::default().to(contract_account));
+
+    let payload = SimulatePayload::default().extend(block);
+    let result = provider
+        .raw_request::<_, Vec<SimulatedBlock>>("eth_simulateV1".into(), (&payload, "latest"))
+        .await?;
+
+    assert!(result[0].calls[0].status);
+    assert_eq!(U256::from_be_slice(&result[0].calls[0].return_data), difficulty_value);
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
 async fn test_simulate_v1_explicit_gas_over_remaining_block_gas_errors() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

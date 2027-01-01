@@ -1659,6 +1659,81 @@ async fn debug_trace_call_rejects_withdrawals() -> eyre::Result<()> {
 }
 
 #[reth_concurrency::test]
+async fn debug_trace_call_rejects_difficulty_override_after_merge() -> eyre::Result<()> {
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider();
+
+    let opts = serde_json::json!({
+        "blockOverrides": { "difficulty": "0x1" }
+    });
+    let err = provider
+        .raw_request::<_, serde_json::Value>(
+            "debug_traceCall".into(),
+            (TransactionRequest::default(), "latest", opts),
+        )
+        .await
+        .unwrap_err();
+    let err = err.as_error_resp().unwrap();
+
+    assert_eq!(err.code, -32602);
+    assert_eq!(err.message, "block 0: difficulty override is not allowed after the merge");
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
+async fn debug_trace_call_difficulty_override_unknown_block() -> eyre::Result<()> {
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider();
+
+    let difficulty_value = U256::ONE;
+    let opts = serde_json::json!({
+        "blockOverrides": { "difficulty": difficulty_value }
+    });
+    let block = "0x3e7";
+    let err = provider
+        .raw_request::<_, serde_json::Value>(
+            "debug_traceCall".into(),
+            (TransactionRequest::default(), block, opts),
+        )
+        .await
+        .unwrap_err();
+    let err = err.as_error_resp().unwrap();
+
+    assert_eq!(err.code, -32000);
+    assert_eq!(err.message, format!("block {block} not found"));
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
+async fn debug_trace_call_allows_difficulty_override_before_merge() -> eyre::Result<()> {
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::London).build_single().await?;
+    let provider = node.rpc_provider();
+
+    let contract_account = Address::with_last_byte(0x42);
+    let difficulty_value = U256::ONE;
+    let overrides = StateOverride::from_iter([(
+        contract_account,
+        // Code to return current block's `PREVRANDAO`/`DIFFICULTY` value.
+        AccountOverride::default().with_code(bytes!("0x4460005260206000f3")),
+    )]);
+    let opts = serde_json::json!({
+       "tracer": "callTracer", "blockOverrides": { "difficulty": difficulty_value }, "stateOverrides": &overrides
+    });
+    let result = provider
+        .raw_request::<_, serde_json::Value>(
+            "debug_traceCall".into(),
+            (TransactionRequest::default().to(contract_account), "latest", opts),
+        )
+        .await?;
+
+    assert_eq!(result["output"], serde_json::json!(B256::from(difficulty_value)));
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
 async fn eth_get_storage_values_with_slot_returns_value() -> eyre::Result<()> {
     let (node, _) =
         EthereumNode::test_setup_for(EthereumHardfork::Amsterdam).build_single().await?;
