@@ -3380,6 +3380,33 @@ mod forkchoice_updated_tests {
         assert!(result.is_none(), "Missing block should return None");
     }
 
+    #[reth_concurrency::test]
+    fn executed_extension_skips_provider_header_lookup() {
+        let mut harness = TestHarness::new(MAINNET.clone());
+        let mut tree = harness.tree;
+        let parent = tree.state.tree_state.canonical_block_hash();
+        let child = harness.block_builder.get_executed_block_with_number(1, parent);
+        let head_block_hash = child.recovered_block().hash();
+        tree.canonical_in_memory_state_writer.insert_executed(child);
+
+        // A provider header lookup would block on this lock until the timeout releases it.
+        let headers = harness.provider.headers.lock();
+        let (tx, rx) = channel();
+        let worker = thread::spawn(move || {
+            let state = ForkchoiceState { head_block_hash, ..Default::default() };
+            let outcome = tree.apply_chain_update(state, &None).unwrap().unwrap();
+            tx.send((
+                outcome.outcome.forkchoice_status(),
+                tree.state.tree_state.canonical_block_hash(),
+            ))
+            .unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(headers);
+        worker.join().unwrap();
+        assert_eq!(result, Ok((ForkchoiceStatus::Valid, head_block_hash)));
+    }
+
     /// Test that verifies missing block handling
     #[reth_concurrency::test]
     #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
