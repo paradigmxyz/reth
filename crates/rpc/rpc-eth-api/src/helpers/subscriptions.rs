@@ -6,7 +6,7 @@ use alloy_primitives::map::B256Set;
 use alloy_rpc_types_eth::{pubsub::TransactionReceiptsParams, Filter};
 use futures::StreamExt;
 use reth_chain_state::{CanonStateNotificationStream, CanonStateSubscriptions};
-use reth_primitives_traits::TransactionMeta;
+use reth_primitives_traits::{BlockBody, TransactionMeta};
 use reth_rpc_convert::{transaction::ConvertReceiptInput, RpcHeader};
 use reth_rpc_eth_types::logs_utils;
 use tracing::error;
@@ -37,21 +37,26 @@ pub trait EthSubscriptions:
             let mut all_logs = Vec::new();
 
             for (block, receipts, removed) in reverted.chain(committed) {
-                let result = logs_utils::matching_block_logs_with_tx_hashes(
+                if !filter.matches_bloom(block.logs_bloom()) {
+                    continue
+                }
+
+                // Keep the same bounds as zipping recovered transactions with receipts.
+                let transactions = block.body().transactions();
+                let len = receipts.len().min(transactions.len()).min(block.senders().len());
+                let start = all_logs.len();
+                if let Err(err) = logs_utils::append_matching_block_logs_with(
+                    &mut all_logs,
                     converter,
                     &filter,
                     block.sealed_header(),
-                    block
-                        .transactions_recovered()
-                        .zip(receipts.iter())
-                        .map(|(tx, receipt)| (*tx.tx_hash(), receipt)),
+                    &receipts[..len],
                     removed,
-                );
-                match result {
-                    Ok(logs) => all_logs.extend(logs),
-                    Err(err) => {
-                        error!(target = "rpc", %err, "Failed to convert logs");
-                    }
+                    |idx| Ok(Some(*transactions[idx].tx_hash())),
+                ) {
+                    // Discard only the failed block, keeping earlier blocks in this update.
+                    all_logs.truncate(start);
+                    error!(target = "rpc", %err, "Failed to convert logs");
                 }
             }
 

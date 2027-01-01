@@ -17,58 +17,6 @@ use reth_storage_api::{BlockReader, ProviderBlock};
 use std::sync::Arc;
 use thiserror::Error;
 
-/// Returns all matching and converted logs of a block's receipts when the transaction hashes are
-/// known.
-pub fn matching_block_logs_with_tx_hashes<'a, I, R, C>(
-    converter: &C,
-    filter: &Filter,
-    header: &SealedHeaderFor<C::Primitives>,
-    tx_hashes_and_receipts: I,
-    removed: bool,
-) -> Result<Vec<RpcLog<C::Network>>, C::Error>
-where
-    I: IntoIterator<Item = (TxHash, &'a R)>,
-    R: TxReceipt<Log = alloy_primitives::Log> + 'a,
-    C: RpcConvert<Primitives: NodePrimitives<Receipt = R>>,
-{
-    let block_num_hash = header.num_hash();
-    if !filter.matches_block(&block_num_hash) {
-        return Ok(vec![])
-    }
-
-    // An empty address/topic set matches any bloom, so this can only skip blocks that have no
-    // matching logs.
-    if !filter.matches_bloom(header.logs_bloom()) {
-        return Ok(vec![])
-    }
-
-    let mut all_logs = Vec::new();
-    // Tracks the index of a log in the entire block.
-    let mut log_index: u64 = 0;
-
-    // Iterate over transaction hashes and receipts and append matching logs.
-    for (receipt_idx, (tx_hash, receipt)) in tx_hashes_and_receipts.into_iter().enumerate() {
-        for log in receipt.logs() {
-            if filter.matches(log) {
-                let log = Log {
-                    inner: log.clone(),
-                    block_hash: Some(block_num_hash.hash),
-                    block_number: Some(block_num_hash.number),
-                    transaction_hash: Some(tx_hash),
-                    // The transaction and receipt index is always the same.
-                    transaction_index: Some(receipt_idx as u64),
-                    log_index: Some(log_index),
-                    removed,
-                    block_timestamp: Some(header.timestamp()),
-                };
-                all_logs.push(converter.convert_log(log, receipt, header)?);
-            }
-            log_index += 1;
-        }
-    }
-    Ok(all_logs)
-}
-
 /// Helper enum to fetch a transaction either from a block or from the provider.
 #[derive(Debug)]
 pub enum ProviderOrBlock<'a, P: BlockReader> {
