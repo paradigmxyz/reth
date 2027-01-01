@@ -435,10 +435,11 @@ pub struct StateRootJobOutcome {
     pub state_root: B256,
     /// Trie updates associated with the computed state root.
     pub trie_updates: Arc<TrieUpdates>,
-    /// Hashed post state recomputed by a fallback path.
+    /// Hashed post state recomputed by a fallback path, or to zero the storage of destroyed
+    /// accounts.
     ///
-    /// When set, the root was not derived from the streamed updates, so validation replaces its
-    /// streaming-derived hashed post state with this one and re-runs hashed-state checks.
+    /// When set, the root was not derived from the hashed post state passed to the job, so
+    /// validation replaces it with this one and re-runs hashed-state checks.
     pub hashed_state: Option<Arc<HashedPostState>>,
 }
 
@@ -448,7 +449,7 @@ impl StateRootJobOutcome {
         Self { state_root, trie_updates, hashed_state: None }
     }
 
-    /// Sets the hashed post state recomputed by a fallback path.
+    /// Sets the hashed post state the job recomputed.
     pub fn with_hashed_state(mut self, hashed_state: Option<Arc<HashedPostState>>) -> Self {
         self.hashed_state = hashed_state;
         self
@@ -1061,13 +1062,24 @@ where
     fn finish(
         &mut self,
         _block: &RecoveredBlock<N::Block>,
-        _output: Arc<BlockExecutionOutput<N::Receipt>>,
+        output: Arc<BlockExecutionOutput<N::Receipt>>,
         hashed_state: &LazyHashedPostState,
     ) -> ProviderResult<StateRootJobOutcome> {
         let provider = self.state_provider_factory.database_provider_ro()?;
-        let (state_root, trie_updates) =
-            provider.state_root_with_updates(hashed_state.get().as_ref().clone())?;
-        Ok(StateRootJobOutcome::new(state_root, Arc::new(trie_updates)))
+        // The hashed state from the bundle keeps the parent storage of destroyed accounts, which
+        // the provider zeroes from the parent state.
+        let refreshed = output
+            .state
+            .state()
+            .values()
+            .any(|account| account.was_destroyed() && account.original_info.is_some())
+            .then(|| provider.hashed_post_state(&output.state).map(Arc::new))
+            .transpose()?;
+        let (state_root, trie_updates) = provider.state_root_with_updates(
+            refreshed.as_ref().unwrap_or_else(|| hashed_state.get()).as_ref().clone(),
+        )?;
+        Ok(StateRootJobOutcome::new(state_root, Arc::new(trie_updates))
+            .with_hashed_state(refreshed))
     }
 }
 
