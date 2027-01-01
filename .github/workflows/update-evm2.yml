@@ -310,7 +310,7 @@ jobs:
         if: steps.update.outputs.bumped == 'true'
         with:
           toolchain: stable
-      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - uses: rui314/setup-mold@994fdadcbca47d3bda98b229de2e82f050bd4bdf # v1
         if: steps.update.outputs.bumped == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.update.outputs.bumped == 'true'
