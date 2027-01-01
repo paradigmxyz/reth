@@ -27,5 +27,6 @@ pub mod re_execute;
 pub mod stage;
 #[cfg(feature = "arbitrary")]
 pub mod test_vectors;
+mod tui;
 
 pub use node::NodeCommand;
