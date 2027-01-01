@@ -26,7 +26,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: ./.github/workflows/docker-test.yml
+    uses: ./.github/workflows/docker-test.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
     with:
       hive_target: kurtosis
     secrets:
