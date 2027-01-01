@@ -117,6 +117,10 @@ pub trait Evm {
     /// Removes and returns the active inspector, if any.
     fn take_inspector(&mut self) -> Option<Box<dyn evm2::Inspector<Self::EvmTypes> + '_>>;
 
+    /// Sets whether the inspector set by [`Self::set_inspector`] also observes the system calls
+    /// that block execution runs outside of transactions. They are not observed by default.
+    fn set_inspect_system_calls(&mut self, inspect: bool);
+
     /// Returns the accepted state overlay, including earlier committed transactions.
     fn state_db_mut(&mut self) -> &mut dyn DynDatabase;
 
@@ -212,6 +216,10 @@ impl<'a, T: evm2::EvmTypes<Tx: Typed2718>> Evm for evm2::Evm<'a, T> {
 
     fn take_inspector(&mut self) -> Option<Box<dyn evm2::Inspector<T> + '_>> {
         self.clear_inspector()
+    }
+
+    fn set_inspect_system_calls(&mut self, inspect: bool) {
+        evm2::Evm::set_inspect_system_calls(self, inspect);
     }
 
     fn state_db_mut(&mut self) -> &mut dyn DynDatabase {
