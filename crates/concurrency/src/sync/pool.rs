@@ -1,6 +1,12 @@
 //! Compute pools backed by Rayon normally and Shuttle logical threads under `fuzz` plus `--cfg
 //! dst`.
 
+use std::{
+    any::Any,
+    mem,
+    panic::{catch_unwind, AssertUnwindSafe},
+};
+
 #[cfg(all(feature = "fuzz", dst))]
 pub use deterministic::*;
 #[cfg(not(all(feature = "fuzz", dst)))]
@@ -9,8 +15,18 @@ pub use rayon::{
     BroadcastContext, Scope, ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder,
 };
 
+/// Drops a caught panic payload without letting its destructor interrupt worker cleanup.
+///
+/// If the destructor itself panics, the new payload is forgotten to prevent recursion.
+pub fn discard_panic(panic: Box<dyn Any + Send>) {
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
+        mem::forget(panic);
+    }
+}
+
 #[cfg(all(feature = "fuzz", dst))]
 mod deterministic {
+    use super::discard_panic;
     use crate::sync::deterministic::{with_pool_slots, Waiter};
     use shuttle::{
         sync::{mpsc, Mutex},
@@ -532,13 +548,6 @@ mod deterministic {
                 resume_unwind(a)
             }
             (Ok(_), Err(b)) => resume_unwind(b),
-        }
-    }
-
-    fn discard_panic(panic: Panic) {
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
-            // A second payload can itself panic on drop; never unwind out of the drain.
-            mem::forget(panic);
         }
     }
 

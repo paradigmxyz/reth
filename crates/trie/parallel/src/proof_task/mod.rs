@@ -29,8 +29,9 @@ pub mod metrics;
 use crate::{error::StateRootTaskError, FastInstant as Instant};
 use alloy_primitives::B256;
 use reth_concurrency::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
     channel::{unbounded, Receiver, Sender},
+    pool::discard_panic,
 };
 use reth_provider::{DatabaseProviderROFactory, ProviderError, ProviderResult, StateProofProvider};
 use reth_tasks::{Runtime, WorkerPool};
@@ -95,9 +96,9 @@ impl AvailabilitySheet {
 ///
 /// Every job queued by [`Self::dispatch`] sends exactly one [`ProofWorkerResult`] to
 /// [`Self::results`]. A worker that fails to open its provider, at start or after a panicking
-/// job, sends an error that belongs to no job instead, and jobs left queued when every worker of a
-/// pool has failed get no result. Once the handle is dropped, workers finish the jobs they are
-/// running and discard the jobs still queued.
+/// job, sends an error that belongs to no job instead. A pool startup panic also sends an error.
+/// Jobs left queued when every worker of a pool has failed get no result. Once the handle is
+/// dropped, workers finish the jobs they are running and discard the jobs still queued.
 #[derive(Debug)]
 pub struct ProofWorkerHandle {
     /// Sender shared with the workers, kept so that [`Self::results`] never disconnects while the
@@ -172,36 +173,35 @@ impl ProofWorkerHandle {
             "Spawning proof worker pools"
         );
 
-        spawn_workers(
-            runtime,
-            ProofWorkerKind::Storage,
-            storage_worker_count,
-            ProofWorker {
-                task_ctx: task_ctx.clone(),
-                work_rx: storage_work_rx,
-                result_tx: result_tx.clone(),
-                availability: storage_availability.clone(),
-                handle_dropped: handle_dropped.clone(),
-                #[cfg(feature = "metrics")]
-                metrics: metrics.clone(),
-            },
-            ProofWorker::<_, StorageProofJob>::run,
-        );
-
-        spawn_workers(
-            runtime,
-            ProofWorkerKind::Account,
-            account_worker_count,
-            ProofWorker {
-                task_ctx,
-                work_rx: account_work_rx,
-                result_tx: result_tx.clone(),
-                availability: account_availability.clone(),
-                handle_dropped: handle_dropped.clone(),
-                #[cfg(feature = "metrics")]
-                metrics,
-            },
-            ProofWorker::<_, AccountProofJob>::run,
+        runtime.spawn_proof_workers(
+            proof_workers(
+                ProofWorkerKind::Storage,
+                storage_worker_count,
+                ProofWorker {
+                    task_ctx: task_ctx.clone(),
+                    work_rx: storage_work_rx,
+                    result_tx: result_tx.clone(),
+                    availability: storage_availability.clone(),
+                    handle_dropped: handle_dropped.clone(),
+                    #[cfg(feature = "metrics")]
+                    metrics: metrics.clone(),
+                },
+                ProofWorker::<_, StorageProofJob>::run,
+            ),
+            proof_workers(
+                ProofWorkerKind::Account,
+                account_worker_count,
+                ProofWorker {
+                    task_ctx,
+                    work_rx: account_work_rx,
+                    result_tx: result_tx.clone(),
+                    availability: account_availability.clone(),
+                    handle_dropped: handle_dropped.clone(),
+                    #[cfg(feature = "metrics")]
+                    metrics,
+                },
+                ProofWorker::<_, AccountProofJob>::run,
+            ),
         );
 
         Self {
@@ -357,14 +357,6 @@ enum ProofWorkerKind {
 }
 
 impl ProofWorkerKind {
-    /// Returns the runtime pool the workers of this kind run on.
-    fn pool(self, runtime: &Runtime) -> &WorkerPool {
-        match self {
-            Self::Storage => runtime.proof_storage_worker_pool(),
-            Self::Account => runtime.proof_account_worker_pool(),
-        }
-    }
-
     /// Returns the name of the pool used in diagnostics.
     const fn name(self) -> &'static str {
         match self {
@@ -373,67 +365,72 @@ impl ProofWorkerKind {
         }
     }
 
-    /// Returns the name of the blocking task that hosts the pool's workers.
-    const fn task_name(self) -> &'static str {
-        match self {
-            Self::Storage => "storage-workers",
-            Self::Account => "account-workers",
-        }
-    }
-
     /// Returns the span for the worker with the given ID.
-    fn span(self, parent: &tracing::Span, worker_id: usize) -> tracing::Span {
+    fn span(self, worker_id: usize) -> tracing::Span {
         match self {
             Self::Storage => {
-                debug_span!(target: "trie::proof_task", parent: parent, "storage_worker", ?worker_id)
+                debug_span!(target: "trie::proof_task", "storage_worker", ?worker_id)
             }
             Self::Account => {
-                debug_span!(target: "trie::proof_task", parent: parent, "account_worker", ?worker_id)
+                debug_span!(target: "trie::proof_task", "account_worker", ?worker_id)
             }
         }
     }
 }
 
-/// Runs `run` as `worker_count` workers of the given kind on a blocking task.
-///
-/// A worker that fails to open its provider, at start or after a panicking job, sends a
-/// [`ProofWorkerError`] to the result channel and stops.
-fn spawn_workers<Factory, J>(
-    runtime: &Runtime,
+/// Prepares a blocking broadcast that reports provider failures and pool startup panics to the
+/// handle. The handle keeps a result sender alive, so disconnection alone cannot signal failure.
+fn proof_workers<Factory, J>(
     kind: ProofWorkerKind,
     worker_count: usize,
     worker: ProofWorker<Factory, J>,
     run: fn(&ProofWorker<Factory, J>, usize) -> ProviderResult<()>,
-) where
+) -> impl FnOnce(&WorkerPool)
+where
     Factory: Send + Sync + 'static,
     J: Send + 'static,
 {
-    let rt = runtime.clone();
     let parent_span = tracing::Span::current();
-    runtime.spawn_blocking_named(kind.task_name(), move || {
-        let next_worker_id = AtomicUsize::new(0);
-        kind.pool(&rt).broadcast(worker_count, |_| {
-            let worker_id = next_worker_id.fetch_add(1, Ordering::Relaxed);
-            let _guard = kind.span(&parent_span, worker_id).entered();
-
-            if let Err(error) = run(&worker, worker_id) {
-                error!(
-                    target: "trie::proof_task",
-                    kind = kind.name(),
-                    worker_id,
-                    ?error,
-                    "Proof worker failed"
-                );
-                let error = StateRootTaskError::Other(Box::new(ProofWorkerError {
+    move |pool: &WorkerPool| {
+        let _parent = parent_span.enter();
+        let result_tx = worker.result_tx.clone();
+        let serve = move |worker_id| {
+            let _guard = kind.span(worker_id).entered();
+            let error = match catch_unwind(AssertUnwindSafe(|| run(&worker, worker_id))) {
+                Ok(Ok(())) => return,
+                Ok(Err(source)) => StateRootTaskError::Other(Box::new(ProofWorkerError {
                     kind,
                     worker_id,
-                    source: error,
-                }));
-                // The send fails only once the handle is dropped, when nobody waits for results.
-                let _ = worker.result_tx.send(Err(error));
+                    source,
+                })),
+                // Don't wait for siblings blocked on their work queue to report startup failure.
+                Err(panic) => {
+                    discard_panic(panic);
+                    StateRootTaskError::Other(Box::new(ProofWorkersUnavailable))
+                }
+            };
+            error!(
+                target: "trie::proof_task",
+                kind = kind.name(),
+                worker_id,
+                ?error,
+                "Proof worker failed"
+            );
+            worker.send_result(worker_id, Err(error));
+        };
+        if let Err(panic) =
+            catch_unwind(AssertUnwindSafe(|| pool.broadcast_blocking(worker_count, serve)))
+        {
+            discard_panic(panic);
+            error!(target: "trie::proof_task", kind = kind.name(), "Proof worker pool panicked");
+            if result_tx
+                .send(Err(StateRootTaskError::Other(Box::new(ProofWorkersUnavailable))))
+                .is_err()
+            {
+                trace!(target: "trie::proof_task", "Proof result receiver dropped");
             }
-        });
-    });
+        }
+    }
 }
 
 /// State shared by the workers of one pool, each holding its own database transaction.
@@ -524,7 +521,9 @@ impl<Factory: DatabaseProviderROFactory, J> ProofWorker<Factory, J> {
 
         Ok(total_idle_time)
     }
+}
 
+impl<Factory, J> ProofWorker<Factory, J> {
     /// Sends a job result. The send fails only once the handle is dropped, when the result is no
     /// longer needed.
     fn send_result(&self, worker_id: usize, result: ProofWorkerResult) {
@@ -707,7 +706,7 @@ mod tests {
     use reth_chainspec::ChainSpec;
     use reth_concurrency::sync::channel::{bounded, RecvTimeoutError};
     use reth_provider::test_utils::create_test_provider_factory_with_chain_spec;
-    use std::sync::Arc;
+    use std::{panic::panic_any, sync::Arc};
 
     fn test_ctx<Factory>(factory: Factory) -> ProofTaskCtx<Factory> {
         ProofTaskCtx::new(factory)
@@ -849,9 +848,9 @@ mod tests {
 
         // Occupy both pools' blocking tasks so the workers start only after the handle is dropped.
         let (release_tx, release_rx) = bounded::<()>(0);
-        for kind in [ProofWorkerKind::Storage, ProofWorkerKind::Account] {
+        for name in ["storage-workers", "account-workers"] {
             let release_rx = release_rx.clone();
-            runtime.spawn_blocking_named(kind.task_name(), move || {
+            runtime.spawn_blocking_named(name, move || {
                 release_rx.recv().unwrap_err();
             });
         }
@@ -880,5 +879,58 @@ mod tests {
             RecvTimeoutError::Disconnected
         );
         drop(factory);
+    }
+
+    struct StartupPanic;
+
+    impl Drop for StartupPanic {
+        fn drop(&mut self) {
+            panic!("failed to drop the startup panic");
+        }
+    }
+
+    /// A worker can panic opening its provider before it has received its first job.
+    /// Its sibling is still serving work and won't stop until the handle sees this error.
+    #[reth_concurrency::test]
+    fn worker_startup_panic_is_reported_before_shutdown() {
+        let runtime = Runtime::test();
+        let capacity = runtime.proof_storage_worker_pool().num_threads();
+        assert_eq!(capacity, 2);
+        // Exceeding capacity exercises a pool startup failure before any worker can run.
+        for count in [capacity, capacity + 1] {
+            let (work_tx, work_rx) = bounded::<()>(1);
+            let (result_tx, results) = unbounded();
+            let worker = ProofWorker {
+                task_ctx: test_ctx(()),
+                work_rx,
+                result_tx,
+                availability: Arc::new(AvailabilitySheet::new(count)),
+                handle_dropped: Arc::new(AtomicBool::new(false)),
+                #[cfg(feature = "metrics")]
+                metrics: Default::default(),
+            };
+            runtime.spawn_proof_workers(
+                proof_workers(ProofWorkerKind::Storage, count, worker, |worker, id| {
+                    if id == 0 {
+                        panic_any(StartupPanic);
+                    }
+                    assert_eq!(
+                        worker.work_rx.recv_timeout(Duration::from_secs(30)),
+                        Err(RecvTimeoutError::Disconnected)
+                    );
+                    Ok(())
+                }),
+                |_| {},
+            );
+            let error = results.recv_timeout(Duration::from_secs(30)).unwrap().unwrap_err();
+            assert!(
+                matches!(error, StateRootTaskError::Other(source) if source.is::<ProofWorkersUnavailable>())
+            );
+            drop(work_tx);
+            assert_eq!(
+                results.recv_timeout(Duration::from_secs(30)).unwrap_err(),
+                RecvTimeoutError::Disconnected
+            );
+        }
     }
 }
