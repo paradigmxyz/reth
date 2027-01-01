@@ -1,12 +1,12 @@
 //! Periodically resolves DNS records for a set of trusted peers and emits updates as they complete
 
 use futures::{future::BoxFuture, ready, stream::FuturesUnordered, FutureExt, StreamExt};
+use reth_concurrency::_async::time::Interval;
 use reth_network_peers::{NodeRecord, PeerId, TrustedPeer};
 use std::{
     io,
     task::{Context, Poll},
 };
-use tokio::time::Interval;
 use tracing::warn;
 
 /// `TrustedPeersResolver` periodically spawns DNS resolution tasks for trusted peers.

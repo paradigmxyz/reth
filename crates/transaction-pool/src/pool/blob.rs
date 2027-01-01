@@ -490,7 +490,7 @@ mod tests {
         network_fees: PendingFees,
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_blob_ordering() {
         // Tests are from:
         // <https://github.com/ethereum/go-ethereum/blob/e91cdb49beb4b2a3872b5f2548bf2d6559e4f561/core/txpool/blobpool/evictheap_test.go>
@@ -724,7 +724,7 @@ mod tests {
         assert!(!pool.contains(&non_existent_id));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_transaction_removal() {
         let mut factory = MockTransactionFactory::default();
         let mut pool = BlobTransactions::default();
@@ -750,7 +750,7 @@ mod tests {
         assert!(satisfied.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     #[should_panic(expected = "transaction is not a blob tx")]
     fn test_add_non_blob_transaction() {
         // Ensure that adding a non-blob transaction causes a panic
@@ -760,7 +760,7 @@ mod tests {
         pool.add_transaction(tx);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     #[should_panic(expected = "transaction already included")]
     fn test_add_duplicate_blob_transaction() {
         // Ensure that adding a duplicate blob transaction causes a panic
@@ -771,7 +771,7 @@ mod tests {
         pool.add_transaction(tx); // Attempt to add the same transaction again
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_remove_transactions_until_limit() {
         // Test truncating the pool until it satisfies the given size limit
         let mut factory = MockTransactionFactory::default();

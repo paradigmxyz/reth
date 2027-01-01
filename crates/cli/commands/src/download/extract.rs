@@ -16,7 +16,7 @@ use reth_cli_util::cancellation::CancellationToken;
 use reth_fs_util::{self as fs, FsPathError};
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::HashMap,
     fs::FileTimes,
     io::{self, BufWriter, Read},
     mem,
@@ -134,7 +134,8 @@ fn extract_archive_raw<R: Read>(
 
 /// Extracts a compressed tar archive like [`extract_archive_raw`], hashing each declared output
 /// written as a regular file from the bytes written to it so verification does not have to read
-/// it back. `outputs` holds the destination paths of the archive's declared outputs.
+/// it back. `outputs` maps the destination path of each of the archive's declared outputs to its
+/// declared size.
 ///
 /// Decompression runs on its own thread, feeding the tar unpack and file writes on the calling
 /// thread through a bounded queue of decoded buffers, so a large archive is not limited by one
@@ -147,7 +148,7 @@ pub(crate) fn extract_archive_hashed<R: Read + Send>(
     format: CompressionFormat,
     target_dir: &Path,
     static_files_dir: Option<&Path>,
-    outputs: HashSet<PathBuf>,
+    outputs: HashMap<PathBuf, u64>,
     progress: Option<&mut ArchiveExtractionProgress>,
     on_unpack_error: impl FnOnce(),
 ) -> Result<ExtractedHashes> {
@@ -295,6 +296,23 @@ fn unpack_archive<R: Read>(
         if !is_managed_snapshot_path(&path, directory) {
             continue
         }
+        // A manifest-backed archive installs only its declared files, so it cannot add a config
+        // or overwrite files another archive already verified.
+        if !directory && let Some(hasher) = hasher {
+            let Some(declared) =
+                hasher.borrow().declared_output_size(&entry, target_dir, static_files_dir)?
+            else {
+                continue
+            };
+            // Checked before the destination is opened, so an entry cannot write more than the
+            // manifest declares. For a sparse file this is the real size.
+            eyre::ensure!(
+                entry.size() == declared,
+                "Archive entry `{}` has {} bytes, but the manifest declares {declared}",
+                path.display(),
+                entry.size()
+            );
+        }
         let hashing = match hasher {
             Some(hasher) => {
                 hasher.borrow_mut().start_entry(&entry, target_dir, static_files_dir)?
@@ -352,9 +370,10 @@ struct FileHasher {
     sender: SyncSender<FileHashMessage>,
     /// Hashing thread, which returns the hashes of every completed file.
     thread: thread::JoinHandle<ExtractedHashes>,
-    /// Destination paths of the archive's declared outputs; other entries are not hashed, so
-    /// the recorded hashes are bounded by the manifest rather than the archive's entry count.
-    outputs: HashSet<PathBuf>,
+    /// Declared sizes of the archive's declared outputs, by destination path. The unpack loop
+    /// skips other files through [`Self::declared_output_size`], so the recorded hashes are
+    /// bounded by the manifest rather than the archive's entry count.
+    outputs: HashMap<PathBuf, u64>,
 }
 
 /// Work for the [`FileHasher`] thread.
@@ -373,8 +392,8 @@ enum FileHashMessage {
 }
 
 impl FileHasher {
-    /// Starts the hashing thread for an archive with the given declared output paths.
-    fn spawn(outputs: HashSet<PathBuf>) -> Self {
+    /// Starts the hashing thread for an archive with the given declared output paths and sizes.
+    fn spawn(outputs: HashMap<PathBuf, u64>) -> Self {
         let (sender, receiver) = sync_channel(FILE_HASH_QUEUE_LEN);
         let thread = thread::spawn(move || {
             let mut hashes = ExtractedHashes::default();
@@ -408,11 +427,24 @@ impl FileHasher {
         }
     }
 
-    /// Starts hashing `entry` if it is a regular file at a declared output path, and returns
-    /// whether it did.
+    /// Returns the declared size of the output `entry` extracts to, or `None` if it does not
+    /// extract to one of the archive's declared output paths.
+    fn declared_output_size<R: Read>(
+        &self,
+        entry: &tar::Entry<'_, R>,
+        target_dir: &Path,
+        static_files_dir: Option<&Path>,
+    ) -> Result<Option<u64>> {
+        Ok(entry_destination_path(entry, target_dir, static_files_dir)?
+            .and_then(|path| self.outputs.get(&path).copied()))
+    }
+
+    /// Starts hashing `entry` if it is a regular file, and returns whether it did.
     ///
-    /// Other entries, such as links, sparse files and undeclared paths, get no hash, so their
-    /// outputs are verified by reading them back.
+    /// The caller passes only directories and entries that [`Self::declared_output_size`] accepts.
+    ///
+    /// Other entries, such as links and sparse files, get no hash, so their outputs are verified
+    /// by reading them back.
     fn start_entry<R: Read>(
         &mut self,
         entry: &tar::Entry<'_, R>,
@@ -427,9 +459,6 @@ impl FileHasher {
         // case-insensitive filesystem, so which recorded hash it had is unknown and none is kept.
         if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir()) {
             self.send(FileHashMessage::ForgetAll)?;
-        }
-        if !self.outputs.contains(&path) {
-            return Ok(false)
         }
         if !is_regular_file(entry) {
             return Ok(false)
@@ -551,7 +580,8 @@ fn unpack_static_file<R: Read>(
     if is_regular_file(entry) {
         return write_regular_file(entry, &dest, &root)
     }
-    entry.unpack(dest)?;
+    // Only directories are left. The archive's mode is not applied, see `unpack_entry`.
+    fs::create_dir_all(dest)?;
     Ok(())
 }
 
@@ -652,6 +682,13 @@ fn unpack_entry<R: Read>(
             let Some(dest) = entry_destination_path(entry, target_dir, static_files_dir)?
         {
             write_regular_file(entry, &dest, target_dir)?;
+            Ok(true)
+        } else if (entry.header().entry_type().is_dir() || is_legacy_tar_directory(entry)) &&
+            let Some(dest) = entry_destination_path(entry, target_dir, static_files_dir)?
+        {
+            // `tar` would apply the archive's mode even to an existing directory, so an archive
+            // could make the database directory writable by anyone or unreadable.
+            fs::create_dir_all(dest)?;
             Ok(true)
         } else {
             Ok(entry.unpack_in(target_dir)?)
@@ -800,22 +837,16 @@ fn extract_from_file(
     Ok(installed)
 }
 
-/// Streams a remote archive directly into the extractor without writing to disk.
-///
-/// Returns whether it installed any execution files. On failure, retries from scratch up to
-/// [`MAX_DOWNLOAD_RETRIES`] times.
-pub(crate) fn streaming_download_and_extract(
+/// Streams a local or remote archive into the caller's extractor, retrying HTTP failures.
+pub(super) fn stream_archive<T>(
     url: &str,
-    format: CompressionFormat,
-    target_dir: &Path,
-    static_files_dir: Option<&Path>,
     session: &DownloadSession,
-) -> Result<bool> {
+    mut extract: impl FnMut(&mut (dyn Read + Send), Option<u64>) -> Result<T>,
+) -> Result<T> {
     if let Some(path) = archive_file_url_path(url)? {
-        let size = path.metadata()?.len();
-        let installed = extract_from_file(&path, format, target_dir, static_files_dir)?;
-        session.record_archive_output_complete(size);
-        return Ok(installed)
+        let mut file = fs::open(&path)?;
+        let size = file.metadata()?.len();
+        return extract(&mut file, Some(size))
     }
 
     let shared = session.progress();
@@ -838,7 +869,7 @@ pub(crate) fn streaming_download_and_extract(
             .map(|limiter| limiter.acquire(session.progress(), session.cancel_token()))
             .transpose()?;
 
-        let response = match client.get(url).send().and_then(|r| r.error_for_status()) {
+        let mut response = match client.get(url).send().and_then(|r| r.error_for_status()) {
             Ok(r) => r,
             Err(error) => {
                 let err = eyre::Error::from(error);
@@ -869,30 +900,25 @@ pub(crate) fn streaming_download_and_extract(
             );
         }
 
+        let size = response.content_length();
         let result = if let Some(progress) = shared {
-            let reader = SharedProgressReader { inner: response, progress: Arc::clone(progress) };
-            extract_archive_raw(reader, format, target_dir, static_files_dir, None)
+            let mut reader =
+                SharedProgressReader { inner: response, progress: Arc::clone(progress) };
+            extract(&mut reader, size)
         } else {
-            let total_size = response.content_length().unwrap_or(0);
-            extract_archive(
-                response,
-                total_size,
-                format,
-                target_dir,
-                static_files_dir,
-                session.cancel_token().clone(),
-            )
+            extract(&mut response, size)
         };
 
         match result {
-            Ok(installed) => return Ok(installed),
+            Ok(result) => return Ok(result),
+            Err(error) if session.cancel_token().is_cancelled() => return Err(error),
             Err(error) => {
                 if attempt < MAX_DOWNLOAD_RETRIES {
                     warn!(target: "reth::cli",
                         url = %url,
                         attempt,
                         max = MAX_DOWNLOAD_RETRIES,
-                        err = %error,
+                        err = %format_args!("{error:#}"),
                         "Streaming extraction failed, retrying"
                     );
                 }
@@ -1008,25 +1034,24 @@ fn blocking_download_and_extract(
         ensure_execution_files(installed)?;
         session.record_archive_output_complete(file_path.metadata()?.len());
         Ok(())
-    } else if let Some(request_limiter) = request_limiter {
-        download_and_extract(
-            url,
-            format,
-            target_dir,
-            static_files_dir,
-            DownloadSession::new(None, Some(request_limiter), cancel_token)
-                .with_retry_backoff(retry_backoff),
-        )
     } else if resumable {
-        let session =
-            DownloadSession::new(None, Some(DownloadRequestLimiter::new(1)), cancel_token)
-                .with_retry_backoff(retry_backoff);
+        let request_limiter = request_limiter.unwrap_or_else(|| DownloadRequestLimiter::new(1));
+        let session = DownloadSession::new(None, Some(request_limiter), cancel_token)
+            .with_retry_backoff(retry_backoff);
         download_and_extract(url, format, target_dir, static_files_dir, session)
     } else {
-        let session =
-            DownloadSession::new(None, None, cancel_token).with_retry_backoff(retry_backoff);
-        let installed =
-            streaming_download_and_extract(url, format, target_dir, static_files_dir, &session)?;
+        let session = DownloadSession::new(None, request_limiter, cancel_token)
+            .with_retry_backoff(retry_backoff);
+        let installed = stream_archive(url, &session, |reader, size| {
+            extract_archive(
+                reader,
+                size.unwrap_or_default(),
+                format,
+                target_dir,
+                static_files_dir,
+                session.cancel_token().clone(),
+            )
+        })?;
         ensure_execution_files(installed)?;
         session.record_archive_output_complete(0);
         Ok(())
@@ -1174,19 +1199,26 @@ mod tests {
         header.set_cksum();
         archive.append_data(&mut header, "./db/data", data.as_slice()).unwrap();
         archive.append_data(&mut header, "db/extra", data.as_slice()).unwrap();
+        archive.append_data(&mut header, "reth.toml", data.as_slice()).unwrap();
         let tar = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
         let target = tempfile::tempdir().unwrap();
+        // Another archive already installed and verified `db/extra`.
+        fs::create_dir_all(target.path().join("db")).unwrap();
+        fs::write(target.path().join("db/extra"), b"verified").unwrap();
 
         let hashes = extract_archive_hashed(
             tar.as_slice(),
             CompressionFormat::Zstd,
             target.path(),
             None,
-            HashSet::from([target.path().join("db/data")]),
+            HashMap::from([(target.path().join("db/data"), data.len() as u64)]),
             None,
             || {},
         )
         .unwrap();
+        // Entries the manifest does not declare are not installed, nor do they overwrite files.
+        assert_eq!(fs::read(target.path().join("db/extra")).unwrap(), b"verified");
+        assert!(!target.path().join("reth.toml").exists());
 
         // A file the archive did not write has no extraction hash, so it is read back.
         fs::write(target.path().join("db/other"), &data).unwrap();
@@ -1200,7 +1232,7 @@ mod tests {
         );
 
         // Corrupt the files on disk: the extracted declared file keeps its extraction hash, while
-        // the other file and the undeclared entry are read back and see the corruption.
+        // files the archive did not write are read back and see the corruption.
         let mut corrupt = data.clone();
         corrupt[7] ^= 1;
         fs::write(target.path().join("db/data"), &corrupt).unwrap();
@@ -1229,7 +1261,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             Some(custom.path()),
-            HashSet::from([custom.path().join("headers")]),
+            HashMap::from([(custom.path().join("headers"), data.len() as u64)]),
             None,
             || {},
         )
@@ -1241,17 +1273,14 @@ mod tests {
             .verify_with_progress(&[checksum("static_files/headers", &data)], None, Some(&hashes))
             .unwrap());
 
-        // An entry that replaces a file written by an earlier entry drops the recorded hashes,
-        // whether it is hashed or not; tar writes unknown entry types as regular files. On a
-        // case-insensitive filesystem `db/DATA` replaces `db/data` as well.
-        for (path, entry_type) in
-            [("db/data", tar::EntryType::Fifo), ("db/DATA", tar::EntryType::Regular)]
+        // An unhashed entry that replaces a file written by an earlier entry drops the recorded
+        // hashes; tar writes unknown entry types as regular files.
         {
             let mut archive = tar::Builder::new(Vec::new());
             header.set_entry_type(tar::EntryType::Regular);
             archive.append_data(&mut header, "db/data", data.as_slice()).unwrap();
-            header.set_entry_type(entry_type);
-            archive.append_data(&mut header, path, corrupt.as_slice()).unwrap();
+            header.set_entry_type(tar::EntryType::Fifo);
+            archive.append_data(&mut header, "db/data", corrupt.as_slice()).unwrap();
             let tar = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
             let target = tempfile::tempdir().unwrap();
             let hashes = extract_archive_hashed(
@@ -1259,21 +1288,16 @@ mod tests {
                 CompressionFormat::Zstd,
                 target.path(),
                 None,
-                HashSet::from([target.path().join("db/data")]),
+                HashMap::from([(target.path().join("db/data"), data.len() as u64)]),
                 None,
                 || {},
             )
             .unwrap();
-            let replaced = fs::read(target.path().join("db/data")).unwrap() == corrupt;
-            assert!(replaced || entry_type == tar::EntryType::Regular);
+            assert_eq!(fs::read(target.path().join("db/data")).unwrap(), corrupt);
             let verifier = super::super::verify::OutputVerifier::new(target.path(), None);
-            assert_eq!(
-                verifier
-                    .verify_with_progress(&[checksum("db/data", &data)], None, Some(&hashes))
-                    .unwrap(),
-                !replaced,
-                "`{path}` replaced the hashed file: {replaced}"
-            );
+            assert!(!verifier
+                .verify_with_progress(&[checksum("db/data", &data)], None, Some(&hashes))
+                .unwrap());
         }
 
         // An output the archive made unreadable is an error, as it is for a read-back, unless
@@ -1291,7 +1315,7 @@ mod tests {
                 CompressionFormat::Zstd,
                 target.path(),
                 None,
-                HashSet::from([target.path().join("db/data")]),
+                HashMap::from([(target.path().join("db/data"), data.len() as u64)]),
                 None,
                 || {},
             )
@@ -1323,7 +1347,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             None,
-            HashSet::from([target.path().join("db/data")]),
+            HashMap::from([(target.path().join("db/data"), data.len() as u64)]),
             None,
             || stopped_input = true,
         )
@@ -1342,7 +1366,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             None,
-            HashSet::from([target.path().join("db/data")]),
+            HashMap::from([(target.path().join("db/data"), data.len() as u64)]),
             None,
             || {},
         )
@@ -1374,7 +1398,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             Some(custom.path()),
-            HashSet::new(),
+            HashMap::new(),
             None,
             move || drop(feed),
         )
@@ -1404,7 +1428,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             None,
-            HashSet::from([target.path().join("db/data")]),
+            HashMap::from([(target.path().join("db/data"), 4)]),
             None,
             || {},
         )
@@ -1431,7 +1455,7 @@ mod tests {
             CompressionFormat::Zstd,
             target.path(),
             None,
-            HashSet::from([target.path().join("db/data")]),
+            HashMap::from([(target.path().join("db/data"), 4)]),
             None,
             || {},
         )
@@ -1454,6 +1478,10 @@ mod tests {
         let tar = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
 
         let target = tempfile::tempdir().unwrap();
+        // An existing directory keeps its permissions rather than taking the entry's mode.
+        fs::create_dir_all(target.path().join("db")).unwrap();
+        std::fs::set_permissions(target.path().join("db"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
         assert!(extract_archive_raw(
             tar.as_slice(),
             CompressionFormat::Zstd,
@@ -1462,7 +1490,8 @@ mod tests {
             None,
         )
         .unwrap());
-        assert!(target.path().join("db").is_dir());
+        let mode = std::fs::metadata(target.path().join("db")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
         assert_eq!(fs::read(target.path().join("db/data")).unwrap(), b"data");
     }
 
@@ -1590,6 +1619,40 @@ mod tests {
         assert!(!target.path().join("archive.tar.zst").exists());
     }
 
+    /// `--resumable=false` streams the archive, also with the request limiter that the CLI passes.
+    #[test]
+    fn legacy_download_streams_when_not_resumable() {
+        let responses = ["first", "second"].map(|data| {
+            let mut archive = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o600);
+            archive.append_data(&mut header, "db/data", data.as_bytes()).unwrap();
+            let compressed = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                compressed.len()
+            );
+            &*[headers.as_bytes(), &compressed].concat().leak()
+        });
+        let url = spawn_response_server(responses.to_vec());
+        let target = tempfile::tempdir().unwrap();
+
+        blocking_download_and_extract(
+            &url,
+            target.path(),
+            None,
+            false,
+            Some(DownloadRequestLimiter::new(1)),
+            CancellationToken::new(),
+            Some(Duration::ZERO),
+        )
+        .unwrap();
+        // A streamed download sends one request. A resumable download probes the server first, so
+        // it extracts a later response.
+        assert_eq!(fs::read(target.path().join("db/data")).unwrap(), b"first");
+    }
+
     #[test]
     fn regular_file_keeps_pre_epoch_mtime() {
         let mut archive = tar::Builder::new(Vec::new());
@@ -1648,6 +1711,7 @@ mod tests {
         directory.set_mode(0o755);
         directory.set_cksum();
         archive.append_data(&mut directory, "./static_files/", std::io::empty()).unwrap();
+        archive.append_data(&mut directory, "./static_files/nested/", std::io::empty()).unwrap();
         for path in ["./static_files/nested/headers", "db/data"] {
             let mut header = tar::Header::new_gnu();
             header.set_size(4);
@@ -1669,9 +1733,14 @@ mod tests {
             };
             let target = tempfile::tempdir().unwrap();
             let custom = tempfile::tempdir().unwrap();
+            let nested = custom.path().join("nested");
+            fs::create_dir_all(&nested).unwrap();
+            std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
             extract_archive_raw(bytes.as_slice(), format, target.path(), Some(custom.path()), None)
                 .unwrap();
             assert_eq!(fs::read(custom.path().join("nested/headers")).unwrap(), b"data");
+            let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
             assert_eq!(fs::read(target.path().join("db/data")).unwrap(), b"data");
             assert!(!target.path().join("static_files").exists());
         }

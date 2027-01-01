@@ -121,6 +121,33 @@ const ERE_MAINNET_FILES_NAMES: [&str; 6] = [
     "mainnet-02992-d3f7961d.erae",
 ];
 
+/// Default sepolia url for downloading sepolia `.ere` files
+const ERE_SEPOLIA_URL: &str = "https://sepolia.ere.nimbus.team/";
+
+/// Sepolia `.ere` files from <https://sepolia.ere.nimbus.team/>. The merge happens in era 177.
+const ERE_SEPOLIA_FILES_NAMES: [&str; 4] = [
+    "sepolia-00000-8e3e7dc9.ere",
+    "sepolia-00088-b60d6c25.ere",
+    "sepolia-00177-db555dec.ere",
+    "sepolia-00182-959852e5.ere",
+];
+
+/// Default hoodi url for downloading hoodi `.ere` files
+const ERE_HOODI_URL: &str = "https://hoodi.ere.nimbus.team/";
+
+/// Hoodi `.ere` files from <https://hoodi.ere.nimbus.team/>.
+///
+/// Hoodi starts as proof of stake, so no file carries total difficulty or an accumulator, although
+/// the genesis block has a difficulty. Prague activates in era 7, era 345 is Osaka, Amsterdam
+/// activates in era 515 and era 518 is fully Amsterdam.
+const ERE_HOODI_FILES_NAMES: [&str; 5] = [
+    "hoodi-00000-6fac6299.ere",
+    "hoodi-00007-a8f55e94.ere",
+    "hoodi-00345-4249c27b.ere",
+    "hoodi-00515-b5ff2948.ere",
+    "hoodi-00518-5a45d4f1.ere",
+];
+
 /// Utility for downloading `.era` and `.era1` files for tests
 /// in a temporary directory and caching them in memory
 #[derive(Debug)]
@@ -159,7 +186,11 @@ impl EraTestDownloader {
         let folder = self.temp_dir.path();
 
         // set up the client
-        let client = EraClient::new(Client::new(), final_url, folder);
+        let mut client = EraClient::new(Client::new(), final_url, folder);
+        // Nimbus publishes no checksums for `.ere` files.
+        if url.ends_with(".ere.nimbus.team/") {
+            client = client.with_checksum_verification(false);
+        }
 
         // set up the file list, required before we can download files
         client.fetch_file_list().await.map_err(|e| {
@@ -171,7 +202,6 @@ impl EraTestDownloader {
             .map_err(|e| eyre!("Failed to parse file URL: {}", e))?;
 
         // download the file
-        let mut client = client;
         let downloaded_path = client
             .download_to_file(file_url)
             .await
@@ -216,7 +246,9 @@ impl EraTestDownloader {
             (MAINNET, EraFileType::Era) => Ok((ERA_MAINNET_URL, &ERA_MAINNET_FILES_NAMES[..])),
             (MAINNET, EraFileType::Ere) => Ok((ERE_MAINNET_URL, &ERE_MAINNET_FILES_NAMES[..])),
             (SEPOLIA, EraFileType::Era1) => Ok((ERA1_SEPOLIA_URL, &ERA1_SEPOLIA_FILES_NAMES[..])),
+            (SEPOLIA, EraFileType::Ere) => Ok((ERE_SEPOLIA_URL, &ERE_SEPOLIA_FILES_NAMES[..])),
             (HOODI, EraFileType::Era) => Ok((ERA_HOODI_URL, &ERA_HOODI_FILES_NAMES[..])),
+            (HOODI, EraFileType::Ere) => Ok((ERE_HOODI_URL, &ERE_HOODI_FILES_NAMES[..])),
             _ => Err(eyre!(
                 "Unsupported combination: network '{}' with file type '{:?}'",
                 network,
@@ -237,7 +269,7 @@ impl EraTestDownloader {
         EraReader::open(&path, network).map_err(|e| eyre!("Failed to open Era1 file: {e}"))
     }
 
-    /// Open `.erae` file, downloading it if necessary
+    /// Open `.ere` or `.erae` file, downloading it if necessary
     async fn open_ere_file(&self, filename: &str, network: &str) -> Result<EreFile> {
         let path = self.download_file(filename, network).await?;
         EreReader::open(&path, network).map_err(|e| eyre!("Failed to open ere file: {e}"))

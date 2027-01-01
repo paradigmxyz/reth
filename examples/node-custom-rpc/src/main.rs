@@ -20,13 +20,13 @@ use jsonrpsee::{
     proc_macros::rpc,
     PendingSubscriptionSink, SubscriptionMessage,
 };
+use reth_concurrency::_async::time::sleep;
 use reth_ethereum::{
     cli::{chainspec::EthereumChainSpecParser, interface::Cli},
     node::EthereumNode,
     pool::TransactionPool,
 };
 use std::time::Duration;
-use tokio::time::sleep;
 
 fn main() {
     Cli::<EthereumChainSpecParser, RethCliTxpoolExt>::parse()
@@ -114,7 +114,7 @@ where
     ) -> SubscriptionResult {
         let pool = self.pool.clone();
         let delay = delay.unwrap_or(10);
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             let sink = match pending_subscription_sink.accept().await {
                 Ok(sink) => sink,
                 Err(e) => {
@@ -125,7 +125,7 @@ where
 
             loop {
                 // stop once the client unsubscribes or disconnects
-                tokio::select! {
+                reth_concurrency::_async::select! {
                     _ = sink.closed() => break,
                     _ = sleep(Duration::from_secs(delay)) => {}
                 }
@@ -174,7 +174,7 @@ mod tests {
         ) -> SubscriptionResult {
             let delay = delay.unwrap_or(10);
             let pool = self.pool.clone();
-            tokio::spawn(async move {
+            reth_concurrency::_async::spawn(async move {
                 // Accept the subscription
                 let sink = match pending.accept().await {
                     Ok(sink) => sink,
@@ -186,7 +186,7 @@ mod tests {
 
                 // Send pool size repeatedly, with a 10-second delay
                 loop {
-                    tokio::select! {
+                    reth_concurrency::_async::select! {
                         _ = sink.closed() => break,
                         _ = sleep(Duration::from_millis(delay)) => {}
                     }
@@ -204,7 +204,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_call_transaction_count_http() {
         let server_addr = start_server().await;
         let uri = format!("http://{server_addr}");
@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(count, 0);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_call_clear_txpool_http() {
         let server_addr = start_server().await;
         let uri = format!("http://{server_addr}");
@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(count, 0);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_subscribe_transaction_count_ws() {
         let server_addr = start_server().await;
         let ws_url = format!("ws://{server_addr}");
@@ -250,7 +250,7 @@ mod tests {
         let api = TxpoolExt { pool };
         let server_handle = server.start(api.into_rpc());
 
-        tokio::spawn(server_handle.stopped());
+        reth_concurrency::_async::spawn(server_handle.stopped());
 
         addr
     }

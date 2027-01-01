@@ -49,7 +49,7 @@ reth-stages.workspace = true
 reth-stages-types.workspace = true
 reth-static-file-types = { workspace = true, features = ["clap"] }
 reth-static-file.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-tasks.workspace = true
 reth-storage-api.workspace = true
 reth-storage-overlay.workspace = true
@@ -74,7 +74,6 @@ tokio = { workspace = true, features = ["net"] }
 socket2 = { workspace = true, features = ["all"] }
 
 # misc
-human_bytes.workspace = true
 eyre.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 lz4.workspace = true
@@ -83,7 +82,6 @@ serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
 tracing.workspace = true
-backon.workspace = true
 secp256k1 = { workspace = true, features = ["global-context", "std", "recovery"] }
 tokio-stream.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
@@ -96,7 +94,6 @@ fdlimit.workspace = true
 toml = { workspace = true, features = ["display"] }
 
 # tui
-comfy-table.workspace = true
 crossterm.workspace = true
 ratatui = { workspace = true, features = ["crossterm"] }
 
@@ -106,13 +103,16 @@ arbitrary = { workspace = true, optional = true }
 proptest-arbitrary-interop = { workspace = true, optional = true }
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-ethereum-cli.workspace = true
+reth-node-ethereum.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-storage-overlay/fuzz",
     "reth-trie/fuzz",
     "reth-tasks/fuzz",
@@ -127,6 +127,22 @@ fuzz = [
     "reth-trie-common?/fuzz",
     "reth-db/fuzz",
     "reth-prune/fuzz",
+    "reth-cli-runner/fuzz",
+    "reth-discv5/fuzz",
+    "reth-era-downloader/fuzz",
+    "reth-era-utils/fuzz",
+    "reth-exex/fuzz",
+    "reth-net-nat/fuzz",
+    "reth-node-builder/fuzz",
+    "reth-node-core/fuzz",
+    "reth-node-events/fuzz",
+    "reth-node-metrics/fuzz",
+    "reth-ethereum-cli/fuzz",
+    "reth-db-common/fuzz",
+    "reth-discv4/fuzz",
+    "reth-network-p2p/fuzz",
+    "reth-trie-db/fuzz",
+    "reth-node-ethereum/fuzz",
 ]
 arbitrary = [
     "secp256k1/arbitrary",

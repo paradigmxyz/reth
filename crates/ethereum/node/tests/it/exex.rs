@@ -25,7 +25,7 @@ where
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn basic_exex() {
     let config = NodeConfig::test();
     let db = create_test_rw_db();

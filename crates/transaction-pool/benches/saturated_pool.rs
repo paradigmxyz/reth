@@ -361,9 +361,37 @@ fn bench_canonical_state_change(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmarks a canonical state update that only raises the blob fee, against a pool at capacity
+/// that holds no blob transactions.
+fn bench_blob_fee_increase(c: &mut Criterion) {
+    let mut group = c.benchmark_group("saturated_pool");
+    group.sample_size(30);
+
+    let (pool, _) = build_saturated_pool();
+    let block = tip_block();
+    let mut blob_fee = pool.block_info().pending_blob_fee.unwrap_or_default();
+
+    group.bench_function("blob_fee_increase_at_capacity", |b| {
+        b.iter(|| {
+            blob_fee += 1;
+            pool.on_canonical_state_change(CanonicalStateUpdate {
+                new_tip: &block,
+                pending_block_base_fee: BASE_FEE,
+                pending_block_blob_fee: Some(blob_fee),
+                changed_accounts: Vec::new(),
+                mined_transactions: Vec::new(),
+                update_kind: PoolUpdateKind::Commit,
+            })
+        })
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_add_transactions,
+    bench_blob_fee_increase,
     bench_canonical_state_change,
     bench_update_accounts,
     bench_update_accounts_single_tx_senders

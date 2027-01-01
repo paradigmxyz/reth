@@ -7,14 +7,14 @@ use crate::{
 use alloy_primitives::hex;
 use bytes::{Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream};
+use reth_concurrency::_async::time::timeout;
 use reth_eth_wire_types::{
-    DisconnectReason, EthMessage, EthNetworkPrimitives, ProtocolMessage, StatusMessage,
-    UnifiedStatus,
+    message::MessageError, DisconnectReason, EthMessage, EthNetworkPrimitives, ProtocolMessage,
+    StatusMessage, UnifiedStatus,
 };
 use reth_ethereum_forks::ForkFilter;
 use reth_primitives_traits::GotExpected;
 use std::{fmt::Debug, future::Future, pin::Pin, time::Duration};
-use tokio::time::timeout;
 use tokio_stream::StreamExt;
 use tracing::{debug, trace};
 
@@ -108,7 +108,7 @@ where
         };
 
         if their_msg.len() > MAX_MESSAGE_SIZE {
-            unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+            Self::disconnect_rejected(unauth).await;
             return Err(EthStreamError::MessageTooBig(their_msg.len()));
         }
 
@@ -125,7 +125,10 @@ where
                     msg = %hex::encode(log_prefix(&their_msg)),
                     "decode error in eth handshake"
                 );
-                unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+                Self::disconnect_rejected(unauth).await;
+                if let MessageError::ExpectedStatusMessage(_) = err {
+                    return Err(EthHandshakeError::NonStatusMessageInHandshake.into())
+                }
                 return Err(EthStreamError::InvalidMessage(err));
             }
         };
@@ -133,7 +136,7 @@ where
         trace!("Validating incoming ETH status from peer");
 
         if status.genesis() != their_status_message.genesis() {
-            unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+            Self::disconnect_rejected(unauth).await;
             return Err(EthHandshakeError::MismatchedGenesis(
                 GotExpected { expected: status.genesis(), got: their_status_message.genesis() }
                     .into(),
@@ -142,7 +145,7 @@ where
         }
 
         if status.version() != their_status_message.version() {
-            unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+            Self::disconnect_rejected(unauth).await;
             return Err(EthHandshakeError::MismatchedProtocolVersion(GotExpected {
                 got: their_status_message.version(),
                 expected: status.version(),
@@ -151,7 +154,7 @@ where
         }
 
         if *status.chain() != *their_status_message.chain() {
-            unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+            Self::disconnect_rejected(unauth).await;
             return Err(EthHandshakeError::MismatchedChain(GotExpected {
                 got: *their_status_message.chain(),
                 expected: *status.chain(),
@@ -163,7 +166,7 @@ where
         if let StatusMessage::Legacy(s) = &their_status_message &&
             s.total_difficulty.bit_len() > 160
         {
-            unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+            Self::disconnect_rejected(unauth).await;
             return Err(EthHandshakeError::TotalDifficultyBitLenTooLarge {
                 got: s.total_difficulty.bit_len(),
                 maximum: 160,
@@ -176,7 +179,7 @@ where
             .validate(their_status_message.forkid())
             .map_err(EthHandshakeError::InvalidFork)
         {
-            unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
+            Self::disconnect_rejected(unauth).await;
             return Err(err.into());
         }
 
@@ -195,5 +198,13 @@ where
         }
 
         Ok(UnifiedStatus::from_message(their_status_message))
+    }
+
+    /// Disconnects a peer whose handshake is rejected, best effort: the peer may already have
+    /// reset the connection, and the rejection must still be returned.
+    async fn disconnect_rejected(unauth: &mut S) {
+        if let Err(err) = unauth.disconnect(DisconnectReason::ProtocolBreach).await {
+            trace!(err = %EthStreamError::from(err), "failed to disconnect rejected peer");
+        }
     }
 }

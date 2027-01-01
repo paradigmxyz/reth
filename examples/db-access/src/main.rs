@@ -244,7 +244,7 @@ fn state_provider_example<T: StateProvider, H: HeaderProvider>(
     );
 
     // Returns a bundled proof with the account's info
-    let proof = provider.proof(Default::default(), address, &slots)?;
+    let proof = provider.proof(address, &slots)?;
 
     // Can verify the returned proof against the state root
     proof.verify(state_root)?;

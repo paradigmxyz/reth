@@ -163,3 +163,71 @@ pub mod proto {
         }
     }
 }
+
+/// A transport for a peer that resets the connection.
+pub(crate) mod reset {
+    use crate::{CanDisconnect, DisconnectReason};
+    use bytes::{Bytes, BytesMut};
+    use futures::{Sink, SinkExt, Stream};
+    use std::{
+        future::Future,
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    /// Yields the remote's reply, then behaves as if the remote reset the connection: the first
+    /// frame sent goes through and every later write fails.
+    #[derive(Debug)]
+    pub(crate) struct ResetAfterReply {
+        reply: Option<BytesMut>,
+        sent: bool,
+    }
+
+    impl ResetAfterReply {
+        pub(crate) fn new(reply: impl Into<BytesMut>) -> Self {
+            Self { reply: Some(reply.into()), sent: false }
+        }
+    }
+
+    impl Stream for ResetAfterReply {
+        type Item = io::Result<BytesMut>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.reply.take().map(Ok))
+        }
+    }
+
+    impl Sink<Bytes> for ResetAfterReply {
+        type Error = io::Error;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, _: Bytes) -> io::Result<()> {
+            if std::mem::replace(&mut self.sent, true) {
+                return Err(io::ErrorKind::ConnectionReset.into())
+            }
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl CanDisconnect<Bytes> for ResetAfterReply {
+        fn disconnect(
+            &mut self,
+            _: DisconnectReason,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            // A disconnect writes a frame, like `P2PStream::disconnect`.
+            Box::pin(self.send(Bytes::new()))
+        }
+    }
+}

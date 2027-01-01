@@ -183,7 +183,7 @@ pub struct TransactionsManagerMetrics {
     /* ================ POOL IMPORTS ================ */
     /// Number of transactions about to be imported into the pool.
     pub(crate) pending_pool_imports: Gauge,
-    /// Encoded byte size of the transactions about to be imported into the pool, including blob
+    /// In-memory byte size of the transactions about to be imported into the pool, including blob
     /// sidecars.
     pub(crate) pending_pool_imports_bytes: Gauge,
     /// Total number of bad imports, imports that fail because the transaction is badly formed
@@ -195,7 +195,7 @@ pub struct TransactionsManagerMetrics {
     /// capacity. Note, this is not a limit to the number of inflight requests, but a health
     /// measure.
     pub(crate) capacity_pending_pool_imports: Counter,
-    /// Encoded byte size of pending pool imports at which the
+    /// In-memory byte size of pending pool imports at which the
     /// [`TransactionPool`](reth_transaction_pool::TransactionPool) is considered to be at
     /// capacity. Like [`Self::capacity_pending_pool_imports`], this is a health measure.
     pub(crate) capacity_pending_pool_imports_bytes: Counter,
@@ -239,8 +239,8 @@ pub struct TransactionsManagerMetrics {
     ///
     /// Duration in seconds.
     pub(crate) acc_duration_poll_fetch_events: Gauge,
-    /// Accumulated time spent streaming and propagating transactions that were successfully
-    /// imported into the pool, in one call to poll the
+    /// Accumulated time spent propagating transactions that were successfully imported into the
+    /// pool, in one call to poll the
     /// [`TransactionsManager`](crate::transactions::TransactionsManager) future.
     ///
     /// Duration in seconds.
@@ -296,6 +296,10 @@ pub struct TransactionFetcherMetrics {
     /// Total number of tracked hashes dropped because no candidate remains or the bounded
     /// fetch-attempt budget was exhausted.
     pub(crate) hashes_dropped_no_candidate_peers: Counter,
+    /// Total number of [`PooledTransactions`](reth_eth_wire::PooledTransactions) responses that
+    /// held a transaction not matching the type or size its peer announced. Each one disconnects
+    /// the peer's session.
+    pub(crate) announcement_mismatches: Counter,
 }
 
 /// Measures the duration of executing the given code block. The duration is added to the given

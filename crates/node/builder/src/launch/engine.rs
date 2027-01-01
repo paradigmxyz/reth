@@ -231,7 +231,8 @@ impl<B> EngineNodeLauncher<B> {
 
         let event_sender = EventSender::default();
 
-        let beacon_engine_handle = ConsensusEngineHandle::new(consensus_engine_tx.clone());
+        let beacon_engine_handle = ConsensusEngineHandle::new(consensus_engine_tx.clone())
+            .with_witness_requests(Default::default());
 
         // The JWT secret is only used by the auth server, so don't read or create it when the auth
         // server is disabled.
@@ -384,7 +385,7 @@ impl<B> EngineNodeLauncher<B> {
             // tree handler to prevent re-execution if that block is received as payload from
             // the CL
             loop {
-                tokio::select! {
+                reth_concurrency::_async::select! {
                     event = orchestrator.next() => {
                         let Some(event) = event else { break };
                         debug!(target: "reth::cli", "Event: {event}");

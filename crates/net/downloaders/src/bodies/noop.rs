@@ -20,6 +20,8 @@ impl<B: Block + 'static> BodyDownloader for NoopBodiesDownloader<B> {
     fn set_download_range(&mut self, _: RangeInclusive<BlockNumber>) -> DownloadResult<()> {
         Ok(())
     }
+
+    fn reset(&mut self) {}
 }
 
 impl<B: Block + 'static> Stream for NoopBodiesDownloader<B> {

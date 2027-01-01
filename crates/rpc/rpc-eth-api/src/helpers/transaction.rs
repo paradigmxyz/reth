@@ -1,7 +1,10 @@
 //! Database access for `eth_` transaction RPC methods. Loads transaction and receipt data w.r.t.
 //! network.
 
-use super::{EthApiSpec, EthSigner, LoadBlock, LoadFee, LoadReceipt, LoadState, SpawnBlocking};
+use super::{
+    bal::can_trace_with_bal, EthApiSpec, EthSigner, LoadBlock, LoadFee, LoadReceipt, LoadState,
+    SpawnBlocking,
+};
 use crate::{
     helpers::{estimate::EstimateCall, spec::SignersForRpc},
     FromEthApiError, FullEthApiTypes, IntoEthApiError, RpcNodeCore, RpcNodeCoreExt, RpcReceipt,
@@ -15,14 +18,17 @@ use alloy_dyn_abi::TypedData;
 use alloy_eip7928::bal::DecodedBal;
 use alloy_eips::{eip2718::Encodable2718, BlockId};
 use alloy_network::{TransactionBuilder, TransactionBuilder4844};
-use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
+use alloy_primitives::{Address, BlockNumber, Bytes, TxHash, B256, U256};
 use alloy_rpc_types_eth::{state::EvmOverrides, TransactionInfo, TransactionRequest};
 use evm2::evm::Bal as EvmBal;
 use futures::{Future, StreamExt};
 use reth_chain_state::CanonStateSubscriptions;
+use reth_chainspec::{ChainSpecProvider, EthChainSpec};
+use reth_network_api::NetworkInfo;
 use reth_primitives_traits::{
     BlockBody, Recovered, RecoveredBlock, SignedTransaction, TxTy, WithEncoded,
 };
+use reth_prune_types::PruneSegment;
 use reth_rpc_convert::{transaction::RpcConvert, RpcTxReq, TransactionConversionError};
 use reth_rpc_eth_types::{
     block::convert_transaction_receipt,
@@ -31,8 +37,8 @@ use reth_rpc_eth_types::{
     EthResult, FillTransaction, SignError, TransactionSource,
 };
 use reth_storage_api::{
-    BlockNumReader, BlockReaderIdExt, ProviderBlock, ProviderReceipt, ProviderTx,
-    TransactionsProvider,
+    BlockBodyIndicesProvider, BlockNumReader, BlockReaderIdExt, ProviderBlock, ProviderReceipt,
+    ProviderTx, PruneCheckpointReader, TransactionsProvider,
 };
 use reth_transaction_pool::{
     AddedTransactionOutcome, PoolPooledTx, PoolTransaction, PoolTx, TransactionOrigin,
@@ -151,7 +157,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
         async move {
             let mut stream = this.provider().canonical_state_stream();
             let hash = EthTransactions::send_raw_transaction(&this, tx).await?;
-            tokio::time::timeout(timeout_duration, async {
+            reth_concurrency::_async::time::timeout(timeout_duration, async {
                 while let Some(notification) = stream.next().await {
                     let chain = notification.committed();
                     if let Some((block, tx, receipt, all_receipts)) =
@@ -276,6 +282,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
     ///
     /// Returns None if the transaction does not exist or is pending
     /// Note: The tx receipt is not available for pending transactions.
+    ///
+    /// Returns [`EthApiError::PrunedHistoryUnavailable`] if the receipt has been pruned.
     fn transaction_receipt(
         &self,
         hash: B256,
@@ -353,15 +361,15 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
 
             // Take the receipt from the block's receipts, which `build_transaction_receipt` needs
             // for gas accounting anyway. They are missing if pruned.
-            let Some(all_receipts) = self
+            let all_receipts = self
                 .cache()
                 .get_receipts(meta.block_hash)
                 .await
-                .map_err(Self::Error::from_eth_err)?
-            else {
-                return Ok(None);
-            };
-            let Some(receipt) = all_receipts.get(meta.index as usize).cloned() else {
+                .map_err(Self::Error::from_eth_err)?;
+            let Some((receipt, all_receipts)) = all_receipts.and_then(|all_receipts| {
+                Some((all_receipts.get(meta.index as usize).cloned()?, all_receipts))
+            }) else {
+                ensure_receipts_not_pruned(self, meta.block_number).await?;
                 return Ok(None);
             };
 
@@ -437,11 +445,13 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 return Ok(None);
             }
 
+            // The genesis block, which is not always block 0, contains no transactions.
+            let low = self.provider().chain_spec().genesis_header().number() + 1;
             let high = self.provider().best_block_number().map_err(Self::Error::from_eth_err)?;
 
             // Perform a binary search over the block range to find the block in which the sender's
             // nonce reached the requested nonce.
-            let num = binary_search::<_, _, Self::Error>(1, high, |mid| async move {
+            let num = binary_search::<_, _, Self::Error>(low, high, |mid| async move {
                 let mid_nonce =
                     self.transaction_count(sender, Some(mid.into())).await?.saturating_to::<u64>();
 
@@ -536,20 +546,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 request.as_mut().set_nonce(nonce);
             }
 
-            let chain_id = self.chain_id();
-            // A caller that pins `chainId` is asserting which chain it means to sign for.
-            // Silently rewriting it would sign and submit on a different chain than asked
-            // for, so reject the mismatch instead. Matches geth's `setDefaults`.
-            if let Some(request_chain_id) = request.as_ref().chain_id() &&
-                request_chain_id != chain_id.to::<u64>()
-            {
-                return Err(EthApiError::InvalidParams(format!(
-                    "chainId does not match node's (have={request_chain_id}, want={})",
-                    chain_id.to::<u64>()
-                ))
-                .into())
-            }
-            request.as_mut().set_chain_id(chain_id.to());
+            self.set_chain_id(request.as_mut())?;
 
             // set fee defaults if not already set before, same as `fill_transaction`
             if request.as_ref().gas_price().is_none() {
@@ -618,20 +615,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 request.as_mut().set_nonce(nonce);
             }
 
-            let chain_id = self.chain_id();
-            // A caller that pins `chainId` is asserting which chain it means to sign for.
-            // Silently rewriting it would sign and submit on a different chain than asked
-            // for, so reject the mismatch instead. Matches geth's `setDefaults`.
-            if let Some(request_chain_id) = request.as_ref().chain_id() &&
-                request_chain_id != chain_id.to::<u64>()
-            {
-                return Err(EthApiError::InvalidParams(format!(
-                    "chainId does not match node's (have={request_chain_id}, want={})",
-                    chain_id.to::<u64>()
-                ))
-                .into())
-            }
-            request.as_mut().set_chain_id(chain_id.to());
+            self.set_chain_id(request.as_mut())?;
 
             if request.as_ref().has_eip4844_fields() &&
                 request.as_ref().max_fee_per_blob_gas().is_none()
@@ -716,13 +700,13 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
         }
     }
 
-    /// Signs a transaction request using the given account in request
+    /// Signs a transaction request for the node's chain using the given account.
     /// Returns the EIP-2718 encoded signed transaction.
     ///
-    /// Rejects requests that mix legacy and EIP-1559 fee fields.
+    /// Rejects requests that specify a different chain ID or mix legacy and EIP-1559 fee fields.
     fn sign_transaction(
         &self,
-        request: RpcTxReq<Self::NetworkTypes>,
+        mut request: RpcTxReq<Self::NetworkTypes>,
     ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send {
         async move {
             ensure_no_conflicting_fee_fields(request.as_ref())?;
@@ -732,6 +716,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 None => return Err(SignError::NoAccount.into_eth_err()),
             };
 
+            self.set_chain_id(request.as_mut())?;
             Ok(self.sign_request(&from, request).await?.encoded_2718().into())
         }
     }
@@ -761,6 +746,21 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
             .find(|signer| signer.is_signer_for(account))
             .map(|signer| dyn_clone::clone_box(&**signer))
             .ok_or_else(|| SignError::NoAccount.into_eth_err())
+    }
+
+    /// Applies the node's chain ID to the request.
+    ///
+    /// Rejects an explicit mismatch, as in geth's `setDefaults`.
+    fn set_chain_id(&self, request: &mut TransactionRequest) -> Result<(), Self::Error> {
+        let chain_id = self.network().chain_id();
+        let requested = *request.chain_id.get_or_insert(chain_id);
+        if requested != chain_id {
+            return Err(EthApiError::InvalidParams(format!(
+                "chainId does not match node's (have={requested}, want={chain_id})"
+            ))
+            .into())
+        }
+        Ok(())
     }
 }
 
@@ -801,16 +801,6 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
         tx: &[u8],
     ) -> EthResult<Recovered<PoolPooledTx<Self::Pool>>> {
         self.recover_raw_transaction(tx)
-    }
-
-    /// Decodes and recovers raw pooled transactions in order, stopping at the first error.
-    ///
-    /// Uses [`Self::recover_raw_pooled_transaction`] for each transaction.
-    fn recover_raw_pooled_transactions(
-        &self,
-        txs: impl IntoIterator<Item = impl AsRef<[u8]>>,
-    ) -> EthResult<Vec<Recovered<PoolPooledTx<Self::Pool>>>> {
-        txs.into_iter().map(|tx| self.recover_raw_pooled_transaction(tx.as_ref())).collect()
     }
 
     /// Recovers the sender of a mined transaction, reusing a cached sender when configured.
@@ -950,6 +940,7 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
     /// block access list, if any.
     ///
     /// The BAL is only returned if it is already cached, it is never fetched from the BAL store.
+    /// It is also not returned for blocks before Cancun, because traces can't start from it.
     #[expect(clippy::type_complexity)]
     fn transaction_and_block_and_maybe_bal(
         &self,
@@ -980,7 +971,10 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
                 .get_recovered_block_and_maybe_bal(block_hash)
                 .await
                 .map_err(Self::Error::from_eth_err)?;
-            Ok(block_and_bal.map(|(block, bal)| (transaction, block, bal)))
+            Ok(block_and_bal.map(|(block, bal)| {
+                let bal = bal.filter(|_| can_trace_with_bal(self.provider(), block.timestamp()));
+                (transaction, block, bal)
+            }))
         }
     }
 }
@@ -991,4 +985,41 @@ const fn ensure_no_conflicting_fee_fields(request: &TransactionRequest) -> EthRe
         return Err(EthApiError::ConflictingFeeFieldsInRequest)
     }
     Ok(())
+}
+
+/// Checks whether missing receipts for a known block are covered by the prune checkpoint.
+pub(super) async fn ensure_receipts_not_pruned<Eth: RpcNodeCore + SpawnBlocking>(
+    eth: &Eth,
+    requested: BlockNumber,
+) -> Result<(), Eth::Error> {
+    eth.spawn_blocking_io(move |this| {
+        let provider = this.provider();
+        // Use the same checkpoints as `eth_capabilities`, adjusted for retained receipts.
+        let Some((_, checkpoint)) = provider
+            .get_prune_checkpoints_for_availability()
+            .map_err(Eth::Error::from_eth_err)?
+            .into_iter()
+            .find(|(segment, _)| *segment == PruneSegment::Receipts)
+        else {
+            return Ok(());
+        };
+
+        // A pruner run that stops inside a block leaves that block partially pruned.
+        let mut earliest_available = checkpoint.block_number.map_or(0, |number| number + 1);
+        if let Some(tx_number) = checkpoint.tx_number &&
+            provider
+                .block_body_indices(earliest_available)
+                .map_err(Eth::Error::from_eth_err)?
+                .is_some_and(|indices| indices.contains_tx(tx_number))
+        {
+            earliest_available += 1;
+        }
+        if requested < earliest_available {
+            return Err(
+                EthApiError::PrunedHistoryUnavailable { requested, earliest_available }.into()
+            )
+        }
+        Ok(())
+    })
+    .await
 }

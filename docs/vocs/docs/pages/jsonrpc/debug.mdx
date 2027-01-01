@@ -115,6 +115,10 @@ This expects an RLP-encoded block.
 
 Similar to [`debug_traceBlock`](#debug_traceblock), `debug_traceBlockByHash` accepts a block hash and will replay the block that is already present in the database.
 
+> **Note**
+>
+> Over HTTP/1.1 and HTTP/2, a result larger than 1 MiB is sent in chunks while the block is traced. If a transaction fails or the response exceeds `--rpc.max-response-size` after that, the server aborts the response instead of returning a JSON-RPC error.
+
 | Client | Method invocation                                                    |
 | ------ | -------------------------------------------------------------------- |
 | RPC    | `{"method": "debug_traceBlockByHash", "params": [block_hash, opts]}` |
@@ -122,6 +126,10 @@ Similar to [`debug_traceBlock`](#debug_traceblock), `debug_traceBlockByHash` acc
 ## `debug_traceBlockByNumber`
 
 Similar to [`debug_traceBlockByHash`](#debug_traceblockbyhash), `debug_traceBlockByNumber` accepts a block number and will replay the block that is already present in the database.
+
+> **Note**
+>
+> Over HTTP/1.1 and HTTP/2, a result larger than 1 MiB is sent in chunks while the block is traced. If a transaction fails or the response exceeds `--rpc.max-response-size` after that, the server aborts the response instead of returning a JSON-RPC error.
 
 | Client | Method invocation                                                        |
 | ------ | ------------------------------------------------------------------------ |

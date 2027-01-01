@@ -3,12 +3,9 @@
 use clap::Parser;
 use futures::FutureExt;
 use reth_cli_util::{get_secret_key, load_secret_key::rng_secret_key};
+use reth_concurrency::_async::select;
 use reth_discv4::{DiscoveryUpdate, Discv4, Discv4Config};
-use reth_discv5::{
-    discv5::{self, Event, ListenConfig},
-    enr::EnrCombinedKeyWrapper,
-    Config, Discv5, IpMode,
-};
+use reth_discv5::{Config, Discv5, Event, IpMode, ListenConfig};
 use reth_net_nat::NatResolver;
 use reth_network_peers::{id2pk, pk2id, AnyNode, Enr, NodeRecord};
 use secp256k1::SecretKey;
@@ -18,7 +15,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use tokio::{net::UdpSocket, select};
+use tokio::net::UdpSocket;
 use tokio_stream::StreamExt;
 use tracing::{info, warn};
 
@@ -85,12 +82,7 @@ impl Command {
             // same port. That sibling socket doubles as discv4's secondary-family egress, so
             // discv4 answers both families on the shared port.
             let mut discv5_config = self.discv5_config(&nat, &seeds);
-            let discv5_cfg = discv5_config.discv5_config_mut();
-            let secondary_addr = reth_discv5::config::sibling_addr(
-                &discv5_cfg.listen_config,
-                self.addr,
-                shared_port,
-            );
+            let secondary_addr = discv5_config.listen_config().sibling_addr(self.addr, shared_port);
             let secondary_socket = match secondary_addr {
                 Some(addr) => Some(bind_socket(addr).await?),
                 None => None,
@@ -100,7 +92,7 @@ impl Command {
             } else {
                 (secondary_socket.clone(), Some(shared_socket.clone()))
             };
-            discv5_cfg.listen_config = ListenConfig::FromSockets { ipv4, ipv6 };
+            *discv5_config.listen_config_mut() = ListenConfig::FromSockets { ipv4, ipv6 };
 
             let (discv4, discv4_service, mut ingress) =
                 Discv4::bind_shared(shared_socket, secondary_socket, local_enr, sk, discv4_config)?;
@@ -111,12 +103,12 @@ impl Command {
             log_discv5_enr(&discv5);
 
             // A dedicated task forwards discv4 frames to their ingress and logs discv5 sessions.
-            let forwarder = tokio::spawn(
+            let forwarder = reth_concurrency::_async::spawn(
                 async move {
                     while let Some(event) = updates.recv().await {
                         match event {
-                            Event::UnrecognizedFrame(frame) => {
-                                ingress.handle_packet(&frame.packet, frame.src_address).await
+                            Event::UnrecognizedFrame { src_address, packet } => {
+                                ingress.handle_packet(&packet, src_address).await
                             }
                             Event::SessionEstablished(enr, _) => {
                                 info!("(Discv5) new peer added, peer_id={:?}", enr.id())
@@ -267,10 +259,7 @@ impl Command {
                 AnyNode::Enr(enr) => {
                     let record = self.enr_endpoint(enr, nat)?;
                     seeds.enr_records.push(record);
-                    let EnrCombinedKeyWrapper(enr) = enr.clone().try_into().map_err(|err| {
-                        eyre::eyre!("--bootnodes entry has an invalid ENR ({err}): {node}")
-                    })?;
-                    seeds.enrs.push(enr);
+                    seeds.enrs.push(enr.clone());
                     record
                 }
                 node => eyre::bail!(
@@ -360,7 +349,7 @@ impl Command {
         } else {
             ListenConfig::Ipv4 { ip: Ipv4Addr::UNSPECIFIED, port }
         };
-        builder = builder.discv5_config(discv5::ConfigBuilder::new(listen).build());
+        builder = builder.listen_config(listen);
 
         for ip in &nat.advertised_ips {
             builder = builder.advertised_ip(*ip);
@@ -412,7 +401,7 @@ struct BootnodeSeeds {
     /// `enode://` entries: seed discv4 directly and discv5 as unsigned boot nodes.
     enodes: Vec<NodeRecord>,
     /// Signed `enr:` entries: seed discv5.
-    enrs: Vec<discv5::Enr>,
+    enrs: Vec<Enr<SecretKey>>,
     /// Endpoints derived from `enrs`: seed discv4.
     enr_records: Vec<NodeRecord>,
 }
@@ -452,9 +441,9 @@ fn fixed_external_ip(nat: &NatResolver) -> eyre::Result<IpAddr> {
 }
 
 /// Whether discv5 can dial `enr` with the sockets it binds, delegating to
-/// [`discv5::IpMode::get_contactable_addr`]. A zero-port endpoint passes the ip mode check but is
+/// [`IpMode::get_contactable_addr`]. A zero-port endpoint passes the ip mode check but is
 /// not dialable, so it is rejected too.
-fn discv5_contactable(enr: &discv5::Enr, bind_ipv4: bool, bind_ipv6: bool) -> bool {
+fn discv5_contactable(enr: &Enr<SecretKey>, bind_ipv4: bool, bind_ipv6: bool) -> bool {
     match (bind_ipv4, bind_ipv6) {
         (true, true) => IpMode::DualStack,
         (false, true) => IpMode::Ip6,
@@ -547,7 +536,7 @@ mod tests {
         let config = command.discv5_config(&nat, &command.seed_nodes(&nat).unwrap());
         let sk = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
-        let (enr, _, _, _) = build_local_enr(&sk, &config);
+        let enr = build_local_enr(&sk, &config).unwrap();
 
         // discv5 shares discv4's port, so it advertises the `--addr` port.
         assert_eq!(enr.ip6(), Some("2001:db8::1".parse().unwrap()));
@@ -569,7 +558,7 @@ mod tests {
         let config = command.discv5_config(&nat, &command.seed_nodes(&nat).unwrap());
         let sk = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
-        let (enr, _, _, _) = build_local_enr(&sk, &config);
+        let enr = build_local_enr(&sk, &config).unwrap();
 
         assert_eq!(enr.ip4(), Some("1.2.3.4".parse().unwrap()));
         assert_eq!(enr.udp4(), Some(45678));
@@ -591,7 +580,7 @@ mod tests {
         let config = command.discv5_config(&nat, &command.seed_nodes(&nat).unwrap());
         let sk = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
-        let (enr, _, _, _) = build_local_enr(&sk, &config);
+        let enr = build_local_enr(&sk, &config).unwrap();
 
         assert_eq!(enr.ip6(), Some("2001:db8::1".parse().unwrap()));
         assert_eq!(enr.udp6(), Some(45678));
@@ -616,7 +605,7 @@ mod tests {
         assert_eq!(nat.advertised_ips, vec!["2001:db8::1".parse::<IpAddr>().unwrap()]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn shared_socket_binds_both_families_on_one_port() {
         // A v4 and a v6 socket must bind the SAME port (V6ONLY prevents the clash). The probes
         // skip single-stack hosts; past them, a regressed V6ONLY must fail loudly.
@@ -903,7 +892,6 @@ mod tests {
 
         let canonical =
             Enr::builder().ip6("2001:db8::9".parse().unwrap()).udp6(30303).build(&sk).unwrap();
-        let canonical = EnrCombinedKeyWrapper::try_from(canonical).unwrap().0;
         assert!(discv5_contactable(&canonical, false, true));
     }
 
@@ -931,7 +919,7 @@ mod tests {
         let config = command.discv5_config(&nat, &command.seed_nodes(&nat).unwrap());
         let sk = SecretKey::from_secret_bytes([1u8; 32]).unwrap();
 
-        let (enr, _, _, _) = build_local_enr(&sk, &config);
+        let enr = build_local_enr(&sk, &config).unwrap();
 
         // discv5 shares discv4's port, so both families advertise the `--addr` port.
         assert_eq!(enr.ip4(), Some("1.2.3.4".parse().unwrap()));

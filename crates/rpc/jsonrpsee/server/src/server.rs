@@ -43,14 +43,14 @@ use crate::{
         ws::{is_upgrade_request, upgrade_response, BackgroundTaskParams},
     },
     utils::{
-        accept_error_backoff, deserialize_notification, no_request_within, NotifyOnRequest,
-        PermitBody, WriteTimeoutIo, DEFAULT_FIRST_REQUEST_TIMEOUT, DEFAULT_PING_INTERVAL,
-        DEFAULT_WRITE_TIMEOUT,
+        accept_error_backoff, no_request_within, NotifyOnRequest, PermitBody, WriteTimeoutIo,
+        DEFAULT_FIRST_REQUEST_TIMEOUT, DEFAULT_PING_INTERVAL, DEFAULT_REQUEST_BODY_READ_TIMEOUT,
+        DEFAULT_WRITE_TIMEOUT, SHUTDOWN_GRACE_PERIOD,
     },
     HttpBody, HttpRequest, HttpResponse, LOG_TARGET,
 };
 
-use futures_util::future::{Either, FutureExt};
+use futures_util::future::FutureExt;
 use hyper::body::{Bytes, Incoming};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -149,9 +149,13 @@ where
         let stop_handle = StopHandle::new(stop_rx);
 
         match self.server_cfg.tokio_runtime.take() {
-            Some(rt) => rt.spawn(self.start_inner(methods, stop_handle)),
-            None => tokio::spawn(self.start_inner(methods, stop_handle)),
-        };
+            Some(rt) => {
+                rt.spawn(self.start_inner(methods, stop_handle));
+            }
+            None => {
+                reth_concurrency::_async::spawn(self.start_inner(methods, stop_handle));
+            }
+        }
 
         ServerHandle::new(stop_tx)
     }
@@ -166,8 +170,16 @@ where
         let (drop_on_completion, mut process_connection_awaiter) = mpsc::channel::<()>(1);
 
         loop {
-            match try_accept_conn(&listener, stopped).await {
-                AcceptConnection::Established { socket, remote_addr, stop } => {
+            // The stop signal is polled first: a listener that keeps returning without ever pending
+            // would starve it, and the server could no longer be stopped.
+            let accepted = reth_concurrency::_async::select! {
+                biased;
+                _ = &mut stopped => break,
+                accepted = listener.accept() => accepted,
+            };
+
+            match accepted {
+                Ok((socket, remote_addr)) => {
                     process_connection(ProcessConnection {
                         http_middleware: &self.http_middleware,
                         rpc_middleware: self.rpc_middleware.clone(),
@@ -180,16 +192,18 @@ where
                         socket,
                         drop_on_completion: drop_on_completion.clone(),
                     });
-                    stopped = stop;
                 }
-                AcceptConnection::Err((e, stop)) => {
+                Err(e) => {
                     tracing::debug!(target: LOG_TARGET, "Error while awaiting a new connection: {:?}", e);
-                    let Some(stop) = accept_error_backoff(&e, stop).await else { break };
-                    stopped = stop;
+                    if accept_error_backoff(&e, &mut stopped).await.is_none() {
+                        break
+                    }
                 }
-                AcceptConnection::Shutdown => break,
             }
         }
+
+        // Refuse new connections while the open ones drain.
+        drop(listener);
 
         // Drop the last Sender
         drop(drop_on_completion);
@@ -217,7 +231,7 @@ pub struct ServerConfig {
     /// Whether batch requests are supported by this server or not.
     pub(crate) batch_requests_config: BatchRequestConfig,
     /// Custom tokio runtime to run the server on.
-    pub(crate) tokio_runtime: Option<tokio::runtime::Handle>,
+    pub(crate) tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
     /// Enable HTTP.
     pub(crate) enable_http: bool,
     /// Enable WS.
@@ -232,6 +246,8 @@ pub struct ServerConfig {
     /// Timeout for writing a single message to a WebSocket connection and for a stalled HTTP
     /// response write.
     pub(crate) write_timeout: Duration,
+    /// Timeout for reading a request body after its head has arrived. `None` disables the timeout.
+    pub(crate) request_body_read_timeout: Option<Duration>,
     /// Interval at which WebSocket connections are pinged. A connection that completes neither a
     /// message nor a pong within twice this interval is closed.
     pub(crate) ping_interval: Duration,
@@ -308,6 +324,7 @@ impl Default for ServerConfigBuilder {
             id_provider: Arc::new(RandomIntegerIdProvider),
             first_request_timeout: Some(DEFAULT_FIRST_REQUEST_TIMEOUT),
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            request_body_read_timeout: Some(DEFAULT_REQUEST_BODY_READ_TIMEOUT),
             ping_interval: DEFAULT_PING_INTERVAL,
         })
     }
@@ -353,10 +370,10 @@ impl ServerConfigBuilder {
         self
     }
 
-    /// Configure a custom [`tokio::runtime::Handle`] to run the server on.
+    /// Configure a custom [`reth_concurrency::_async::runtime::Handle`] to run the server on.
     ///
-    /// Default: [`tokio::spawn`]
-    pub fn custom_tokio_runtime(mut self, rt: tokio::runtime::Handle) -> Self {
+    /// Default: [`reth_concurrency::_async::spawn`]
+    pub fn custom_tokio_runtime(mut self, rt: reth_concurrency::_async::runtime::Handle) -> Self {
         self.0.tokio_runtime = Some(rt);
         self
     }
@@ -454,6 +471,19 @@ impl ServerConfigBuilder {
     /// Default is 10 seconds.
     pub fn set_write_timeout(mut self, write_timeout: Duration) -> Self {
         self.0.write_timeout = write_timeout;
+        self
+    }
+
+    /// Configure how long reading a request body may take after its head has arrived, before the
+    /// request is answered with `408 Request Timeout`. Bodies already collected by HTTP
+    /// middleware, such as a decompression layer, are not covered. `None` disables the timeout.
+    ///
+    /// Default is 30 seconds.
+    pub fn set_request_body_read_timeout(
+        mut self,
+        request_body_read_timeout: Option<Duration>,
+    ) -> Self {
+        self.0.request_body_read_timeout = request_body_read_timeout;
         self
     }
 
@@ -713,8 +743,6 @@ where
     }
 
     fn call(&mut self, request: HttpRequest<Body>) -> Self::Future {
-        let request = request.map(HttpBody::new);
-
         let conn_guard = &self.inner.conn_guard;
         let conn_id = self.inner.conn_id;
 
@@ -763,7 +791,7 @@ where
 
                     let rpc_service = self.rpc_middleware.service(rpc_service);
 
-                    tokio::spawn(
+                    reth_concurrency::_async::spawn(
                         async move {
                             let upgraded = match hyper::upgrade::on(request).await {
                                 Ok(u) => u,
@@ -822,6 +850,7 @@ where
             let max_response_size = this.server_cfg.max_response_body_size;
             let max_request_size = this.server_cfg.max_request_body_size;
             let batch_config = this.server_cfg.batch_requests_config;
+            let request_body_read_timeout = this.server_cfg.request_body_read_timeout;
 
             let rpc_service = this
                 .http_rpc_service
@@ -835,9 +864,14 @@ where
                 .clone();
 
             Box::pin(async move {
-                let rp =
-                    http::call_with_service(request, batch_config, max_request_size, &*rpc_service)
-                        .await;
+                let rp = http::call_with_service(
+                    request,
+                    batch_config,
+                    max_request_size,
+                    request_body_read_timeout,
+                    &*rpc_service,
+                )
+                .await;
                 // NOTE: The `conn guard` must be held until the response body is written (or
                 // dropped) to respect the `max_connections` limit, because hyper writes the body
                 // after this future completes.
@@ -934,13 +968,15 @@ fn process_connection<RpcMiddleware, HttpMiddleware, Body>(
 
         tokio::pin!(stopped, conn);
 
-        let res = tokio::select! {
+        let res = reth_concurrency::_async::select! {
             res = &mut conn => res,
             _ = &mut stopped => {
                 // NOTE: the connection should continue to be polled until shutdown can finish.
                 // Thus, both lines below are needed and not a nit.
                 conn.as_mut().graceful_shutdown();
-                conn.await
+                reth_concurrency::_async::time::timeout(SHUTDOWN_GRACE_PERIOD, conn)
+                    .await
+                    .unwrap_or_else(|e| Err(e.into()))
             }
             err = no_request_within(&request_received, first_request_timeout) => Err(err),
         };
@@ -951,34 +987,7 @@ fn process_connection<RpcMiddleware, HttpMiddleware, Body>(
         drop(drop_on_completion)
     };
     // `#[instrument]` only spans this function, so the connection span is carried into the task.
-    tokio::spawn(serve.in_current_span());
-}
-
-enum AcceptConnection<S> {
-    Shutdown,
-    Established { socket: TcpStream, remote_addr: SocketAddr, stop: S },
-    Err((std::io::Error, S)),
-}
-
-async fn try_accept_conn<S>(listener: &TcpListener, stopped: S) -> AcceptConnection<S>
-where
-    S: Future + Unpin,
-{
-    let accept = listener.accept();
-    tokio::pin!(accept);
-
-    // `select` polls its first argument first and returns as soon as that one is ready, so the
-    // stop signal has to come first: with `accept` first, a listener that keeps returning without
-    // ever pending starves the stop signal and the server can no longer be stopped.
-    match futures_util::future::select(stopped, accept).await {
-        Either::Left(_) => AcceptConnection::Shutdown,
-        Either::Right((res, stop)) => match res {
-            Ok((socket, remote_addr)) => {
-                AcceptConnection::Established { socket, remote_addr, stop }
-            }
-            Err(e) => AcceptConnection::Err((e, stop)),
-        },
-    }
+    reth_concurrency::_async::spawn(serve.in_current_span());
 }
 
 /// Parses `body` as a single JSON-RPC message (`is_single`) or a batch, dispatches it to
@@ -1002,13 +1011,13 @@ where
 {
     // Single request or notification
     if is_single {
-        if let Ok(req) = serde_json::from_slice::<Request<'_>>(body) {
-            catch_call_panic(req.id(), || rpc_service.call(req)).await
-        } else if let Ok(notif) = deserialize_notification(body) {
-            rpc_service.notification(notif).await
-        } else {
-            let (id, code) = prepare_error(body);
-            MethodResponse::error(id, ErrorObject::from(code))
+        match serde_json::from_slice::<Message<'_>>(body).map(BatchEntry::from) {
+            Ok(BatchEntry::Call(req)) => catch_call_panic(req.id(), || rpc_service.call(req)).await,
+            Ok(BatchEntry::Notification(notif)) => rpc_service.notification(notif).await,
+            Err(_) => {
+                let (id, code) = prepare_error(body);
+                MethodResponse::error(id, ErrorObject::from(code))
+            }
         }
     }
     // Batch of requests.
@@ -1071,27 +1080,43 @@ fn parse_batch(body: &[u8], max_len: usize) -> Result<Batch<'_>, MethodResponse>
 
 /// Classifies a raw batch entry as a call, a notification or an invalid request.
 fn parse_batch_entry(call: &JsonRawValue) -> Result<BatchEntry<'_>, BatchEntryErr<'_>> {
-    // The derived `Deserialize` impls below also accept a JSON array holding the fields in
-    // order, so only objects may reach them.
+    // The derived `Deserialize` impl below also accepts a JSON array holding the fields in
+    // order, so only objects may reach it.
     if !call.get().starts_with('{') {
         return Err(BatchEntryErr::new(Id::Null, ErrorCode::InvalidRequest.into()));
     }
 
-    if let Ok(req) = serde_json::from_str(call.get()) {
-        Ok(BatchEntry::Call(req))
-    } else if let Ok(notif) = deserialize_notification(call.get().as_bytes()) {
-        Ok(BatchEntry::Notification(notif))
-    } else {
-        let id = match serde_json::from_str::<jsonrpsee_types::InvalidRequest>(call.get()) {
-            Ok(err) => err.id,
-            Err(_) => Id::Null,
-        };
+    serde_json::from_str::<Message<'_>>(call.get()).map(BatchEntry::from).map_err(|_| {
+        let id = serde_json::from_str::<jsonrpsee_types::InvalidRequest<'_>>(call.get())
+            .map_or(Id::Null, |err| err.id);
+        BatchEntryErr::new(id, ErrorCode::InvalidRequest.into())
+    })
+}
 
-        Err(BatchEntryErr::new(id, ErrorCode::InvalidRequest.into()))
+/// A call if it has an `id`, a notification otherwise.
+#[derive(Deserialize)]
+struct Message<'a> {
+    jsonrpc: TwoPointZero,
+    #[serde(borrow, default, deserialize_with = "deserialize_present_id")]
+    id: Option<Id<'a>>,
+    #[serde(borrow)]
+    method: Cow<'a, str>,
+    #[serde(borrow)]
+    params: Option<&'a JsonRawValue>,
+}
+
+impl<'a> From<Message<'a>> for BatchEntry<'a> {
+    fn from(message: Message<'a>) -> Self {
+        let Message { jsonrpc, id, method, params } = message;
+        let params = params.map(Cow::Borrowed);
+        match id {
+            Some(id) => Self::Call(Request { jsonrpc, id, method, params }),
+            None => Self::Notification(Notification::new(method, params)),
+        }
     }
 }
 
-/// A valid batch entry: a call if it has an `id`, a notification otherwise.
+/// A [`Message`] without unknown members.
 ///
 /// Unknown members use the raw pass, which validates UTF-8 even in ignored values.
 #[derive(Deserialize)]
@@ -1109,11 +1134,7 @@ struct ValidBatchEntry<'a> {
 impl<'a> From<ValidBatchEntry<'a>> for BatchEntry<'a> {
     fn from(entry: ValidBatchEntry<'a>) -> Self {
         let ValidBatchEntry { jsonrpc, id, method, params } = entry;
-        let params = params.map(Cow::Borrowed);
-        match id {
-            Some(id) => Self::Call(Request { jsonrpc, id, method, params }),
-            None => Self::Notification(Notification::new(method, params)),
-        }
+        Message { jsonrpc, id, method, params }.into()
     }
 }
 
@@ -1207,10 +1228,17 @@ impl<'de> Visitor<'de> for BatchSeed<'_, 'de> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
-    use futures_util::future;
+    use futures_util::stream;
+    use http_body::{Body, Frame};
+    use http_body_util::StreamBody;
+    use hyper::{header::CONTENT_TYPE, Method, StatusCode, Version};
+    use std::{
+        convert::Infallible,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
     use test_case::test_case;
 
     const CALL: &str = r#"{"jsonrpc":"2.0","method":"m","params":[1],"id":1}"#;
@@ -1229,17 +1257,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn try_accept_conn_observes_stop_before_a_waiting_connection() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    async fn server_observes_stop_before_a_waiting_connection() {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let server = Builder::new()
+            .set_http_middleware(tower::ServiceBuilder::new().layer_fn(
+                move |service: TowerServiceNoHttp<Identity>| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    service
+                },
+            ))
+            .build("127.0.0.1:0")
+            .await
+            .unwrap();
 
-        let _client = TcpStream::connect(addr).await.unwrap();
+        let _client = TcpStream::connect(server.local_addr().unwrap()).await.unwrap();
         // Let the kernel put the connection in the backlog, so that `accept` would hand it over on
         // its first poll and only the polling order keeps it waiting.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let accepted = try_accept_conn(&listener, future::ready(())).await;
-        assert!(matches!(accepted, AcceptConnection::Shutdown));
+        let handle = server.start(Methods::new());
+        handle.stop().unwrap();
+        handle.stopped().await;
+        assert_eq!(accepted.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http2_body_read_timeout_ends_stream_with_headers() {
+        let (_stop_tx, stop_rx) = watch::channel(());
+        let mut service = TowerServiceNoHttp {
+            inner: Arc::new(ServiceData {
+                methods: Methods::new(),
+                stop_handle: StopHandle::new(stop_rx),
+                conn_id: 0,
+                conn_guard: ConnectionGuard::new(1),
+                server_cfg: ServerConfig::builder()
+                    .set_request_body_read_timeout(Some(Duration::from_secs(1)))
+                    .build(),
+                http_rpc_service: OnceLock::new(),
+            }),
+            rpc_middleware: RpcServiceBuilder::new(),
+        };
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .version(Version::HTTP_2)
+            .header(CONTENT_TYPE, "application/json")
+            .body(StreamBody::new(stream::pending::<Result<Frame<Bytes>, Infallible>>()))
+            .unwrap();
+
+        let response = tokio::time::timeout(Duration::from_secs(2), service.call(request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(response.body().is_end_stream());
     }
 
     #[test_case(&[CALL, CALL], usize::MAX; "calls")]

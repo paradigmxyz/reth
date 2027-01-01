@@ -159,6 +159,10 @@ where
     ) -> Result<(), ConsensusError> {
         validate_block_pre_execution_with_tx_root(block, &self.chain_spec, transaction_root)
     }
+
+    fn is_transient_error(&self, error: &ConsensusError) -> bool {
+        matches!(error, ConsensusError::TimestampIsInFuture { .. })
+    }
 }
 
 impl<H, ChainSpec> HeaderValidator<H> for EthBeaconConsensus<ChainSpec>

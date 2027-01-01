@@ -366,7 +366,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn address_keyed_state_cannot_host_an_attempt() {
         let factory = create_test_provider_factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -384,7 +384,7 @@ mod tests {
         assert_eq!(provider.snap_attempt().unwrap(), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_new_attempt_drops_progress_another_build_wrote() {
         let factory = factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -404,7 +404,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn restarting_at_the_same_pivot_takes_a_new_identity() {
         let factory = factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -421,7 +421,7 @@ mod tests {
         provider.authorize_snap_write(second).unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn abandoning_an_attempt_keeps_its_identity_taken() {
         let factory = factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -439,7 +439,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn committing_keeps_downloaded_state_and_progress_together() {
         let factory = factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -452,7 +452,7 @@ mod tests {
         assert_eq!(downloaded(&provider), (true, true));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn rolling_back_drops_downloaded_state_and_progress_together() {
         let factory = factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -466,7 +466,7 @@ mod tests {
         assert_eq!(downloaded(&provider), (false, false));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn the_pivot_advances_repeatedly_within_one_attempt() {
         let factory = factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -486,7 +486,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn the_pivot_only_moves_forward() {
         let factory = factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -503,7 +503,7 @@ mod tests {
         provider.authorize_snap_write(write).unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn the_pivot_cannot_move_off_the_canonical_chain() {
         let factory = factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -516,7 +516,7 @@ mod tests {
         provider.authorize_snap_write(write).unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_generation_must_carry_the_root_of_its_canonical_header() {
         let factory = factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -535,7 +535,7 @@ mod tests {
         provider.authorize_snap_write(write).unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_verified_attempt_accepts_no_further_writes() {
         let factory = factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -554,7 +554,7 @@ mod tests {
         assert!(provider.snap_attempt().unwrap().unwrap().is_verified());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_record_this_build_cannot_read_is_reported_rather_than_ignored() {
         let factory = factory();
 

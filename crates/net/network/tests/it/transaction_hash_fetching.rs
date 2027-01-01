@@ -26,7 +26,7 @@ fn hashes_only() -> TransactionsManagerConfig {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn announced_transactions_are_fetched_from_announcing_peer() {
     init_test_tracing();
 
@@ -47,7 +47,7 @@ async fn announced_transactions_are_fetched_from_announcing_peer() {
     wait_for_transactions(peer1.pool().unwrap(), &hashes).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn transactions_reach_all_peers_by_broadcast_and_fetching() {
     init_test_tracing();
 
@@ -69,7 +69,7 @@ async fn transactions_reach_all_peers_by_broadcast_and_fetching() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn transactions_announced_by_many_peers_are_fetched() {
     init_test_tracing();
 
@@ -94,7 +94,7 @@ async fn transactions_announced_by_many_peers_are_fetched() {
     wait_for_transactions(listening_peer.pool().unwrap(), &hashes).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn transaction_hash_fetching() {
     init_test_tracing();
 

@@ -10,20 +10,18 @@ use alloy_consensus::transaction::TransactionMeta;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{TxHash, B256};
 use reth_chainspec::ChainInfo;
-use reth_concurrency::sync::parking_lot::RwLock;
+use reth_concurrency::sync::{
+    atomic::{AtomicU64, Ordering},
+    parking_lot::RwLock,
+    time::Instant,
+};
 use reth_ethereum_primitives::EthPrimitives;
 use reth_execution_types::RecoveredBlockAndExecutionOutput;
 use reth_metrics::{metrics::Gauge, Metrics};
 use reth_primitives_traits::{
     BlockBody as _, NodePrimitives, RecoveredBlock, SealedBlock, SealedHeader,
 };
-use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::Instant,
-};
+use std::sync::Arc;
 use tokio::sync::{broadcast, watch};
 
 /// Size of the broadcast channel used to notify canonical state events.

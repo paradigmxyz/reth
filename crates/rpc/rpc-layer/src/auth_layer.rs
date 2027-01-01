@@ -149,7 +149,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use crate::JwtAuthValidator;

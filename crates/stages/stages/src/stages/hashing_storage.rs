@@ -299,7 +299,7 @@ mod tests {
     stage_test_suite_ext!(StorageHashingTestRunner, storage_hashing);
 
     /// Execute with low clean threshold so as to hash whole storage
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_clean_storage_hashing() {
         let (previous_stage, stage_progress) = (500, 100);
 

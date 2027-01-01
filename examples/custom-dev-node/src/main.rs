@@ -20,7 +20,7 @@ use reth_ethereum::{
     tasks::Runtime,
 };
 
-#[tokio::main]
+#[reth_concurrency::main]
 async fn main() -> eyre::Result<()> {
     let runtime = Runtime::test();
 

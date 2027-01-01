@@ -12,8 +12,12 @@ description = "Banlist for peers and IPs"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
 # ethereum
 alloy-primitives.workspace = true
 
 # networking
 ipnet.workspace = true
+
+[features]
+fuzz = ["reth-concurrency/fuzz"]

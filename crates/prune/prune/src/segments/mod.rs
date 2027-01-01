@@ -253,7 +253,8 @@ mod tests {
     };
     use reth_testing_utils::generators::{self, random_block_range, BlockRangeParams};
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_prune_input_get_next_tx_num_range_no_to_block() {
         let input = PruneInput {
             previous_checkpoint: None,

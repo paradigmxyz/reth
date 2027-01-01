@@ -229,7 +229,7 @@ mod tests {
     use reth_provider::ProviderError;
     use std::{future::poll_fn, sync::Arc, time::Duration};
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_handle_valid_block() {
         let mut fixture = TestFixture::new(EngineResponses::both_valid()).await;
         fixture
@@ -245,7 +245,7 @@ mod tests {
             .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_handle_invalid_new_payload() {
         let mut fixture = TestFixture::new(EngineResponses::invalid_new_payload()).await;
         fixture
@@ -261,7 +261,7 @@ mod tests {
             .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_handle_invalid_fcu() {
         let mut fixture = TestFixture::new(EngineResponses::invalid_fcu()).await;
         fixture
@@ -353,7 +353,7 @@ mod tests {
             handle_engine_msg(from_engine, responses).await;
 
             let (service, handle) = ImportService::new(consensus, engine_handle);
-            tokio::spawn(async move {
+            reth_concurrency::_async::spawn(async move {
                 service.await.unwrap();
             });
 
@@ -368,7 +368,7 @@ mod tests {
             let block_msg = create_test_block();
             self.handle.send_block(block_msg, PeerId::random()).unwrap();
 
-            let outcomes = tokio::time::timeout(Duration::from_secs(1), async {
+            let outcomes = reth_concurrency::_async::time::timeout(Duration::from_secs(1), async {
                 let mut outcomes = Vec::new();
                 while outcomes.len() < 2 {
                     let outcome = poll_fn(|cx| self.handle.poll_outcome(cx))
@@ -401,7 +401,7 @@ mod tests {
         mut from_engine: mpsc::UnboundedReceiver<BeaconEngineMessage<EthEngineTypes>>,
         responses: EngineResponses,
     ) {
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             while let Some(message) = from_engine.recv().await {
                 match message {
                     BeaconEngineMessage::NewPayload { tx, .. } => {

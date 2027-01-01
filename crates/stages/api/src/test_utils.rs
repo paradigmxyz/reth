@@ -1,13 +1,8 @@
 #![allow(missing_docs)]
 
 use crate::{ExecInput, ExecOutput, Stage, StageError, StageId, UnwindInput, UnwindOutput};
-use std::{
-    collections::VecDeque,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-};
+use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
+use std::{collections::VecDeque, sync::Arc};
 
 /// A test stage that can be used for testing.
 ///

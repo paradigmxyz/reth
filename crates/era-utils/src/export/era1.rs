@@ -6,6 +6,7 @@ use alloy_consensus::{BlockHeader, TxReceipt};
 use alloy_primitives::{B256, U256};
 use alloy_rlp::Encodable;
 use eyre::{eyre, Result};
+use reth_chainspec::EthereumHardforks;
 use reth_era::{
     common::file_ops::{EraFileId, StreamWriter},
     e2s::types::{Header, IndexEntry},
@@ -25,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 impl EraBlockWriter for Era1 {
     fn write_file<H, B, R>(
+        _chain_spec: &impl EthereumHardforks,
         network: &str,
         max_blocks_per_file: u64,
         blocks: &[ExportBlock<H, B, R>],

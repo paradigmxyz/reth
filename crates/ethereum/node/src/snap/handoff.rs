@@ -210,6 +210,7 @@ pub(crate) mod tests {
     use alloy_consensus::Header;
     use alloy_primitives::B256;
     use futures::future::{ready, Ready};
+    use reth_concurrency::_async::block_on;
     use reth_db::{tables, transaction::DbTxMut};
     use reth_downloaders::snap::{AccountRangeDownloader, AccountRangeOutcome};
     use reth_eth_wire_types::snap::{
@@ -361,8 +362,7 @@ pub(crate) mod tests {
         let downloader =
             AccountRangeDownloader::new(WholeTrieClient(accounts), request, Runtime::test())
                 .unwrap();
-        let AccountRangeOutcome::Verified(range) = futures::executor::block_on(downloader).unwrap()
-        else {
+        let AccountRangeOutcome::Verified(range) = block_on(downloader).unwrap() else {
             panic!("the client serves the requested root")
         };
         provider.commit_account_range(write, &range, Default::default(), Vec::new()).unwrap();
@@ -425,7 +425,7 @@ pub(crate) mod tests {
         factory
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn resuming_without_an_interrupted_publish_changes_nothing() {
         let (factory, ..) = downloading();
 
@@ -436,7 +436,7 @@ pub(crate) mod tests {
         assert_eq!(factory.check_consistency().unwrap(), (None, None));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn the_block_after_the_pivot_appends_to_the_anchored_files() {
         let factory = published();
         let provider = factory.database_provider_rw().unwrap();
@@ -446,7 +446,7 @@ pub(crate) mod tests {
         provider.commit().unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_pivot_reorged_out_is_abandoned_instead_of_published() {
         let factory = with_headers();
         let provider = factory.database_provider_rw().unwrap();
@@ -473,7 +473,7 @@ pub(crate) mod tests {
         assert!(provider.active_snap_write().unwrap().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn an_abandoned_attempt_is_not_an_interrupted_publish() {
         let (factory, ..) = downloading();
         let provider = factory.database_provider_rw().unwrap();
@@ -487,7 +487,7 @@ pub(crate) mod tests {
         assert_eq!(provider.get_stage_checkpoint(StageId::Execution).unwrap(), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_root_mismatch_abandons_the_attempt_before_publishing() {
         let (factory, write) = downloading();
         let provider = factory.database_provider_rw().unwrap();
@@ -514,7 +514,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_handoff_accepts_the_state_with_its_publish() {
         let (factory, write) = rebuilt();
 
@@ -525,7 +525,7 @@ pub(crate) mod tests {
         assert_published(&factory);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_publish_interrupted_before_its_checkpoints_resumes_at_startup() {
         let (factory, ..) = rebuilt();
         interrupt_publish(&factory);
@@ -537,7 +537,7 @@ pub(crate) mod tests {
         assert_published(&factory);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_rejected_publish_keeps_the_static_files() {
         let (factory, write) = rebuilt();
         let provider = factory.database_provider_rw().unwrap();
@@ -549,7 +549,7 @@ pub(crate) mod tests {
         assert_eq!(factory.static_file_provider().earliest_history_height(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_resume_cut_short_resumes_again() {
         let (factory, ..) = rebuilt();
         interrupt_publish(&factory);
@@ -562,7 +562,7 @@ pub(crate) mod tests {
         assert_published(&factory);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_stopped_handoff_publishes_nothing() {
         let (factory, write) = handed_to_merkle();
         let stop = CancellationToken::new();

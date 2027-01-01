@@ -131,14 +131,7 @@ impl<T: PoolTransaction> PoolEventBroadcast<T> {
     pub fn subscribe(&mut self, tx_hash: TxHash) -> TransactionEvents {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
-        match self.broadcasters_by_hash.entry(tx_hash) {
-            Entry::Occupied(mut entry) => {
-                entry.get_mut().senders.push(tx);
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(PoolEventBroadcaster { senders: vec![tx] });
-            }
-        };
+        self.subscribe_with_sender(tx_hash, tx);
         TransactionEvents { hash: tx_hash, events: rx }
     }
 
@@ -217,6 +210,22 @@ impl<T: PoolTransaction> PoolEventBroadcast<T> {
             FullTransactionEvent::Mined { tx_hash: *tx, block_hash },
         );
     }
+
+    /// Registers an existing channel for the given transaction hash.
+    pub(super) fn subscribe_with_sender(
+        &mut self,
+        tx_hash: TxHash,
+        sender: UnboundedSender<TransactionEvent>,
+    ) {
+        match self.broadcasters_by_hash.entry(tx_hash) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().senders.push(sender);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(PoolEventBroadcaster { senders: vec![sender] });
+            }
+        }
+    }
 }
 
 /// All Sender half(s) of the event channels for all transactions.
@@ -252,7 +261,8 @@ impl<T: PoolTransaction> AllPoolEventsBroadcaster<T> {
 
 /// All Sender half(s) of the event channels for a specific transaction.
 ///
-/// This mimics [`tokio::sync::broadcast`] but uses separate channels and is unbounded.
+/// This mimics [`tokio::sync::broadcast`] but uses separate channels and is
+/// unbounded.
 #[derive(Default, Debug)]
 struct PoolEventBroadcaster {
     /// Corresponding sender half(s) for event listener channel

@@ -134,7 +134,7 @@ mod tests {
     use alloy_eips::BlockNumHash;
     use alloy_primitives::B256;
 
-    #[test]
+    #[reth_concurrency::test]
     fn selects_the_bal_capable_pivot_behind_the_head() {
         let headers = chain(Some(0));
         let expected = headers[2].clone();
@@ -147,7 +147,7 @@ mod tests {
         assert_eq!(generation.state_root(), expected.state_root);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_recent_finalized_block_is_anchored_to_instead_of_the_head_distance() {
         let headers = chain(Some(0));
         let expected = headers[1].clone();
@@ -159,7 +159,7 @@ mod tests {
         assert_eq!(generation.target().hash, expected.hash_slow());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn finality_stalled_outside_the_advance_window_falls_back_to_the_head_distance() {
         let headers = chain(Some(0));
         let fallback = headers[2].clone();
@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(generation.target().hash, fallback.hash_slow());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn an_ineligible_finalized_pivot_falls_back_to_the_head_distance() {
         // Block access lists only start at block 2, so the finalized block predates activation.
         let headers = chain(Some(2));
@@ -188,7 +188,7 @@ mod tests {
         assert_eq!(generation.target().hash, fallback.hash_slow());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn pivot_without_a_block_access_list_hash_is_not_selectable() {
         let provider = provider_with(chain(Some(3)));
 
@@ -197,21 +197,21 @@ mod tests {
         assert_eq!(policy().select(&provider, 3, Some(1)).unwrap(), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn pivot_beyond_downloaded_headers_is_not_selectable() {
         let provider = provider_with(chain(Some(0)));
 
         assert_eq!(policy().select(&provider, 9, None).unwrap(), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn chain_shorter_than_the_head_distance_has_no_pivot() {
         let provider = provider_with(chain(Some(0)));
 
         assert_eq!(policy().with_head_distance(4).select(&provider, 0, None).unwrap(), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_pivot_lagging_past_the_advance_window_is_re_anchored() {
         let policy = policy();
         let generation = SnapGeneration::new(BlockNumHash::new(0, B256::ZERO), B256::ZERO);
@@ -220,7 +220,7 @@ mod tests {
         assert!(policy.needs_advance(generation, 5));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn generation_outside_the_bal_window_is_not_catchable() {
         let policy = policy();
 

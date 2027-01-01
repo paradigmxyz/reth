@@ -1,6 +1,8 @@
-use crate::tree::{payload_processor::reuse::ReuseMiss, TreeOutcome};
+use crate::{
+    tree::{payload_processor::reuse::ReuseMiss, TreeOutcome},
+    FastInstant as Instant,
+};
 use alloy_rpc_types_engine::{PayloadStatus, PayloadStatusEnum};
-use reth_concurrency::sync::time::FastInstant as Instant;
 use reth_engine_primitives::{ForkchoiceStatus, InsertBlockProcessingError, OnForkChoiceUpdated};
 use reth_errors::ProviderError;
 use reth_evm::metrics::ExecutorMetrics;

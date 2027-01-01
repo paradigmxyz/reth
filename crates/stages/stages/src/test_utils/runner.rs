@@ -46,7 +46,7 @@ pub(crate) trait ExecuteStageTestRunner: StageTestRunner {
     fn execute(&self, input: ExecInput) -> oneshot::Receiver<Result<ExecOutput, StageError>> {
         let (tx, rx) = oneshot::channel();
         let (db, mut stage) = (self.db().factory.clone(), self.stage());
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             let result = stage.execute_ready(input).await.and_then(|_| {
                 let provider_rw = db.provider_rw().unwrap();
                 let result = stage.execute(&provider_rw, input);
@@ -72,7 +72,7 @@ pub(crate) trait UnwindStageTestRunner: StageTestRunner {
     async fn unwind(&self, input: UnwindInput) -> Result<UnwindOutput, StageError> {
         let (tx, rx) = oneshot::channel();
         let (db, mut stage) = (self.db().factory.clone(), self.stage());
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             let provider = db.provider_rw().unwrap();
             let result = stage.unwind(&provider, input);
             provider.commit().expect("failed to commit");

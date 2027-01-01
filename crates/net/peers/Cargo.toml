@@ -27,6 +27,7 @@ url.workspace = true
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 alloy-primitives = { workspace = true, features = ["rand"] }
 rand.workspace = true
 secp256k1 = { workspace = true, features = ["rand"] }
@@ -44,6 +45,7 @@ std = [
     "thiserror/std",
     "url/std",
     "serde_json/std",
+    "reth-concurrency/std",
 ]
 secp256k1 = [
     "dep:secp256k1",

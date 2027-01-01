@@ -1,7 +1,7 @@
 use alloy_consensus::{
     EnvKzgSettings, EthereumTxEnvelope, SidecarBuilder, SimpleCoder, TxEip4844Variant, TxEnvelope,
 };
-use alloy_eips::eip7702::SignedAuthorization;
+use alloy_eips::{eip7594::BlobTransactionSidecarVariant, eip7702::SignedAuthorization};
 use alloy_network::{
     eip2718::Encodable2718, Ethereum, EthereumWallet, NetworkTransactionBuilder,
     TransactionBuilder4844,
@@ -11,6 +11,7 @@ use alloy_rpc_types_eth::{Authorization, TransactionInput, TransactionRequest};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use eyre::Ok;
+use reth_transaction_pool::test_utils::blob_sidecar;
 
 /// Helper for transaction operations
 #[derive(Debug)]
@@ -124,6 +125,28 @@ impl TransactionTestContext {
 
         let signed = Self::sign_tx(wallet, tx).await;
         Ok(signed)
+    }
+
+    /// Creates a blob transaction at `nonce` with `blobs` blobs in an EIP-7594 sidecar and signs
+    /// it. The blobs differ by signer, nonce and index.
+    pub async fn eip7594_blob_tx(
+        chain_id: u64,
+        wallet: PrivateKeySigner,
+        nonce: u64,
+        blobs: u8,
+    ) -> eyre::Result<TxEnvelope> {
+        let mut tx = tx(chain_id, 210000, None, None, nonce, Some(20e9 as u128));
+        let address = wallet.address();
+        let factors = (0..blobs)
+            .map(|index| {
+                // These 29 bytes stay below the modulus.
+                U256::from_be_slice(&[&[index], address.as_slice(), &nonce.to_be_bytes()].concat())
+            })
+            .collect::<Vec<_>>();
+        let (sidecar, _) = blob_sidecar(&factors);
+        tx.set_blob_sidecar(BlobTransactionSidecarVariant::Eip7594(sidecar));
+        tx.set_max_fee_per_blob_gas(15e9 as u128);
+        Ok(Self::sign_tx(wallet, tx).await)
     }
 
     /// Signs an arbitrary [`TransactionRequest`] using the provided wallet

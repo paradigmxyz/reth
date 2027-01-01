@@ -12,6 +12,7 @@ description = "Helpers for working around NAT"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 futures-util.workspace = true
 reqwest.workspace = true
 serde_with = { workspace = true, optional = true }
@@ -21,9 +22,12 @@ if-addrs.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-tracing.workspace = true
+futures-util = { workspace = true, features = ["async-await"] }
 tokio = { workspace = true, features = ["macros", "sync", "test-util"] }
 
 [features]
+fuzz = ["reth-concurrency/fuzz"]
 default = ["serde"]
 serde = ["dep:serde_with"]

@@ -6,6 +6,7 @@ use std::{
 };
 
 use reth_db::test_utils::create_test_rw_db;
+use reth_e2e_test_utils::launch_node;
 use reth_node_builder::{
     sync::{BackfillContext, BackfillSyncBuilder, PipelineBackfill},
     FullNodeComponents, NodeBuilder, NodeConfig,
@@ -83,7 +84,7 @@ fn launch_config() -> (NodeConfig<reth_chainspec::ChainSpec>, TempDir) {
     (NodeConfig::test().with_datadir_args(datadir_args), datadir)
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_basic_setup() {
     // parse CLI -> config
     let config = NodeConfig::test();
@@ -114,7 +115,7 @@ fn test_basic_setup() {
         .check_launch();
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_node_setup() {
     let config = NodeConfig::test();
     let db = create_test_rw_db();
@@ -122,26 +123,28 @@ fn test_node_setup() {
         NodeBuilder::new(config).with_database(db).node(EthereumNode::default()).check_launch();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn custom_backfill_recovers_then_builds() -> eyre::Result<()> {
     let (config, _datadir) = launch_config();
     let backfill = RecordingBackfill::default();
     let calls = Arc::clone(&backfill.calls);
 
-    let _node = NodeBuilder::new(config)
-        .with_database(create_test_rw_db())
-        .with_launch_context(Runtime::test())
-        .with_types::<EthereumNode>()
-        .with_components(EthereumNode::components())
-        .with_add_ons(EthereumAddOns::default())
-        .launch_with_debug_capabilities_and_backfill(backfill)
-        .await?;
+    let _node = launch_node(|runtime| {
+        NodeBuilder::new(config)
+            .with_database(create_test_rw_db())
+            .with_launch_context(runtime)
+            .with_types::<EthereumNode>()
+            .with_components(EthereumNode::components())
+            .with_add_ons(EthereumAddOns::default())
+            .launch_with_debug_capabilities_and_backfill(backfill)
+    })
+    .await?;
 
     assert_eq!(*calls.lock().unwrap(), ["recover", "build"]);
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn failed_backfill_recovery_stops_the_launch() {
     let (config, _datadir) = launch_config();
     let backfill = RecordingBackfill { fail_recovery: true, ..Default::default() };
@@ -160,17 +163,19 @@ async fn failed_backfill_recovery_stops_the_launch() {
     assert_eq!(*calls.lock().unwrap(), ["recover"]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn pending_genesis_unwind_recovers_before_backfill() -> eyre::Result<()> {
     let (config, _datadir) = launch_config();
     let backfill = RecordingBackfill { pending_unwind: true, ..Default::default() };
-    let _node = NodeBuilder::new(config)
-        .with_database(create_test_rw_db())
-        .with_launch_context(Runtime::test())
-        .with_types::<EthereumNode>()
-        .with_components(EthereumNode::components())
-        .with_add_ons(EthereumAddOns::default())
-        .launch_with_debug_capabilities_and_backfill(backfill)
-        .await?;
+    let _node = launch_node(|runtime| {
+        NodeBuilder::new(config)
+            .with_database(create_test_rw_db())
+            .with_launch_context(runtime)
+            .with_types::<EthereumNode>()
+            .with_components(EthereumNode::components())
+            .with_add_ons(EthereumAddOns::default())
+            .launch_with_debug_capabilities_and_backfill(backfill)
+    })
+    .await?;
     Ok(())
 }

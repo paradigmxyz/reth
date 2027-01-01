@@ -3,6 +3,7 @@
 
 use super::metrics::CacheMetrics;
 use alloy_primitives::map::DefaultHashBuilder;
+use reth_concurrency::_async::time::Instant;
 use reth_lru::LruMap;
 use reth_primitives_traits::InMemorySize;
 use std::{
@@ -11,7 +12,6 @@ use std::{
     hash::{BuildHasher, Hash},
     time::Duration,
 };
-use tokio::time::Instant;
 
 /// A multi-consumer LRU cache bounded by entry count and estimated payload size.
 ///
@@ -86,6 +86,43 @@ impl<K: Hash + Eq, V, S, H: BuildHasher> MultiConsumerLruCache<K, V, S, H> {
         self.queued
             .remove(key)
             .inspect(|removed| self.metrics.queued_consumers_count.decrement(removed.len() as f64))
+    }
+
+    /// Returns whether a queued sender for the key passes `is_live`, dropping failing senders
+    /// until the first live one, so each closed sender is checked only once.
+    ///
+    /// Removes the key if no queued sender is live. Reorders the remaining senders.
+    pub(crate) fn has_live_queued(&mut self, key: &K, mut is_live: impl FnMut(&S) -> bool) -> bool {
+        let Some(senders) = self.queued.get_mut(key) else { return false };
+        let queued = senders.len();
+        // Every sender receives the same result, so O(1) swap removal can reorder them.
+        while senders.first().is_some_and(|sender| !is_live(sender)) {
+            senders.swap_remove(0);
+        }
+        self.metrics.queued_consumers_count.decrement((queued - senders.len()) as f64);
+        if senders.is_empty() {
+            self.queued.remove(key);
+            return false
+        }
+        true
+    }
+
+    /// Queues the sender like [`Self::queue`], first dropping senders `is_live` rejects once the
+    /// key's queue is full.
+    pub(crate) fn queue_live(
+        &mut self,
+        key: K,
+        sender: S,
+        is_live: impl FnMut(&S) -> bool,
+    ) -> bool {
+        if let Some(senders) = self.queued.get_mut(&key) &&
+            senders.len() == senders.capacity()
+        {
+            // Reserving room for as many senders as remain keeps pruning amortized O(1).
+            retain_senders(senders, is_live, &self.metrics);
+            senders.reserve(senders.len());
+        }
+        self.queue(key, sender)
     }
 
     /// Returns a reference to the value and refreshes its recency and idle timestamp.
@@ -217,6 +254,17 @@ struct CachedValue<V> {
     last_access: Instant,
 }
 
+// Drops the senders `is_live` rejects and lowers the queued consumers gauge to match.
+fn retain_senders<S>(
+    senders: &mut Vec<S>,
+    is_live: impl FnMut(&S) -> bool,
+    metrics: &CacheMetrics,
+) {
+    let queued = senders.len();
+    senders.retain(is_live);
+    metrics.queued_consumers_count.decrement((queued - senders.len()) as f64);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,7 +289,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn count_and_byte_limits_evict_oldest_entries() {
         let mut cache = MultiConsumerLruCache::<u64, _, ()>::new(3, 10, "test");
         for key in 0..3 {
@@ -260,7 +308,7 @@ mod tests {
         assert_eq!(cache.memory_usage, 10);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn replacement_removal_and_oversized_values() {
         let mut cache = MultiConsumerLruCache::<u64, _, ()>::new(2, 10, "test");
         assert!(cache.insert(0, Weighted(6)));
@@ -284,7 +332,7 @@ mod tests {
         assert_eq!(cache.memory_usage, 0);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn idle_eviction_preserves_hits_and_queued_consumers() {
         let mut cache = MultiConsumerLruCache::<_, _, _>::new(3, 10, "test");
         let timeout = Duration::from_secs(10);
@@ -293,15 +341,15 @@ mod tests {
         }
         assert!(cache.queue(1, 42));
         assert!(!cache.queue(1, 43));
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         assert!(cache.get(&0).is_some());
         assert!(cache.contains_key(&1));
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         cache.evict_expired(Instant::now(), timeout);
         assert_eq!(cache.memory_usage, 3);
         assert_eq!(cache.remove(&1), Some(vec![42, 43]));
         assert!(cache.contains_key(&0));
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         cache.evict_expired(Instant::now(), Duration::ZERO);
         assert_eq!(cache.memory_usage, 3);
         cache.evict_expired(Instant::now(), timeout);
@@ -326,7 +374,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn gauges_only_republished_after_cache_changes() {
         let mut cache = MultiConsumerLruCache::<u64, _, ()>::new(2, 10, "test");
         assert!(!cache.update_cached_metrics());
@@ -340,7 +388,7 @@ mod tests {
         assert!(cache.update_cached_metrics());
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn batched_timestamps_preserve_idle_eviction_order() {
         let mut cache = MultiConsumerLruCache::<u64, _, ()>::new(4, 12, "test");
         let start = Instant::now();
@@ -348,24 +396,24 @@ mod tests {
         for key in 0..3 {
             assert!(cache.insert_at(key, Weighted(3), start));
         }
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         let now = Instant::now();
         assert!(cache.get_at(&0, now).is_some());
 
         // Insertions and later hits in a batch share its timestamp even if the clock advances.
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         assert!(cache.insert_at(3, Weighted(3), now));
         assert!(cache.get_at(&2, now).is_some());
         cache.evict_expired(Instant::now(), timeout);
         assert!(!cache.contains_key(&1));
         assert_eq!(cache.memory_usage, 9);
 
-        tokio::time::advance(timeout / 2).await;
+        reth_concurrency::_async::time::advance(timeout / 2).await;
         cache.evict_expired(Instant::now(), timeout);
         assert_eq!(cache.memory_usage, 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn idle_eviction_is_bounded_and_preserves_renewed_entries() {
         let mut cache = MultiConsumerLruCache::<_, _, _>::new(12, 36, "test");
         let start = Instant::now();
@@ -387,5 +435,24 @@ mod tests {
         assert_eq!(cache.memory_usage, 3);
         assert!(cache.contains_key(&5));
         assert_eq!(cache.remove(&0), Some(vec![42]));
+    }
+
+    #[test]
+    fn has_live_queued_stops_at_first_live_sender() {
+        let mut cache = MultiConsumerLruCache::<u8, Weighted, u32>::new(1, 10, "test");
+        for sender in [0, 1, 2, 3] {
+            cache.queue(0, sender);
+        }
+        let mut checked = 0;
+        let mut is_live = |sender: &u32| {
+            checked += 1;
+            *sender != 0
+        };
+
+        // The closed sender ahead of the live ones is dropped, so the next check stops at once.
+        assert!(cache.has_live_queued(&0, &mut is_live));
+        assert!(cache.has_live_queued(&0, &mut is_live));
+        assert_eq!(checked, 3);
+        assert_eq!(cache.queued[&0].len(), 3);
     }
 }

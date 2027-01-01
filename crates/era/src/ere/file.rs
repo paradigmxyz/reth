@@ -73,6 +73,9 @@ pub struct EreReader<R: Read> {
 /// Records are grouped by type rather than per block, so a complete tuple spans the entire stream.
 /// Iteration is therefore eager: the full set of blocks is materialized up front and yielded from
 /// that buffer, rather than decoded incrementally per item.
+///
+/// Yields only an error if the file has no block index, its last record, since it is then
+/// truncated.
 #[derive(Debug)]
 pub struct EreBlockTupleIterator<R: Read> {
     reader: E2StoreReader<R>,
@@ -134,6 +137,10 @@ impl<R: Read + Seek> EreBlockTupleIterator<R> {
                 }
                 _ => self.other_entries.push(entry),
             }
+        }
+
+        if self.index.is_none() {
+            return Err(E2sError::Ssz("ere file missing block index entry".to_string()));
         }
 
         self.blocks = assemble_blocks(headers, bodies, receipts, proofs, difficulties)?;
@@ -756,5 +763,23 @@ mod tests {
 
         let err = EreReader::new(Cursor::new(&buffer)).read("testnet".to_string());
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn test_ere_iter_rejects_truncated_file() {
+        let file = create_test_ere_file(1000, 2, "testnet", true, true, false, true);
+        let mut buffer = Vec::new();
+        EreWriter::new(&mut buffer).write_file(&file).unwrap();
+        let index_len = 8 + file.group.index.to_entry().data.len();
+
+        // Cut after the version record, and right before the block index.
+        for len in [8, buffer.len() - index_len] {
+            let mut iter = EreReader::new(Cursor::new(&buffer[..len])).iter();
+            assert_eq!(
+                iter.next().unwrap().unwrap_err().to_string(),
+                E2sError::Ssz("ere file missing block index entry".to_string()).to_string()
+            );
+            assert!(iter.next().is_none());
+        }
     }
 }

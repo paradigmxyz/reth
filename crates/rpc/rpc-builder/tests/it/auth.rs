@@ -1,4 +1,5 @@
 //! Auth server tests
+#![cfg(not(all(feature = "fuzz", dst)))]
 
 use crate::utils::{launch_auth, launch_auth_with_config, test_address};
 use alloy_primitives::{BlockHash, U64};

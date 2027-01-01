@@ -110,7 +110,7 @@ mod tests {
         PoolTransaction,
     };
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_best_transactions_chained_iterators() {
         let mut priority_pool = PendingPool::new(MockOrdering::default());
         let mut pool = PendingPool::new(MockOrdering::default());

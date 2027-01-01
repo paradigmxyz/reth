@@ -16,7 +16,7 @@ pub struct DumpGenesisCommand<C: ChainSpecParser> {
         value_name = "CHAIN_OR_PATH",
         long_help = C::help_message(),
         default_value = C::default_value(),
-        value_parser = C::parser()
+        value_parser = C::genesis_parser()
     )]
     chain: Arc<C::ChainSpec>,
 }

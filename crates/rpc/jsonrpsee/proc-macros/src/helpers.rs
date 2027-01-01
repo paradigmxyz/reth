@@ -220,7 +220,7 @@ pub(crate) fn extract_doc_comments(attrs: &[syn::Attribute]) -> TokenStream2 {
     quote! ( #(#docs)* )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::{is_option, may_borrow};
     use syn::parse_quote;

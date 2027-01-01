@@ -6,6 +6,8 @@
 use std::{io, num::NonZeroUsize};
 
 #[cfg(all(feature = "fuzz", dst))]
+use super::deterministic::{self, Waiter};
+#[cfg(all(feature = "fuzz", dst))]
 use shuttle::{sync::atomic::AtomicBool, thread};
 #[cfg(all(feature = "fuzz", dst))]
 use std::{
@@ -51,6 +53,11 @@ impl Builder {
         Self(self.0.stack_size(size))
     }
     /// Spawns a named logical thread in the current simulation.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "Native storage holds results and join ownership without locking across scheduler operations."
+    )]
     pub fn spawn<F, T>(self, work: F) -> io::Result<JoinHandle<T>>
     where
         F: FnOnce() -> T + Send + 'static,
@@ -59,12 +66,24 @@ impl Builder {
         let finished = Arc::new(AtomicBool::new(false));
         // Publish completion inside the logical task, not from a destructor during teardown.
         let completed = finished.clone();
+        // Teardown retains only a unit join; detached results must still be dropped promptly.
+        let result = Arc::new(Mutex::new(None));
+        let output = result.clone();
         let handle = self.0.spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(work));
+            let value = catch_unwind(AssertUnwindSafe(work));
+            *output.lock().unwrap_or_else(|error| error.into_inner()) = Some(value);
             completed.store(true, Ordering::Release);
-            result
         })?;
-        Ok(JoinHandle { handle, finished })
+        let thread = handle.thread().clone();
+        let completion = Arc::new(ThreadCompletion {
+            state: Mutex::new(JoinState {
+                handle: Some(handle),
+                completed: false,
+                waiters: Vec::new(),
+            }),
+        });
+        deterministic::register_thread(completion.clone());
+        Ok(JoinHandle { completion, result, thread, finished })
     }
     /// Spawns a borrowing logical thread; Shuttle does not support scoped metadata.
     ///
@@ -86,20 +105,35 @@ impl Builder {
 #[cfg(all(feature = "fuzz", dst))]
 #[derive(Debug)]
 pub struct JoinHandle<T> {
-    handle: thread::JoinHandle<Result<T>>,
+    completion: Arc<ThreadCompletion>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "Native result storage is never locked across a scheduler operation."
+    )]
+    result: Arc<Mutex<Option<Result<T>>>>,
+    thread: Thread,
     finished: Arc<AtomicBool>,
 }
 
 #[cfg(all(feature = "fuzz", dst))]
 impl<T> JoinHandle<T> {
     /// Waits for termination, including thread-local cleanup, and returns the workload's result.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "The result is read only after actual thread termination."
+    )]
     pub fn join(self) -> Result<T> {
-        self.handle.join()?
+        self.completion.wait();
+        self.result
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .expect("thread completed")
     }
 
     /// Returns the logical thread associated with this handle.
     pub fn thread(&self) -> &Thread {
-        self.handle.thread()
+        &self.thread
     }
 
     /// Returns whether the workload has returned or unwound; final thread cleanup may still run.
@@ -261,5 +295,90 @@ where
             );
             value
         }
+    }
+}
+
+/// Shared termination ownership lets explicit joins and execution teardown wait on the same thread.
+#[cfg(all(feature = "fuzz", dst))]
+#[derive(Debug)]
+pub(super) struct ThreadCompletion {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "Native bookkeeping is never locked across a scheduler operation."
+    )]
+    state: Mutex<JoinState>,
+}
+
+#[cfg(all(feature = "fuzz", dst))]
+impl ThreadCompletion {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Native bookkeeping is released before joining or notifying logical threads."
+    )]
+    pub(super) fn wait(&self) {
+        let waiter = Waiter::new();
+        let handle = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.completed {
+                return
+            }
+            if let Some(handle) = state.handle.take() {
+                Some(handle)
+            } else {
+                state.waiters.push(waiter.clone());
+                None
+            }
+        };
+        if let Some(handle) = handle {
+            handle.join().expect("logical thread cleanup failed");
+            let waiters = {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                state.completed = true;
+                std::mem::take(&mut state.waiters)
+            };
+            for waiter in waiters {
+                waiter.notify();
+            }
+        } else {
+            waiter.wait();
+        }
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Native bookkeeping reads one flag without yielding."
+    )]
+    pub(super) fn is_complete(&self) -> bool {
+        self.state.lock().unwrap_or_else(|error| error.into_inner()).completed
+    }
+}
+
+#[cfg(all(feature = "fuzz", dst))]
+#[derive(Debug)]
+struct JoinState {
+    handle: Option<thread::JoinHandle<()>>,
+    completed: bool,
+    waiters: Vec<Waiter>,
+}
+
+/// Returns the current logical thread's nonzero identity in simulation, or `None` natively.
+///
+/// The identity is unique within one [`crate::Runtime::run`] execution. Outside an execution
+/// it returns `None`. Foreign bindings can use it in place of the shared OS thread identity.
+#[cfg_attr(
+    not(all(feature = "fuzz", dst)),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "The simulated implementation queries the runtime."
+    )
+)]
+pub fn current_simulated_id() -> Option<usize> {
+    #[cfg(all(feature = "fuzz", dst))]
+    {
+        deterministic::is_running().then(|| usize::from(current().id()) + 1)
+    }
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    {
+        None
     }
 }

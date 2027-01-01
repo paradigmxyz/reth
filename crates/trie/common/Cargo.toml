@@ -125,7 +125,6 @@ serde-bincode-compat = [
     "alloy-eips/serde-bincode-compat",
 ]
 test-utils = [
-    "reth-concurrency/test-utils",
     "dep:plain_hasher",
     "dep:hash-db",
     "arbitrary",

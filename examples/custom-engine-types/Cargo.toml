@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-payload-builder.workspace = true
 reth-basic-payload-builder.workspace = true
 reth-ethereum-payload-builder.workspace = true
@@ -16,8 +17,10 @@ alloy-rpc-types = { workspace = true, features = ["engine"] }
 alloy-primitives.workspace = true
 
 eyre.workspace = true
-tokio.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 
 [lints]
+
+[features]
+fuzz = ["reth-payload-builder/fuzz", "reth-basic-payload-builder/fuzz", "reth-concurrency/fuzz"]

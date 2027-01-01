@@ -102,7 +102,7 @@ impl Default for StreamCodec {
 /// it.
 #[derive(Debug)]
 struct ScanState {
-    depth: i32,
+    depth: usize,
     in_str: bool,
     is_escaped: bool,
     start_idx: usize,
@@ -169,6 +169,7 @@ impl tokio_util::codec::Decoder for StreamCodec {
             while self.scan.cursor < buf.len() {
                 let idx = self.scan.cursor;
                 let byte = buf[idx];
+                let mut stray = false;
 
                 if (byte == b'{' || byte == b'[') && !self.scan.in_str {
                     if self.scan.depth == 0 {
@@ -176,7 +177,13 @@ impl tokio_util::codec::Decoder for StreamCodec {
                     }
                     self.scan.depth += 1;
                 } else if (byte == b'}' || byte == b']') && !self.scan.in_str {
-                    self.scan.depth -= 1;
+                    if self.scan.depth == 0 {
+                        // Without an opening bracket this ends a malformed message, which the
+                        // reader rejects. The next message starts after it.
+                        stray = true;
+                    } else {
+                        self.scan.depth -= 1;
+                    }
                 } else if byte == b'"' && !self.scan.is_escaped {
                     self.scan.in_str = !self.scan.in_str;
                 } else if is_whitespace(byte) {
@@ -191,9 +198,10 @@ impl tokio_util::codec::Decoder for StreamCodec {
                     buf.advance(idx + 1);
                     return Ok(Some(lossy(truncated)))
                 }
-                if self.scan.depth == 0 &&
-                    idx != self.scan.start_idx &&
-                    idx - self.scan.start_idx + 1 > self.scan.whitespaces
+                if stray ||
+                    (self.scan.depth == 0 &&
+                        idx != self.scan.start_idx &&
+                        idx - self.scan.start_idx + 1 > self.scan.whitespaces)
                 {
                     let start = self.scan.start_idx;
                     let end = idx + 1;
@@ -219,7 +227,7 @@ impl tokio_util::codec::Decoder for StreamCodec {
                 buf.clear();
                 self.scan.cursor = 0;
             } else if buf.len() > self.max_length {
-                if self.scan.depth <= 0 {
+                if self.scan.depth == 0 {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "message too large"))
                 }
                 // The bytes before an open value are never part of a message.
@@ -458,7 +466,7 @@ mod tests {
         type Error = io::Error;
 
         fn decode(&mut self, buf: &mut BytesMut) -> io::Result<Option<Self::Item>> {
-            let mut depth = 0i32;
+            let mut depth = 0usize;
             let mut in_str = false;
             let mut is_escaped = false;
             let mut start_idx = 0usize;
@@ -466,6 +474,7 @@ mod tests {
 
             for idx in 0..buf.as_ref().len() {
                 let byte = buf.as_ref()[idx];
+                let stray = depth == 0 && !in_str && matches!(byte, b'}' | b']');
 
                 if (byte == b'{' || byte == b'[') && !in_str {
                     if depth == 0 {
@@ -473,7 +482,7 @@ mod tests {
                     }
                     depth += 1;
                 } else if (byte == b'}' || byte == b']') && !in_str {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                 } else if byte == b'"' && !is_escaped {
                     in_str = !in_str;
                 } else if is_whitespace(byte) {
@@ -481,7 +490,7 @@ mod tests {
                 }
                 is_escaped = byte == b'\\' && !is_escaped && in_str;
 
-                if depth == 0 && idx != start_idx && idx - start_idx + 1 > whitespaces {
+                if stray || (depth == 0 && idx != start_idx && idx - start_idx + 1 > whitespaces) {
                     if start_idx > 0 {
                         buf.advance(start_idx);
                     }
@@ -693,8 +702,11 @@ mod tests {
         assert_eq!(codec.decode(&mut buf).unwrap_err().kind(), io::ErrorKind::InvalidData);
 
         let mut codec = StreamCodec::stream_incoming().with_max_length(8);
-        let mut buf = BytesMut::from(&b"}aaaaaaaa"[..]);
-        assert_eq!(codec.decode(&mut buf).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let mut buf = BytesMut::from(&b"}{\"a\":\"aaa"[..]);
+        assert_eq!(codec.decode(&mut buf).unwrap().unwrap(), "}");
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+        buf.put_slice(b"\"}");
+        assert_eq!(codec.decode(&mut buf).unwrap().unwrap(), r#"{"a":"aaa"#);
 
         let mut codec = StreamCodec::default().with_max_length(4);
         let mut buf = BytesMut::from(&b"abcd\nabcdef"[..]);
@@ -742,6 +754,37 @@ mod tests {
                 }
                 assert!(buf.len() <= max_length, "{} bytes buffered", buf.len());
             }
+        }
+    }
+
+    /// Decodes `input` fed in chunks of `chunk_size` bytes and asserts that no bytes remain.
+    fn decode_all(input: &str, chunk_size: usize) -> Vec<String> {
+        let mut codec = StreamCodec::stream_incoming();
+        let mut buf = BytesMut::new();
+        let mut frames = Vec::new();
+        for chunk in input.as_bytes().chunks(chunk_size) {
+            buf.put_slice(chunk);
+            while let Some(frame) = codec.decode(&mut buf).unwrap() {
+                frames.push(frame);
+            }
+        }
+        assert!(buf.is_empty(), "{buf:?} left after {input:?}");
+        frames
+    }
+
+    /// A closing bracket without an opening one ends its own frame, which the server rejects, and
+    /// the frames after it are intact.
+    #[test]
+    fn stray_closing_bracket() {
+        for chunk_size in [usize::MAX, 1] {
+            assert_eq!(
+                decode_all(r#"}{"id":1}{"id":2}"#, chunk_size),
+                ["}", r#"{"id":1}"#, r#"{"id":2}"#]
+            );
+            assert_eq!(
+                decode_all("{\"id\":1}\n]\n{\"id\":2}", chunk_size),
+                [r#"{"id":1}"#, "\n]", r#"{"id":2}"#]
+            );
         }
     }
 }

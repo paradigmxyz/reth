@@ -6,7 +6,6 @@ use crate::{
 };
 use alloy_primitives::{keccak256, BlockNumber, Bytes, B256};
 use bytes::BufMut;
-use core::cmp::Ordering;
 use reth_codecs::DecompressError;
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +18,9 @@ const STORED_BLOCK_ACCESS_LIST_HASH_BYTES: usize = 32;
 /// Block access list table key.
 ///
 /// Encoded as block number followed by block hash so pruning can scan by block number.
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[derive(
+    Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Hash,
+)]
 pub struct StoredBlockAccessListKey {
     block_number: BlockNumber,
     block_hash: B256,
@@ -44,20 +45,6 @@ impl StoredBlockAccessListKey {
     /// Returns the block hash.
     pub const fn hash(&self) -> B256 {
         self.block_hash
-    }
-}
-
-impl Ord for StoredBlockAccessListKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.block_number
-            .cmp(&other.block_number)
-            .then_with(|| self.block_hash.as_slice().cmp(other.block_hash.as_slice()))
-    }
-}
-
-impl PartialOrd for StoredBlockAccessListKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
     }
 }
 
@@ -158,13 +145,19 @@ mod tests {
     use crate::table::{Compress, Decompress};
 
     #[test]
-    fn key_encodes_number_first() {
-        let low_hash = B256::with_last_byte(0xff);
-        let high_hash = B256::ZERO;
-        let low_number = StoredBlockAccessListKey::new(1, low_hash).encode();
-        let high_number = StoredBlockAccessListKey::new(2, high_hash).encode();
+    fn key_order_matches_encoding() {
+        // Number dominates hash, and keys with the same number order by hash bytes.
+        let keys = [
+            StoredBlockAccessListKey::new(1, B256::ZERO),
+            StoredBlockAccessListKey::new(1, B256::with_last_byte(0xff)),
+            StoredBlockAccessListKey::new(2, B256::ZERO),
+            StoredBlockAccessListKey::new(2, B256::repeat_byte(0x01)),
+        ];
 
-        assert!(low_number < high_number);
+        for pair in keys.windows(2) {
+            assert!(pair[0] < pair[1]);
+            assert!(pair[0].encode() < pair[1].encode());
+        }
     }
 
     #[test]

@@ -22,6 +22,10 @@ use crate::{
 pub use config::DnsDiscoveryConfig;
 use enr::Enr;
 pub use error::ParseDnsEntryError;
+use reth_concurrency::{
+    _async::{task::JoinHandle, time::Interval},
+    sync::time::Instant,
+};
 use reth_ethereum_forks::{EnrForkIdEntry, ForkId};
 use reth_lru::LruMap;
 use reth_network_peers::NodeRecord;
@@ -31,17 +35,15 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{ready, Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use sync::SyncTree;
 use tokio::{
     sync::{
-        mpsc,
-        mpsc::{error::TrySendError, UnboundedSender},
+        mpsc::{self, error::TrySendError, UnboundedSender},
         oneshot,
     },
-    task::JoinHandle,
-    time::{Interval, MissedTickBehavior},
+    time::MissedTickBehavior,
 };
 use tokio_stream::{
     wrappers::{ReceiverStream, UnboundedReceiverStream},
@@ -172,7 +174,7 @@ impl<R: Resolver> DnsDiscoveryService<R> {
                 trace!(target: "disc::dns", ?event, "processed");
             }
         });
-        tokio::task::spawn(task as Pin<Box<dyn Future<Output = ()> + Send>>)
+        reth_concurrency::_async::task::spawn(task as Pin<Box<dyn Future<Output = ()> + Send>>)
     }
 
     /// Starts discovery with all configured bootstrap links
@@ -386,7 +388,7 @@ impl<R: Resolver> DnsDiscoveryService<R> {
 
 /// Builds the interval that wakes the service to look for trees due a recheck.
 fn recheck_tick(recheck_interval: Duration) -> Interval {
-    let mut tick = tokio::time::interval(recheck_interval);
+    let mut tick = reth_concurrency::_async::time::interval(recheck_interval);
     // a service that was starved must not then fire a burst of catch-up ticks
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // the first tick would otherwise complete immediately and retry failed root lookups right away.
@@ -461,7 +463,8 @@ mod tests {
         BASE32_NOPAD.encode(&keccak256(entry_txt.as_bytes()).as_slice()[..16])
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_convert_enr_node_record() {
         // rig
         let secret_key = SecretKey::new(&mut secp256k1::rand::rng());
@@ -483,7 +486,8 @@ mod tests {
         assert_eq!(node_record_update.enr, enr);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_decode_and_convert_enr_node_record() {
         // rig
 
@@ -512,7 +516,7 @@ mod tests {
         assert_eq!(node_record_update.enr, enr);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_start_root_sync() {
         reth_tracing::init_test_tracing();
 
@@ -540,7 +544,7 @@ mod tests {
         assert_eq!(tree.root().clone(), root);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_get_node() {
         reth_tracing::init_test_tracing();
 
@@ -572,7 +576,7 @@ mod tests {
 
         let mut node_records = service.node_record_stream();
 
-        let task = tokio::task::spawn(async move {
+        let task = reth_concurrency::_async::task::spawn(async move {
             let record = node_records.next().await.unwrap();
             assert_eq!(record.fork_id, Some(fork_id));
         });
@@ -596,7 +600,7 @@ mod tests {
         task.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_recheck_tree() {
         reth_tracing::init_test_tracing();
 
@@ -626,7 +630,7 @@ mod tests {
         .await;
 
         // await recheck timeout
-        tokio::time::sleep(config.recheck_interval).await;
+        reth_concurrency::_async::time::sleep(config.recheck_interval).await;
 
         let mut new_root = root.clone();
         new_root.sequence_number = new_root.sequence_number.saturating_add(1);
@@ -653,7 +657,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn spawned_service_rechecks_without_outside_wakeups() {
         reth_tracing::init_test_tracing();
 
@@ -682,7 +686,7 @@ mod tests {
         let handle = service.spawn();
 
         // let the initial walk finish and the service go idle
-        tokio::time::sleep(config.recheck_interval * 3).await;
+        reth_concurrency::_async::time::sleep(config.recheck_interval * 3).await;
 
         // publish a change that only a self-scheduled recheck can pick up
         let mut new_root = root.clone();
@@ -700,16 +704,17 @@ mod tests {
         resolver.insert(link.domain.clone(), new_root.to_string());
         resolver.insert(format!("{}.{}", new_root.enr_root.clone(), link.domain), enr_txt);
 
-        let update = tokio::time::timeout(Duration::from_secs(10), node_records.next())
-            .await
-            .expect("service never woke up to recheck the tree")
-            .expect("record stream closed");
+        let update =
+            reth_concurrency::_async::time::timeout(Duration::from_secs(10), node_records.next())
+                .await
+                .expect("service never woke up to recheck the tree")
+                .expect("record stream closed");
         assert_eq!(update.enr, enr);
 
         handle.abort();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_retry_failed_initial_root_lookup() {
         reth_tracing::init_test_tracing();
 
@@ -740,7 +745,7 @@ mod tests {
         assert!(service.trees.is_empty());
 
         resolver.insert(link.domain.clone(), root.to_string());
-        tokio::time::sleep(config.recheck_interval).await;
+        reth_concurrency::_async::time::sleep(config.recheck_interval).await;
 
         poll_fn(|cx| {
             let _ = service.poll(cx);
@@ -752,7 +757,7 @@ mod tests {
         assert_eq!(tree.root().clone(), root);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_hash_mismatch_is_not_cached_and_does_not_poison_same_hash() {
         let secret_key = SecretKey::new(&mut rng());
         let resolver = MapResolver::default();
@@ -792,7 +797,7 @@ mod tests {
         assert_eq!(cached.map(|entry| entry.to_string()), Some(valid_entry));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[ignore]
     async fn test_dns_resolver() {
         reth_tracing::init_test_tracing();

@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     fmt::Debug,
     fs::{self, File},
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 use tracing::{info, warn};
@@ -113,7 +113,7 @@ fn write_report(table: &str, result: &TableDiffResult, output_dir: &Path) -> eyr
     // create directory and open file
     fs::create_dir_all(output_dir)?;
     let file_name = format!("{table}.txt");
-    let mut file = File::create(output_dir.join(&file_name))?;
+    let mut file = BufWriter::new(File::create(output_dir.join(&file_name))?);
 
     // Make a pretty summary header for the table
     writeln!(file, "Diff results for {table}")?;
@@ -163,6 +163,7 @@ fn write_report(table: &str, result: &TableDiffResult, output_dir: &Path) -> eyr
         writeln!(file, "{extra_element}")?;
     }
 
+    file.flush()?;
     let full_file_name = output_dir.join(file_name);
     info!("Done writing diff results for {table} to {}", full_file_name.display());
     Ok(())

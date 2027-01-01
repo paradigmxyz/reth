@@ -12,6 +12,7 @@ description = "A basic payload builder for reth that uses the txpool API to buil
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-execution-cache.workspace = true
 reth-trie-parallel.workspace = true
@@ -41,3 +42,21 @@ metrics.workspace = true
 # misc
 tracing.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
+reth-ethereum-engine-primitives.workspace = true
+reth-provider = { workspace = true, features = ["test-utils"] }
+alloy-rpc-types-engine.workspace = true
+
+[features]
+fuzz = [
+    "reth-execution-cache/fuzz",
+    "reth-trie-parallel/fuzz",
+    "reth-payload-builder/fuzz",
+    "reth-evm/fuzz",
+    "reth-tasks/fuzz",
+    "reth-chain-state/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-provider/fuzz",
+]

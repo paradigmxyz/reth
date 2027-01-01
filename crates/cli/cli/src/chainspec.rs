@@ -61,6 +61,12 @@ pub trait ChainSpecParser: Clone + Send + Sync + 'static {
         Parser(std::marker::PhantomData::<Self>)
     }
 
+    /// Returns the parser used by `dump-genesis`. Parsers with bundled presets can fill in
+    /// their export configuration here. By default this uses the ordinary chain parser.
+    fn genesis_parser() -> impl TypedValueParser<Value = Arc<Self::ChainSpec>> {
+        Self::parser()
+    }
+
     /// Produces a help message for the chain spec argument.
     fn help_message() -> String {
         format!(

@@ -1,17 +1,14 @@
 use crate::{backfill::stream::SingleBlockStreamItem, StreamBackfillJob};
+use reth_concurrency::sync::time::Instant;
 use reth_evm::{
     database::StateProviderDatabase, BlockExecutionError, BlockExecutionOutput, ConfigureEvm,
     Executor,
 };
-use std::{
-    collections::BTreeMap,
-    ops::RangeInclusive,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, ops::RangeInclusive, time::Duration};
 
 use alloy_consensus::BlockHeader;
 use alloy_primitives::BlockNumber;
-use reth_node_api::{Block as _, BlockBody as _, NodePrimitives};
+use reth_node_api::{BlockBody as _, NodePrimitives};
 use reth_primitives_traits::{format_gas_throughput, RecoveredBlock, SignedTransaction};
 use reth_provider::{
     BlockReader, Chain, ExecutionOutcome, ProviderError, StateProvider, StateProviderFactory,
@@ -112,15 +109,9 @@ where
             // Execute the block
             let execute_start = Instant::now();
 
-            // Unseal the block for execution
-            let (block, senders) = block.split_sealed();
-            let (header, body) = block.split_sealed_header_body();
-            let block = P::Block::new_sealed(header, body).with_senders(senders);
-
             results.push(executor.execute_one(&block)?);
             execution_duration += execute_start.elapsed();
 
-            // Seal the block back and save it
             blocks.push(block);
             // Check if we should commit now
             if self.thresholds.is_end_of_batch(

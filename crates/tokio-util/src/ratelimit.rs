@@ -1,12 +1,12 @@
 //! A rate limit implementation to enforce a specific rate.
 
+use reth_concurrency::_async::time::Sleep;
 use std::{
     future::{poll_fn, Future},
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::time::Sleep;
 
 /// Given a [`Rate`] this type enforces a rate limit.
 #[derive(Debug)]
@@ -21,10 +21,10 @@ pub struct RateLimit {
 impl RateLimit {
     /// Create a new rate limiter
     pub fn new(rate: Rate) -> Self {
-        let until = tokio::time::Instant::now();
+        let until = reth_concurrency::_async::time::Instant::now();
         let state = State::Ready { until, remaining: rate.limit() };
 
-        Self { rate, state, sleep: Box::pin(tokio::time::sleep_until(until)) }
+        Self { rate, state, sleep: Box::pin(reth_concurrency::_async::time::sleep_until(until)) }
     }
 
     /// Returns the configured limit of the [`RateLimit`]
@@ -44,7 +44,7 @@ impl RateLimit {
         }
 
         self.state = State::Ready {
-            until: tokio::time::Instant::now() + self.rate.duration(),
+            until: reth_concurrency::_async::time::Instant::now() + self.rate.duration(),
             remaining: self.rate.limit(),
         };
 
@@ -64,7 +64,7 @@ impl RateLimit {
     pub fn tick(&mut self) {
         match self.state {
             State::Ready { mut until, remaining: mut rem } => {
-                let now = tokio::time::Instant::now();
+                let now = reth_concurrency::_async::time::Instant::now();
 
                 // If the period has elapsed, reset it.
                 if now >= until {
@@ -92,7 +92,7 @@ enum State {
     /// Currently limited
     Limited,
     Ready {
-        until: tokio::time::Instant,
+        until: reth_concurrency::_async::time::Instant,
         remaining: u64,
     },
 }
@@ -122,9 +122,9 @@ impl Rate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time;
+    use reth_concurrency::_async::time;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_rate_limit() {
         let mut limit = RateLimit::new(Rate::new(2, Duration::from_millis(500)));
 
@@ -150,7 +150,7 @@ mod tests {
         })
         .await;
 
-        tokio::time::sleep(limit.rate.duration).await;
+        reth_concurrency::_async::time::sleep(limit.rate.duration).await;
 
         poll_fn(|cx| {
             assert!(limit.poll_ready(cx).is_ready());
@@ -159,7 +159,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_rate_limit_initialization() {
         let rate = Rate::new(5, Duration::from_secs(1));
         let limit = RateLimit::new(rate);
@@ -168,7 +168,7 @@ mod tests {
         assert_eq!(limit.limit(), 5);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_rate_limit_allows_within_limit() {
         let mut limit = RateLimit::new(Rate::new(3, Duration::from_millis(1)));
 
@@ -193,7 +193,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_rate_limit_enforces_wait_after_limit() {
         let mut limit = RateLimit::new(Rate::new(2, Duration::from_millis(500)));
 
@@ -225,7 +225,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_wait_method_awaits_readiness() {
         let mut limit = RateLimit::new(Rate::new(1, Duration::from_millis(500)));
 
@@ -255,7 +255,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[should_panic(expected = "RateLimit limited; poll_ready must be called first")]
     async fn test_tick_panics_when_limited() {
         let mut limit = RateLimit::new(Rate::new(1, Duration::from_secs(1)));

@@ -6,9 +6,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-ethereum = { workspace = true, features = ["test-utils", "network", "provider"] }
 futures.workspace = true
-tokio.workspace = true
 eyre.workspace = true
 
 [lints]
+
+[features]
+fuzz = ["reth-concurrency/fuzz"]

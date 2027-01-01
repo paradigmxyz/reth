@@ -38,7 +38,7 @@ unsafe fn prefetch_range<K: TransactionKind>(
     txn: *const ffi::MDBX_txn,
     value: ffi::MDBX_val,
 ) -> Option<(usize, usize)> {
-    let page_size = page_size::get();
+    let page_size = os_page_size();
     if value.iov_len <= page_size {
         return None;
     }
@@ -59,6 +59,12 @@ fn page_range(address: usize, len: usize, page_size: usize) -> Option<(usize, us
     let start = address & !(page_size - 1);
     let end = address.checked_add(len)?.checked_add(page_size - 1)? & !(page_size - 1);
     Some((start, end.checked_sub(start)?))
+}
+
+/// Returns the page size of the OS.
+fn os_page_size() -> usize {
+    // SAFETY: `sysconf` has no safety requirements.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
 #[cfg(test)]
@@ -122,7 +128,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn prefetches_clean_bytecode_in_read_only_and_writable_transactions() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = DatabaseEnv::open(
@@ -134,7 +140,7 @@ mod tests {
         .with_metrics();
         db.create_tables().unwrap();
         // Larger than an OS page even on systems with 64 KiB pages.
-        let code = Bytecode::new_raw(vec![0x5b; 6 * page_size::get()].into());
+        let code = Bytecode::new_raw(vec![0x5b; 6 * os_page_size()].into());
         let key = B256::repeat_byte(1);
         let small_key = B256::repeat_byte(2);
         let small_code = Bytecode::new_raw(vec![0].into());
@@ -162,14 +168,14 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        assert_eq!(range.0 % page_size::get(), 0);
+        assert_eq!(range.0 % os_page_size(), 0);
         assert!(range.1 >= code.original_byte_slice().len());
         assert_eq!(
             tx.prefetch(true).get_by_encoded_key::<tables::Bytecodes>(&key.encode()).unwrap(),
             Some(code.clone())
         );
         // A value becomes ineligible again when overwritten in the same transaction.
-        let replacement = Bytecode::new_raw(vec![0; 6 * page_size::get()].into());
+        let replacement = Bytecode::new_raw(vec![0; 6 * os_page_size()].into());
         DbTxMut::put::<tables::Bytecodes>(&tx, key, replacement.clone()).unwrap();
         assert!(tx
             .inner()
@@ -209,7 +215,7 @@ mod tests {
         assert_eq!(tx.prefetch(true).get::<tables::Bytecodes>(B256::ZERO).unwrap(), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn prefetched_reads_preserve_decode_errors() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = DatabaseEnv::open(
@@ -221,7 +227,7 @@ mod tests {
         db.create_tables().unwrap();
         let key = ShardedKey::new(Address::ZERO, 1);
         // One RoaringTreemap entry with an invalid bitmap header.
-        let mut invalid_history = vec![0; 6 * page_size::get()];
+        let mut invalid_history = vec![0; 6 * os_page_size()];
         invalid_history[..8].copy_from_slice(&1u64.to_le_bytes());
         let tx = db.tx_mut().unwrap();
         tx.put::<tables::RawTable<tables::AccountsHistory>>(
@@ -251,12 +257,12 @@ mod tests {
         });
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn transaction_and_cursor_prefetch_persist_until_changed() {
         let db = create_test_rw_db();
         let tx = db.tx_mut().unwrap();
         let key = B256::repeat_byte(1);
-        let code = Bytecode::new_raw(vec![0x5b; 6 * page_size::get()].into());
+        let code = Bytecode::new_raw(vec![0x5b; 6 * os_page_size()].into());
         let mut ordinary = tx.cursor_read::<tables::Bytecodes>().unwrap();
         assert!(std::ptr::eq(tx.prefetch(true), &raw const tx));
         // Writes, statistics, gets, misses, and cursor creation preserve the setting.
@@ -305,11 +311,11 @@ mod tests {
         });
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn prefetch_covers_cursor_reads_and_walks() {
         let db = create_test_rw_db();
         let tx = db.tx_mut().unwrap();
-        let code = Bytecode::new_raw(vec![0x5b; 6 * page_size::get()].into());
+        let code = Bytecode::new_raw(vec![0x5b; 6 * os_page_size()].into());
         let keys = [B256::repeat_byte(1), B256::repeat_byte(2), B256::repeat_byte(3)];
         for key in keys {
             DbTxMut::put::<tables::Bytecodes>(&tx, key, code.clone()).unwrap();
@@ -373,7 +379,7 @@ mod tests {
         });
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn prefetch_covers_duplicate_cursor_reads() {
         let db = create_test_rw_db();
         let tx = db.tx_mut().unwrap();

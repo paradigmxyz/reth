@@ -107,7 +107,11 @@ impl Discv4Config {
     pub fn resolve_external_ip_interval(&self) -> Option<ResolveNatInterval> {
         let resolver = self.external_ip_resolver.clone()?;
         let interval = self.resolve_external_ip_interval?;
-        Some(ResolveNatInterval::interval_at(resolver, tokio::time::Instant::now(), interval))
+        Some(ResolveNatInterval::interval_at(
+            resolver,
+            reth_concurrency::_async::time::Instant::now(),
+            interval,
+        ))
     }
 }
 
@@ -331,7 +335,8 @@ mod tests {
     use reth_net_nat::NatResolver;
     use std::net::{IpAddr, Ipv4Addr};
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_config_builder() {
         let mut builder = Discv4Config::builder();
         let _ = builder
@@ -343,7 +348,7 @@ mod tests {
             .build();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_resolve_external_ip_interval_uses_interval_at() {
         let ip_addr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
 

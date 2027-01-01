@@ -4,6 +4,7 @@ use std::{
 };
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(dst)");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let mdbx = manifest_dir.join("libmdbx");
 
@@ -52,7 +53,14 @@ fn main() {
         cc.flag("-march=native");
     }
 
-    cc.file(mdbx.join("mdbx.c")).compile("libmdbx.a");
+    let source = if env::var_os("CARGO_CFG_DST").is_some() {
+        cc.flag_if_supported("-funwind-tables");
+        manifest_dir.join("simulated.c")
+    } else {
+        mdbx.join("mdbx.c")
+    };
+    println!("cargo:rerun-if-changed={}", manifest_dir.join("simulated.c").display());
+    cc.file(source).compile("libmdbx.a");
 }
 
 fn generate_bindings(mdbx: &Path, out_file: &Path) {
@@ -108,7 +116,12 @@ fn generate_bindings(mdbx: &Path, out_file: &Path) {
         }
     }
 
-    let bindings = bindgen::Builder::default()
+    let mut builder = bindgen::Builder::default();
+    if env::var_os("CARGO_CFG_DST").is_some() {
+        // Simulated native-lock waits may unwind through MDBX during task cancellation.
+        builder = builder.override_abi(bindgen::Abi::CUnwind, ".*");
+    }
+    let bindings = builder
         .header(mdbx.join("mdbx.h").to_string_lossy())
         .allowlist_var("^(MDBX|mdbx)_.*")
         .blocklist_item("MDBX_NOTLS")

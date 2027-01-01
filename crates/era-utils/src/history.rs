@@ -6,6 +6,7 @@ use alloy_primitives::{BlockHash, BlockNumber, Bloom, U256};
 use alloy_rlp::Decodable;
 use futures_util::{FutureExt, Stream, StreamExt};
 use reth_codecs::Compact;
+use reth_concurrency::sync::mpsc;
 use reth_db_api::{
     cursor::{DbCursorRO, DbCursorRW},
     table::Value,
@@ -38,7 +39,7 @@ use reth_storage_api::{
     BlockBodyIndicesProvider, BlockHashReader, DBProvider, DatabaseProviderFactory,
     NodePrimitivesProvider, StageCheckpointReader, StageCheckpointWriter, StorageSettingsCache,
 };
-use std::{collections::Bound, error::Error, ops::RangeBounds, sync::mpsc};
+use std::{collections::Bound, error::Error, ops::RangeBounds};
 use tracing::info;
 
 /// A decoded ERA block: header, body, and optionally its receipts.
@@ -214,11 +215,15 @@ where
 }
 
 /// Opens the ERA file at `meta` with the format's [`StreamReader`].
+///
+/// Returns an error if the file is empty, since readers would treat it as a file without blocks.
 pub fn open<Reader>(meta: &(impl EraMeta + ?Sized)) -> eyre::Result<Reader>
 where
     Reader: StreamReader<std::fs::File>,
 {
-    Ok(Reader::new(fs::open(meta.path())?))
+    let file = fs::open(meta.path())?;
+    eyre::ensure!(file.metadata()?.len() > 0, "Empty ERA file {}", meta.path().display());
+    Ok(Reader::new(file))
 }
 
 /// Imports blocks from `downloader`, decoding each file with the [`EraBlockReader`] `S`.
@@ -268,7 +273,7 @@ where
     let (tx, rx) = mpsc::channel();
 
     // Handle IO-bound async download in a background tokio task
-    tokio::spawn(
+    reth_concurrency::_async::spawn(
         async move {
             while let Some(file) = downloader.next().await {
                 if tx.send(Some(file)).is_err() {
@@ -659,6 +664,10 @@ where
         Bound::Unbounded => None,
     };
 
+    // Checksums come from the same source as the files, so only the hash chain ties new blocks to
+    // the canonical chain.
+    let mut parent_hash = provider.block_hash(last_header_number)?;
+
     for block in &mut iter {
         let (header, body, receipts) = block?;
         let number = header.number();
@@ -687,12 +696,18 @@ where
 
         // Header and body are only written for new blocks, when backfilling receipts onto an
         // earlier import the block already has both persisted.
+        let hash = header.hash_slow();
         if number > policy.headers_tip {
-            let hash = header.hash_slow();
+            if parent_hash != Some(header.parent_hash()) {
+                eyre::bail!(
+                    "block {number} in this ERA file does not build on block {}",
+                    number - 1
+                );
+            }
             writer.append_header(&header, &hash)?;
             provider.append_block_bodies(vec![(header.number(), Some(&body))])?;
             hash_collector.insert(hash, number)?;
-        } else if provider.block_hash(number)? != Some(header.hash_slow()) {
+        } else if provider.block_hash(number)? != Some(hash) {
             // Receipts are verified against the source header, so it must be the block already
             // persisted at this height, not merely a self-consistent one.
             eyre::bail!(
@@ -700,6 +715,7 @@ where
                  that height"
             );
         }
+        parent_hash = Some(hash);
 
         if let Some(receipts_writer) = receipts_writer.as_deref_mut() {
             if let Some(receipts) = receipts.as_deref() {
@@ -714,11 +730,15 @@ where
 
 /// Checks a block's receipts against its header.
 ///
-/// The bloom is always checked, the root only when `check_root` is set, as pre-Byzantium receipts
-/// can't be recomputed here.
-fn verify_receipts<BH, R>(header: &BH, receipts: &[R], check_root: bool) -> eyre::Result<()>
+/// The bloom is always checked. Set `check_root` to also verify the receipt encodings against
+/// the header. Before Byzantium, this requires the original post-state roots.
+pub(super) fn verify_receipts<BH, R>(
+    header: &BH,
+    receipts: &[R],
+    check_root: bool,
+) -> eyre::Result<()>
 where
-    BH: FullBlockHeader,
+    BH: BlockHeader,
     R: Receipt,
 {
     let with_bloom = receipts.iter().map(TxReceipt::with_bloom_ref).collect::<Vec<_>>();
@@ -876,8 +896,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{export, ExportConfig};
     use alloy_consensus::{
-        Eip658Value, Header, Receipt as RlpReceipt, ReceiptWithBloom, TxLegacy, TxType,
+        constants::MAINNET_GENESIS_HASH, Eip658Value, Header, Receipt as RlpReceipt,
+        ReceiptWithBloom, TxLegacy, TxType,
     };
     use alloy_primitives::{Address, Bytes, Log, Signature, B256};
     use reth_db_common::init::init_genesis;
@@ -894,9 +916,10 @@ mod tests {
     use reth_provider::{
         test_utils::{
             create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
+            MockEthProvider,
         },
-        DatabaseProviderFactory, ReceiptProvider, StageCheckpointReader, StaticFileProviderFactory,
-        StaticFileSegment, StaticFileWriter,
+        ChainSpecProvider, DatabaseProviderFactory, ReceiptProvider, StageCheckpointReader,
+        StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
     };
     use reth_prune_types::{PruneMode, PruneModes, ReceiptsLogPruneConfig};
     use std::{cell::Cell, path::Path};
@@ -955,6 +978,19 @@ mod tests {
         .with_receipts(CompressedSlimReceipts::from_receipts(receipts).unwrap())
     }
 
+    /// Builds headers numbered `numbers`, the first a child of `parent_hash` and each next a child
+    /// of the one before.
+    fn linked_headers(
+        mut parent_hash: B256,
+        numbers: impl IntoIterator<Item = u64>,
+    ) -> impl Iterator<Item = Header> {
+        numbers.into_iter().map(move |number| {
+            let header = Header { number, parent_hash, ..Default::default() };
+            parent_hash = header.hash_slow();
+            header
+        })
+    }
+
     struct TestEra;
 
     impl<R> EraBlockReader<Header, BlockBody, R> for TestEra {
@@ -963,9 +999,8 @@ mod tests {
             _decode_receipts: bool,
         ) -> eyre::Result<impl Iterator<Item = eyre::Result<(Header, BlockBody, Option<Vec<R>>)>>>
         {
-            Ok([1, 2].into_iter().map(|number| {
-                Ok((Header { number, ..Default::default() }, BlockBody::default(), None))
-            }))
+            Ok(linked_headers(MAINNET_GENESIS_HASH, [1, 2])
+                .map(|header| Ok((header, BlockBody::default(), None))))
         }
     }
 
@@ -978,9 +1013,8 @@ mod tests {
             _decode_receipts: bool,
         ) -> eyre::Result<impl Iterator<Item = eyre::Result<(Header, BlockBody, Option<Vec<R>>)>>>
         {
-            Ok([1, 2].into_iter().map(|number| {
-                Ok((Header { number, ..Default::default() }, BlockBody::default(), Some(vec![])))
-            }))
+            Ok(linked_headers(MAINNET_GENESIS_HASH, [1, 2])
+                .map(|header| Ok((header, BlockBody::default(), Some(vec![])))))
         }
     }
 
@@ -993,9 +1027,9 @@ mod tests {
             _decode_receipts: bool,
         ) -> eyre::Result<impl Iterator<Item = eyre::Result<(Header, BlockBody, Option<Vec<R>>)>>>
         {
-            Ok([101, 102].into_iter().map(|number| {
-                Ok((Header { number, ..Default::default() }, BlockBody::default(), Some(vec![])))
-            }))
+            let genesis_hash = Header { number: 100, ..Default::default() }.hash_slow();
+            Ok(linked_headers(genesis_hash, [101, 102])
+                .map(|header| Ok((header, BlockBody::default(), Some(vec![])))))
         }
     }
 
@@ -1015,7 +1049,7 @@ mod tests {
             >,
         > {
             Ok(std::iter::once(Ok((
-                Header { number: 1, ..Default::default() },
+                Header { number: 1, parent_hash: MAINNET_GENESIS_HASH, ..Default::default() },
                 BlockBody::default(),
                 Some(vec![reth_ethereum_primitives::Receipt {
                     tx_type: alloy_consensus::TxType::Legacy,
@@ -1043,7 +1077,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn import_stops_at_to_block() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1070,7 +1104,7 @@ mod tests {
         assert_eq!(height, 1);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn backfill_does_not_move_header_checkpoints_backwards() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1123,7 +1157,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_requires_an_executed_range() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1144,7 +1178,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_rejects_a_to_block_off_the_execution_checkpoint() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1169,7 +1203,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_backfills_a_completely_absent_segment() {
         // No genesis, so the Receipts segment does not exist at all.
         let pf = create_test_provider_factory();
@@ -1190,8 +1224,10 @@ mod tests {
         {
             let mut writer =
                 static_file_provider.latest_writer(StaticFileSegment::Headers).unwrap();
-            let genesis = Header::default();
+            let genesis = pf.chain_spec().genesis_header().clone();
             writer.append_header(&genesis, &genesis.hash_slow()).unwrap();
+            // Commit genesis like `init_genesis` does, so the import can read the parent hash.
+            writer.commit().unwrap();
 
             let meta = TestMeta { marked: Cell::new(false) };
             process::<TestEra, _, Block, _, _>(
@@ -1232,7 +1268,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_backfills_an_absent_segment_after_non_zero_genesis() {
         const GENESIS: u64 = 100;
 
@@ -1257,6 +1293,8 @@ mod tests {
             writer
                 .append_header_direct(&genesis, genesis.difficulty, &genesis.hash_slow())
                 .unwrap();
+            // Commit genesis like `init_genesis` does, so the import can read the parent hash.
+            writer.commit().unwrap();
 
             let meta = TestMeta { marked: Cell::new(false) };
             process::<TestEraWithNonZeroGenesis, _, Block, _, _>(
@@ -1298,7 +1336,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_rejects_a_prune_config_that_bypasses_static_files() {
         let prune_modes = PruneModes {
             receipts_log_filter: ReceiptsLogPruneConfig(
@@ -1328,7 +1366,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_rejects_a_repair_starting_before_byzantium() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1353,7 +1391,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_errors_when_the_source_stops_short() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1416,23 +1454,34 @@ mod tests {
         let folder = tempdir().unwrap();
         let mut hash_collector = Collector::new(4096, Some(folder.path().to_owned()));
 
-        // Genesis DB sits at height 0, but the first block is 5: a gap that must be rejected
-        // rather than appended (as a pre-merge `.era` import would otherwise produce).
-        let blocks = [5u64, 6].into_iter().map(|number| {
-            Ok((Header { number, ..Default::default() }, BlockBody::default(), None))
-        });
+        let header = |number, parent_hash| Header { number, parent_hash, ..Default::default() };
+        for (headers, expected) in [
+            // Genesis DB sits at height 0, but the first block is 5: a gap that must be rejected
+            // rather than appended (as a pre-merge `.era` import would otherwise produce).
+            (
+                vec![header(5, B256::ZERO)],
+                "non-contiguous ERA import: expected block 1, got 5; the execution database must \
+                 be synced up to block 4 before importing this file",
+            ),
+            // Consecutive numbers, but the parent is not the persisted tip or the previous block.
+            (vec![header(1, B256::ZERO)], "block 1 in this ERA file does not build on block 0"),
+            (
+                vec![header(1, MAINNET_GENESIS_HASH), header(2, B256::ZERO)],
+                "block 2 in this ERA file does not build on block 1",
+            ),
+        ] {
+            let result = process_iter::<_, Block, _, _>(
+                headers.into_iter().map(|header| Ok((header, BlockBody::default(), None))),
+                &mut writer,
+                None,
+                &provider,
+                &mut hash_collector,
+                0..,
+                ImportPolicy { headers_tip: 0, is_receipt_verifiable: &|_| false },
+            );
 
-        let result = process_iter::<_, Block, _, _>(
-            blocks,
-            &mut writer,
-            None,
-            &provider,
-            &mut hash_collector,
-            0..,
-            ImportPolicy { headers_tip: 0, is_receipt_verifiable: &|_| false },
-        );
-
-        assert!(result.is_err());
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
     }
 
     #[test]
@@ -1452,7 +1501,11 @@ mod tests {
         // headers/bodies without them.
         let blocks: Vec<
             eyre::Result<EraBlock<Header, BlockBody, reth_ethereum_primitives::Receipt>>,
-        > = vec![Ok((Header { number: 1, ..Default::default() }, BlockBody::default(), None))];
+        > = vec![Ok((
+            Header { number: 1, parent_hash: MAINNET_GENESIS_HASH, ..Default::default() },
+            BlockBody::default(),
+            None,
+        ))];
 
         let result = process_iter::<_, Block, _, _>(
             blocks.into_iter(),
@@ -1602,7 +1655,8 @@ mod tests {
         let folder = tempdir().unwrap();
         let mut hash_collector = Collector::new(4096, Some(folder.path().to_owned()));
 
-        let (header, body, receipt) = block_with_one_receipt(1);
+        let (mut header, body, receipt) = block_with_one_receipt(1);
+        header.parent_hash = MAINNET_GENESIS_HASH;
         let provider = pf.database_provider_rw().unwrap();
         {
             let mut writer =
@@ -1639,7 +1693,8 @@ mod tests {
         let mut hash_collector = Collector::new(4096, Some(folder.path().to_owned()));
 
         // Right receipt count, wrong contents: only the recomputed root catches this.
-        let (header, body, receipt) = block_with_one_receipt(1);
+        let (mut header, body, receipt) = block_with_one_receipt(1);
+        header.parent_hash = MAINNET_GENESIS_HASH;
         let tampered = Receipt { cumulative_gas_used: 42_000, ..receipt };
 
         let provider = pf.database_provider_rw().unwrap();
@@ -1815,5 +1870,43 @@ mod tests {
 
         // The header commits to no logs at all, so the bloom cannot match.
         assert!(verify_receipts(&Header::default(), &receipts, false).is_err());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn export_rejects_status_receipt_for_post_state_root() {
+        let provider = MockEthProvider::default().with_genesis_block();
+        let (header, body, receipt) = block_with_one_receipt(1);
+        provider.add_block(header.hash_slow(), Block { header, body });
+        provider.add_receipts(1, vec![receipt]);
+        let (mut header, body, receipt) = block_with_one_receipt(2);
+        let status_root = header.receipts_root;
+        let post_state_root =
+            calculate_receipt_root(&[era1_receipt(Eip658Value::PostState(B256::repeat_byte(1)))]);
+        header.receipts_root = post_state_root;
+        provider.add_block(header.hash_slow(), Block { header, body });
+        provider.add_receipts(2, vec![receipt]);
+
+        for write in [export::<Era1, _>, export::<Ere, _>] {
+            for max_blocks_per_file in [1, 2] {
+                let dir = tempdir().unwrap();
+                let config = ExportConfig {
+                    dir: dir.path().to_owned(),
+                    first_block_number: 1,
+                    last_block_number: 2,
+                    max_blocks_per_file,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    write(&provider, &config).unwrap_err().to_string(),
+                    format!("receipts root mismatch for block 2: computed {status_root}, header has {post_state_root}")
+                );
+                // The failing chunk is never written. A previously completed chunk is kept.
+                assert_eq!(
+                    fs::read_dir(dir.path()).unwrap().count(),
+                    usize::from(max_blocks_per_file == 1)
+                );
+            }
+        }
     }
 }

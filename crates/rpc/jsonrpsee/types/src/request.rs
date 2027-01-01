@@ -140,7 +140,7 @@ fn deserialize_borrowed_params<'de, D: Deserializer<'de>>(
     Option::<&'de RawValue>::deserialize(deserializer).map(|params| params.map(Cow::Borrowed))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod test {
     use super::{Cow, Id, InvalidRequest, Notification, Request, TwoPointZero};
     use serde_json::value::RawValue;

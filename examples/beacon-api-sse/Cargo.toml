@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-ethereum = { workspace = true, features = ["node", "cli"] }
 
 alloy-rpc-types-beacon.workspace = true
@@ -15,7 +16,9 @@ clap.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
 
 [lints]
+
+[features]
+fuzz = ["reth-concurrency/fuzz"]

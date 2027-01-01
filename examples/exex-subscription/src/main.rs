@@ -64,7 +64,7 @@ impl StorageWatcherApiServer for StorageWatcherRpc {
     ) -> SubscriptionResult {
         let subscription = self.subscriptions.clone();
 
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             let sink = match pending.accept().await {
                 Ok(sink) => sink,
                 Err(e) => {
@@ -81,7 +81,7 @@ impl StorageWatcherApiServer for StorageWatcherRpc {
             loop {
                 // diffs only arrive when the address changes, so a failed send alone would not
                 // notice that the client went away
-                let diff = tokio::select! {
+                let diff = reth_concurrency::_async::select! {
                     _ = sink.closed() => break,
                     diff = rx.recv() => diff,
                 };
@@ -107,7 +107,7 @@ async fn my_exex<Node: FullNodeComponents>(
         AddressMap::default();
 
     loop {
-        tokio::select! {
+        reth_concurrency::_async::select! {
             maybe_notification = ctx.notifications.try_next() => {
                 let notification = match maybe_notification? {
                     Some(notification) => notification,

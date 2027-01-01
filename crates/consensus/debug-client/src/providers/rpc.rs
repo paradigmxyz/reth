@@ -59,7 +59,7 @@ where
                 if tx.is_closed() {
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5)).await;
                 continue
             };
 

@@ -422,7 +422,7 @@ pub fn normalize_transaction_request(
         request.gas_price.map(U256::from),
         request.max_fee_per_gas.map(U256::from),
         request.max_priority_fee_per_gas.map(U256::from),
-        U256::from(evm_env.block_base_fee()),
+        evm_env.block_env().basefee,
         request.blob_versioned_hashes.as_deref(),
         request.max_fee_per_blob_gas.map(U256::from),
         Some(evm_env.block_env().blob_basefee),

@@ -1,10 +1,9 @@
 //! Implements a state provider that tracks latency metrics.
+
+use crate::FastInstant as Instant;
 use alloy_primitives::{Address, StorageKey, StorageValue, B256};
 use metrics::{Gauge, Histogram};
-use reth_concurrency::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-    time::FastInstant as Instant,
-};
+use reth_concurrency::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use reth_errors::ProviderResult;
 use reth_metrics::Metrics;
 use reth_primitives_traits::{Account, Bytecode};

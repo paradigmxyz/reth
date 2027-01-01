@@ -154,6 +154,9 @@ pub enum VersionSpecificValidationError {
     /// Thrown if an engine method that requires a slot number does not contain one.
     #[error("no slot number post-Amsterdam")]
     NoSlotNumberPostAmsterdam,
+    /// Thrown if payload attributes that require a target gas limit do not contain one.
+    #[error("no target gas limit post-Amsterdam")]
+    NoTargetGasLimitPostAmsterdam,
 }
 
 /// Error validating payload received over `newPayload` API.

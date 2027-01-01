@@ -1,5 +1,8 @@
 use metrics::{Gauge, Histogram};
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
 use reth_metrics::Metrics;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_primitives_traits::FastInstant as Instant;
 use std::time::Duration;
 

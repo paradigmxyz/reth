@@ -1,4 +1,3 @@
-use crate::trace::{base_block_reward, block_reward, ommer_reward};
 use alloy_consensus::{BlockHeader, Typed2718};
 use alloy_eips::{eip1898::LenientBlockNumberOrTag, BlockId};
 use alloy_network::{ReceiptResponse, TransactionResponse};
@@ -11,7 +10,10 @@ use alloy_rpc_types_trace::{
     },
     parity::{Action, CreateAction, CreateOutput, LocalizedTransactionTrace, TraceOutput},
 };
-use evm2::interpreter::InstrStop;
+use evm2::{
+    block::ethereum::execution::{base_block_reward, block_reward, ommer_reward},
+    interpreter::InstrStop,
+};
 use evm2_inspectors::{
     otterscan::InternalOperationsInspector,
     tracing::{
@@ -20,7 +22,7 @@ use evm2_inspectors::{
     },
 };
 use jsonrpsee::{core::RpcResult, types::ErrorObjectOwned};
-use reth_chainspec::ChainSpecProvider;
+use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_primitives_traits::{BlockBody, TxTy};
 use reth_rpc_api::{EthApiServer, OtterscanServer};
 use reth_rpc_convert::{RpcConvert, RpcTxReq};
@@ -314,8 +316,10 @@ where
         }
 
         let permit = self.acquire_trace_permit().await?;
+        // The genesis block, which is not always block 0, contains no transactions.
+        let low = self.eth.provider().chain_spec().genesis_header().number() + 1;
         let num = binary_search::<_, _, ErrorObjectOwned>(
-            1,
+            low,
             self.eth.block_number()?.saturating_to(),
             |mid| {
                 Box::pin(async move {
@@ -472,6 +476,7 @@ mod tests {
         constants::ETH_TO_WEI, proofs::calculate_transaction_root, Header, TxLegacy,
     };
     use alloy_eips::{eip4895::Withdrawal, BlockNumHash, BlockNumberOrTag};
+    use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_primitives::{bytes, Signature, TxKind};
     use alloy_rpc_types_trace::parity::TransactionTrace;
     use evm2::{
@@ -484,13 +489,17 @@ mod tests {
         TracingInspector,
     };
     use reth_chain_state::ExecutedBlock;
-    use reth_chainspec::{ChainInfo, MAINNET, MIN_TRANSACTION_GAS};
+    use reth_chainspec::{ChainInfo, ChainSpecBuilder, MAINNET, MIN_TRANSACTION_GAS};
+    use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::{Block, Receipt, TransactionSigned};
     use reth_evm::{ConfigureEvm, Evm};
     use reth_evm_ethereum::{EthEvmConfig, EthEvmEnv};
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::{Block as _, Recovered};
-    use reth_provider::test_utils::MockEthProvider;
+    use reth_provider::{
+        providers::BlockchainProvider,
+        test_utils::{create_test_provider_factory_with_chain_spec, MockEthProvider},
+    };
     use reth_rpc_eth_api::helpers::{LoadPendingBlock, SpawnBlocking};
     use reth_rpc_eth_types::{builder::config::PendingBlockKind, PendingBlock};
     use reth_transaction_pool::test_utils::testing_pool;
@@ -549,7 +558,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_details_issuance_follows_chain_forks() {
         for (spec, number, reward) in [
             (0, 0),
@@ -601,7 +610,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_details_loads_ommer_headers() {
         let provider = MockEthProvider::default();
         let block = reth_ethereum_primitives::Block {
@@ -634,7 +643,7 @@ mod tests {
         assert_eq!(api.get_block_details_by_hash(hash).await.unwrap().issuance, expected);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unknown_transactions_and_unimplemented_history_remain_distinct() {
         let api = OtterscanApi::new(
             crate::eth::EthApiBuilder::new(
@@ -678,7 +687,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_methods_wait_for_tracing_permit() {
         let api = OtterscanApi::new(
             crate::eth::EthApiBuilder::new(
@@ -693,13 +702,24 @@ mod tests {
         let permit = api.eth.acquire_owned_tracing().await.unwrap();
 
         let timeout = Duration::from_millis(100);
-        assert!(tokio::time::timeout(timeout, api.trace_transaction(B256::ZERO)).await.is_err());
-        assert!(tokio::time::timeout(timeout, api.get_transaction_error(B256::ZERO))
-            .await
-            .is_err());
-        assert!(tokio::time::timeout(timeout, api.get_internal_operations(B256::ZERO))
-            .await
-            .is_err());
+        assert!(reth_concurrency::_async::time::timeout(
+            timeout,
+            api.trace_transaction(B256::ZERO)
+        )
+        .await
+        .is_err());
+        assert!(reth_concurrency::_async::time::timeout(
+            timeout,
+            api.get_transaction_error(B256::ZERO)
+        )
+        .await
+        .is_err());
+        assert!(reth_concurrency::_async::time::timeout(
+            timeout,
+            api.get_internal_operations(B256::ZERO)
+        )
+        .await
+        .is_err());
 
         drop(permit);
         assert_eq!(api.trace_transaction(B256::ZERO).await.unwrap(), None);
@@ -746,7 +766,7 @@ mod tests {
         )
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_responses_pin_latest() {
         let provider = MockEthProvider::default();
         let (first, first_receipt) = block_with_transaction(1, B256::ZERO, 2, 0);
@@ -785,7 +805,7 @@ mod tests {
         assert_eq!(receipt.receipt.gas_used, MIN_TRANSACTION_GAS);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_responses_use_local_pending_receipts() {
         let provider = MockEthProvider::default();
         let parent =
@@ -830,7 +850,7 @@ mod tests {
         assert_eq!(receipt.receipt.transaction_hash, tx_hash);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_responses_report_missing_data_with_requested_id() {
         let provider = MockEthProvider::default();
         let (block, receipt) = block_with_transaction(1, B256::ZERO, 2, 0);
@@ -874,7 +894,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_details_match_rpc_block_with_withdrawals() {
         let provider = MockEthProvider::default();
         let (mut block, receipt) = block_with_transaction(17_034_870, B256::ZERO, 2, 0);
@@ -1108,6 +1128,29 @@ mod tests {
         )
         .unwrap()
         .is_some());
+    }
+
+    /// Contracts allocated at a nonzero genesis have no creator, and looking them up must not read
+    /// state before genesis.
+    #[reth_concurrency::test]
+    async fn contract_creator_is_none_for_nonzero_genesis_alloc() {
+        let contract = Address::repeat_byte(0x11);
+        let genesis = Genesis { number: Some(1_000), ..Default::default() }
+            .extend_accounts([(contract, GenesisAccount::default().with_code(Some(bytes!("00"))))]);
+        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(genesis).build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec.clone());
+        init_genesis(&factory).unwrap();
+        let api = OtterscanApi::new(
+            crate::eth::EthApiBuilder::new(
+                BlockchainProvider::new(factory).unwrap(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(chain_spec),
+            )
+            .build(),
+        );
+
+        assert_eq!(api.get_contract_creator(contract).await.unwrap(), None);
     }
 
     #[test]

@@ -45,6 +45,29 @@ impl SenderIdentifiers {
         addrs.into_iter().map(|addr| self.sender_id_or_create(addr)).collect()
     }
 
+    /// Returns the number of addresses with an assigned [`SenderId`].
+    pub(crate) fn len(&self) -> usize {
+        self.address_to_id.len()
+    }
+
+    /// Drops the mappings of all senders that are not in `used`.
+    ///
+    /// A dropped address gets a new [`SenderId`] when it is seen again, ids are never reused.
+    pub(crate) fn retain_used(&mut self, used: impl IntoIterator<Item = SenderId>) {
+        // Rebuild the maps because removing entries does not release their memory. This also only
+        // visits the used ids, which are few compared to the unused ones.
+        let mut address_to_id = AddressMap::default();
+        let mut sender_to_address = FxHashMap::default();
+        for id in used {
+            if let Some(addr) = self.sender_to_address.get(&id) {
+                address_to_id.insert(*addr, id);
+                sender_to_address.insert(id, *addr);
+            }
+        }
+        self.address_to_id = address_to_id;
+        self.sender_to_address = sender_to_address;
+    }
+
     /// Returns the current identifier and increments the counter.
     fn next_id(&mut self) -> SenderId {
         let id = self.id;
@@ -246,6 +269,25 @@ mod tests {
         let id1 = identifiers.sender_id_or_create(address1);
         let id2 = identifiers.sender_id_or_create(address2);
         assert_ne!(id1, id2);
+    }
+
+    #[test]
+    fn test_retain_used() {
+        let mut identifiers = SenderIdentifiers::default();
+        let [used, unused] = [1, 2].map(Address::repeat_byte);
+        let used_id = identifiers.sender_id_or_create(used);
+        let unused_id = identifiers.sender_id_or_create(unused);
+
+        // Ids can be passed more than once.
+        identifiers.retain_used([used_id, used_id]);
+        assert_eq!(identifiers.len(), 1);
+        assert_eq!(identifiers.sender_id(&used), Some(used_id));
+        assert_eq!(identifiers.address(&used_id), Some(&used));
+        assert_eq!(identifiers.sender_id(&unused), None);
+        assert_eq!(identifiers.address(&unused_id), None);
+
+        // A dropped address gets a new id.
+        assert_eq!(identifiers.sender_id_or_create(unused), SenderId(2));
     }
 
     #[test]

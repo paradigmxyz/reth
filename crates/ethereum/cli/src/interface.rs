@@ -252,6 +252,13 @@ impl<
 
         // Enable reload support if debug RPC namespace is available
         let enable_reload = self.command.debug_namespace_enabled();
+
+        // Reserve stdout for the exported JSON unless the user explicitly requests stdout logs.
+        if matches!(self.command, Commands::DumpGenesis(_)) &&
+            self.logs.log_stdout_filter.is_empty()
+        {
+            layers.disable_stdout();
+        }
         let guards = self.logs.init_tracing_with_layers(layers, enable_reload)?;
         info!(target: "reth::cli", "Initialized tracing, debug log directory: {}", self.logs.log_file_directory);
 
@@ -594,7 +601,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_rpc_module_unknown_rejected() {
         use reth_cli_runner::CliRunner;
 
@@ -670,7 +678,8 @@ mod tests {
         };
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_extensible_subcommands() {
         use reth_cli_runner::CliRunner;
         use reth_rpc_server_types::DefaultRpcModuleValidator;

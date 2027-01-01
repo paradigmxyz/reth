@@ -452,12 +452,13 @@ mod tests {
         RpcModule,
     };
     use reth_chainspec::ChainSpec;
+    use reth_concurrency::_async::time::timeout;
     use reth_ethereum_primitives::{Block, EthPrimitives};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_provider::test_utils::MockEthProvider;
     use reth_trie::bundle_state::{AccountRevert, BundleAccount};
     use tempfile::TempDir;
-    use tokio::{sync::Notify, time::timeout};
+    use tokio::sync::Notify;
 
     use reth_testing_utils::generators::{self, random_block, random_eoa_accounts, BlockParams};
     use std::collections::HashSet;
@@ -570,7 +571,7 @@ mod tests {
         (hook, output_directory, temp_dir)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_handle_witness_operations_file_creation() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         let witness = ExecutionWitness {
@@ -604,7 +605,8 @@ mod tests {
         assert!(witness.keys.contains(&Bytes::copy_from_slice(B256::from(slot).as_slice())));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_validate_bundle_state_matching() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         for state in [BundleState::default(), create_bundle_state()] {
@@ -613,7 +615,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_validate_bundle_state_mismatch() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         let original_state = create_bundle_state();
@@ -659,7 +662,8 @@ mod tests {
         TrieUpdates { account_nodes, removed_nodes, storage_tries: HashMap::default() }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_validate_state_root_and_trie_with_trie_updates() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         let bundle_state = create_bundle_state();
@@ -686,7 +690,8 @@ mod tests {
         assert!(output_dir.join(format!("{block_prefix}.trie_updates.re_executed.json")).exists());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_validate_bundle_state_with_different_contract_counts() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         let state1 = create_bundle_state();
@@ -708,7 +713,8 @@ mod tests {
         assert!(diff_file.exists());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_save_diff() {
         let (hook, _output_dir, _temp_dir) = create_test_hook();
         for (new, expected) in [(1, ""), (2, "--- original\n+++ new\n@@ -1 +1 @@\n-1\n+2\n")] {
@@ -717,7 +723,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_validate_state_root_and_trie_without_trie_updates() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         let bundle_state = create_bundle_state();
@@ -739,7 +746,8 @@ mod tests {
         assert_eq!(output_dir.read_dir().unwrap().count(), 0);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_save_diff_large_bundle_state() {
         const ACCOUNTS: usize = 3_000;
         let (hook, _output_dir, _temp_dir) = create_test_hook();
@@ -781,7 +789,7 @@ mod tests {
         bundle_state
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_on_invalid_block_runs_in_background_and_skips_while_busy() {
         let (mut hook, output_dir, _temp_dir) = create_test_hook();
         let (client, server, requested, respond) = healthy_node_server().await;
@@ -812,7 +820,7 @@ mod tests {
         timeout(Duration::from_secs(10), server.stopped()).await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_on_invalid_block_releases_capacity_after_error() {
         let (mut hook, output_dir, _temp_dir) = create_test_hook();
         let (parent, block) = invalid_block_fixture(2);
@@ -831,7 +839,7 @@ mod tests {
             .exists());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_on_invalid_block_cancels_rpc_on_shutdown() {
         let (mut hook, output_dir, _temp_dir) = create_test_hook();
         let (client, server, requested, respond) = healthy_node_server().await;
@@ -915,7 +923,7 @@ mod tests {
         assert!(unrelated.exists());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_on_invalid_block_prunes_old_output() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         let old_blocks = (0..MAX_RETAINED_BLOCKS as u64)

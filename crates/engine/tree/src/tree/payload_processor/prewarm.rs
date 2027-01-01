@@ -18,9 +18,12 @@ use super::{
     reuse::{BalanceTracker, PoolTx, PrewarmResults, RecordingDb, RecordingHandle, SpeculativeTx},
     StateRootHintStream, StateRootUpdateStream,
 };
-use crate::tree::{
-    CachedStateCacheMetrics, CachedStateMetrics, CachedStateProvider, ExecutionEnv,
-    PayloadExecutionCache, SavedCache,
+use crate::{
+    tree::{
+        CachedStateCacheMetrics, CachedStateMetrics, CachedStateProvider, ExecutionEnv,
+        PayloadExecutionCache, SavedCache,
+    },
+    FastInstant as Instant,
 };
 use alloy_consensus::transaction::TxHashRef;
 use alloy_eip7928::bal::DecodedBal;
@@ -33,7 +36,6 @@ use reth_concurrency::sync::{
     channel::mpsc::{self, channel, Receiver, Sender},
     rayon::prelude::*,
     thread,
-    time::FastInstant as Instant,
 };
 use reth_evm::{
     database::StateProviderDatabase, precompile_cache::PrecompileCacheMap, ConfigureEvm,

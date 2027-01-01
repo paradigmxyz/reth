@@ -16,9 +16,12 @@ use reth_rpc_convert::{CallFeesError, EthTxEnvError, TransactionConversionError}
 use reth_rpc_server_types::result::{
     internal_rpc_err, invalid_params_rpc_err, rpc_err, rpc_error_with_code,
 };
-use reth_transaction_pool::error::{
-    Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
-    PoolError, PoolErrorKind, PoolTransactionError, RawPoolTransactionError,
+use reth_transaction_pool::{
+    error::{
+        Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
+        PoolError, PoolErrorKind, PoolTransactionError, RawPoolTransactionError,
+    },
+    BatchTxSendError,
 };
 use std::convert::Infallible;
 use tokio::sync::oneshot::error::RecvError;
@@ -289,7 +292,7 @@ impl EthApiError {
 
     /// Returns `true` if error is [`RpcInvalidTransactionError::GasTooLow`]
     pub const fn is_gas_too_low(&self) -> bool {
-        matches!(self, Self::InvalidTransaction(RpcInvalidTransactionError::GasTooLow))
+        matches!(self, Self::InvalidTransaction(RpcInvalidTransactionError::GasTooLow { .. }))
     }
 
     /// Returns the [`RpcInvalidTransactionError`] if this is a [`EthApiError::InvalidTransaction`]
@@ -721,8 +724,13 @@ pub enum RpcInvalidTransactionError {
     GasUintOverflow,
     /// Thrown if the transaction is specified to use less gas than required to start the
     /// invocation.
-    #[error("intrinsic gas too low")]
-    GasTooLow,
+    #[error("intrinsic gas too low: have {got}, want {required}")]
+    GasTooLow {
+        /// Gas the transaction requires, either its intrinsic gas or the EIP-7623 calldata floor.
+        required: u64,
+        /// Gas limit of the transaction.
+        got: u64,
+    },
     /// Thrown if the transaction gas exceeds the limit
     #[error("intrinsic gas too high")]
     GasTooHigh,
@@ -847,13 +855,15 @@ impl RpcInvalidTransactionError {
     pub const fn error_code(&self) -> i32 {
         match self {
             Self::InvalidChainId |
-            Self::GasTooLow |
+            Self::GasTooLow { .. } |
             Self::GasTooHigh |
             Self::GasRequiredExceedsAllowance { .. } |
             Self::NonceTooLow { .. } |
             Self::NonceTooHigh { .. } |
             Self::FeeCapTooLow |
-            Self::FeeCapVeryHigh => EthRpcErrorCode::InvalidInput.code(),
+            Self::FeeCapVeryHigh |
+            Self::BlobTransactionMissingBlobHashes |
+            Self::TxTypeNotSupported => EthRpcErrorCode::InvalidInput.code(),
             Self::Revert(_) => EthRpcErrorCode::ExecutionError.code(),
             _ => EthRpcErrorCode::TransactionRejected.code(),
         }
@@ -899,7 +909,11 @@ impl From<InvalidTransactionError> for RpcInvalidTransactionError {
             InvalidTransactionError::Eip7702Disabled |
             InvalidTransactionError::TxTypeNotSupported => Self::TxTypeNotSupported,
             InvalidTransactionError::GasUintOverflow => Self::GasUintOverflow,
-            InvalidTransactionError::GasTooLow => Self::GasTooLow,
+            // This variant doesn't carry the gas values.
+            err @ InvalidTransactionError::GasTooLow => Self::other(rpc_error_with_code(
+                EthRpcErrorCode::InvalidInput.code(),
+                err.to_string(),
+            )),
             InvalidTransactionError::GasTooHigh => Self::GasTooHigh,
             InvalidTransactionError::TipAboveFeeCap => Self::TipAboveFeeCap,
             InvalidTransactionError::FeeCapTooLow => Self::FeeCapTooLow,
@@ -919,9 +933,8 @@ impl From<HandlerError> for RpcInvalidTransactionError {
             HandlerError::InvalidChainId { .. } | HandlerError::MissingChainId => {
                 Self::InvalidChainId
             }
-            HandlerError::IntrinsicGasTooLow { .. } | HandlerError::GasLimitBelowFloor { .. } => {
-                Self::GasTooLow
-            }
+            HandlerError::IntrinsicGasTooLow { required, got } |
+            HandlerError::GasLimitBelowFloor { required, got } => Self::GasTooLow { required, got },
             HandlerError::InsufficientFunds { fee, balance } => {
                 Self::InsufficientFunds { cost: fee, balance }
             }
@@ -979,6 +992,10 @@ impl std::fmt::Display for RevertError {
         if !self.output.is_empty() &&
             let Some(reason) = RevertReason::decode(&self.output)
         {
+            // Match geth's panic messages, such as `assert(false)` for panic code 0x01.
+            if let Some(panic) = reason.as_contract_error().and_then(|err| err.as_panic()) {
+                return write!(f, ": {}", panic.as_geth_str())
+            }
             let error = reason.to_string();
             let mut error = error.as_str();
             if reason.is_revert() {
@@ -1117,8 +1134,8 @@ impl From<InvalidPoolTransactionError> for RpcPoolError {
             InvalidPoolTransactionError::ExceedsMaxInitCodeSize(_, _) => {
                 Self::ExceedsMaxInitCodeSize
             }
-            InvalidPoolTransactionError::IntrinsicGasTooLow => {
-                Self::Invalid(RpcInvalidTransactionError::GasTooLow)
+            InvalidPoolTransactionError::IntrinsicGasTooLow { required, got } => {
+                Self::Invalid(RpcInvalidTransactionError::GasTooLow { required, got })
             }
             InvalidPoolTransactionError::OversizedData { size, limit } => {
                 Self::OversizedData { size, limit }
@@ -1168,11 +1185,27 @@ pub enum SignError {
     NoChainId,
 }
 
+impl From<BatchTxSendError> for EthApiError {
+    fn from(error: BatchTxSendError) -> Self {
+        match error {
+            BatchTxSendError::Closed => Self::BatchTxSendError,
+            BatchTxSendError::Busy => Self::other(rpc_error_with_code(
+                jsonrpsee_types::error::SERVER_IS_BUSY_CODE,
+                error.to_string(),
+            )),
+            BatchTxSendError::TooLarge { .. } => Self::other(rpc_error_with_code(
+                EthRpcErrorCode::TransactionRejected.code(),
+                error.to_string(),
+            )),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy_primitives::b256;
-    use alloy_sol_types::{Revert, SolError};
+    use alloy_sol_types::{Panic, Revert, SolError};
     use reth_errors::ProviderError;
 
     #[test]
@@ -1182,7 +1215,7 @@ mod tests {
                 required: 2,
                 got: 1
             }),
-            RpcInvalidTransactionError::GasTooLow
+            RpcInvalidTransactionError::GasTooLow { required: 2, got: 1 }
         ));
         assert!(matches!(
             RpcInvalidTransactionError::from(HandlerError::IntrinsicGasGreaterThanCap {
@@ -1191,6 +1224,17 @@ mod tests {
             }),
             RpcInvalidTransactionError::GasTooHigh
         ));
+    }
+
+    #[test]
+    fn pool_gas_too_low_error_reports_gas_values() {
+        let err = PoolError::new(
+            B256::ZERO,
+            InvalidPoolTransactionError::IntrinsicGasTooLow { required: 25_000, got: 24_000 },
+        );
+        let err = jsonrpsee_types::ErrorObject::from(EthApiError::from(err));
+        assert_eq!(err.code(), EthRpcErrorCode::InvalidInput.code());
+        assert_eq!(err.message(), "intrinsic gas too low: have 24000, want 25000");
     }
 
     #[test]
@@ -1390,5 +1434,18 @@ mod tests {
         assert_eq!(err.code(), 3);
         assert_eq!(err.message(), "execution reverted");
         assert_eq!(err.data().unwrap().get(), "\"0x\"");
+    }
+
+    #[test]
+    fn revert_err_display_panic_matches_geth() {
+        for (code, message) in [
+            (0x01, "execution reverted: assert(false)"),
+            (0x11, "execution reverted: arithmetic underflow or overflow"),
+            (0x99, "execution reverted: unknown panic code: 0x99"),
+        ] {
+            let panic = Panic { code: U256::from(code) };
+            let err = RevertError::new(panic.abi_encode().into());
+            assert_eq!(err.to_string(), message);
+        }
     }
 }

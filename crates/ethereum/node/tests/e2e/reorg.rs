@@ -14,7 +14,7 @@ use reth_provider::BalProvider;
 /// Tests that a fork built with `advance_fork` becomes the head, that `reorg_to` switches back to
 /// the previous chain while the engine API still serves the reorged-out blocks by hash, and that
 /// both explain why they can't reorg below the finalized block.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_build_forks_and_reorg() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -93,7 +93,7 @@ async fn can_build_forks_and_reorg() -> eyre::Result<()> {
 
 /// Tests that the engine API serves the BAL of a side chain block from the engine tree after the
 /// BAL store evicted it.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn serves_evicted_side_chain_bal() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

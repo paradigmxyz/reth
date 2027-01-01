@@ -57,6 +57,9 @@ pub use chain_spec::{
 mod setup_builder;
 pub use setup_builder::{E2ETestSetupBuilder, E2ETestSetupExt, TestNodeBuilder};
 
+mod teardown;
+pub use teardown::launch_node;
+
 // Type aliases
 
 /// Testing database

@@ -6,6 +6,7 @@
 use crate::{
     eth_payload_attributes,
     node::{NodeRestart, NodeTestContext, Relaunch},
+    teardown::LaunchedNode,
     test_chain_spec,
     wallet::Wallet,
     Adapter, NodeBuilderHelper, NodeHelperType, TmpDB, TmpNodeAdapter,
@@ -44,8 +45,9 @@ use tracing::{span, Instrument, Level};
 ///
 /// By default, the nodes:
 /// - are [`Default`] instances of `N`, see [`Self::with_node`],
-/// - run on a shared [`Runtime::test`] runtime, unless they are
+/// - share a runtime that is not the tokio runtime of the test, or have one each if they are
 ///   [restartable](Self::with_restartable_nodes),
+/// - are shut down when the thread that launched them ends, i.e. right after the test,
 /// - build payloads with [`eth_payload_attributes`] for the hardforks active in the chain spec,
 ///   unless created with [`Self::new_with_attributes_generator`],
 /// - have discovery disabled, use unused ports and serve all RPC modules except `testing` over
@@ -56,7 +58,8 @@ use tracing::{span, Instrument, Level};
 /// - are connected to each other.
 ///
 /// Once launched, each node receives a forkchoice update that makes genesis the head, safe and
-/// finalized block, unless [dev mining](Self::with_dev_mining) is enabled.
+/// finalized block, unless [dev mining](Self::with_dev_mining) is enabled or
+/// [`Self::with_initial_forkchoice`] disables the update.
 ///
 /// Configuration and tree configuration modifiers are applied in the order they are added. Like
 /// for a node launched from the command line, the tree configuration of a node is derived from its
@@ -76,7 +79,6 @@ use tracing::{span, Instrument, Level};
 pub struct E2ETestSetupBuilder<N: NodeBuilderHelper> {
     num_nodes: usize,
     chain_spec: Arc<N::ChainSpec>,
-    runtime: Option<Runtime>,
     attributes_generator: AttributesGenerator<N>,
     connect_nodes: bool,
     tree_config_modifiers: Vec<TreeConfigModifier>,
@@ -88,6 +90,9 @@ pub struct E2ETestSetupBuilder<N: NodeBuilderHelper> {
     node_factory: NodeFactory<N>,
     node_builder_modifiers: Vec<NodeBuilderModifier<N>>,
     restartable: bool,
+    initial_forkchoice: bool,
+    // Existing datadirs to launch the nodes on, one per node, or `None` to create new ones.
+    datadirs: Option<Vec<PathBuf>>,
 }
 
 impl<N: NodeBuilderHelper> E2ETestSetupBuilder<N> {
@@ -123,7 +128,6 @@ impl<N: NodeBuilderHelper> E2ETestSetupBuilder<N> {
         Self {
             num_nodes,
             chain_spec,
-            runtime: None,
             attributes_generator: Arc::new(attributes_generator),
             connect_nodes: true,
             tree_config_modifiers: Vec::new(),
@@ -135,23 +139,14 @@ impl<N: NodeBuilderHelper> E2ETestSetupBuilder<N> {
             node_factory: Arc::new(|_| N::default()),
             node_builder_modifiers: Vec::new(),
             restartable: false,
+            initial_forkchoice: true,
+            datadirs: None,
         }
     }
 
     /// Sets the number of nodes to launch.
     pub const fn with_num_nodes(mut self, num_nodes: usize) -> Self {
         self.num_nodes = num_nodes;
-        self
-    }
-
-    /// Launches the nodes on the given runtime instead of a new [`Runtime::test`].
-    ///
-    /// This lets multiple setups, or other components of a test, share the same tokio handle and
-    /// rayon pools. Note that the tasks of the nodes are only shut down once all handles to the
-    /// runtime are dropped, not when the nodes are dropped. Restartable nodes, see
-    /// [`Self::with_restartable_nodes`], can not share a runtime.
-    pub fn with_runtime(mut self, runtime: Runtime) -> Self {
-        self.runtime = Some(runtime);
         self
     }
 
@@ -251,8 +246,9 @@ impl<N: NodeBuilderHelper> E2ETestSetupBuilder<N> {
     where
         N: DebugNode<Adapter<N>>,
     {
-        self.dev_launcher =
-            Some(Arc::new(|args, database| Box::pin(launch_dev_node::<N>(args, database))));
+        self.dev_launcher = Some(Arc::new(|args, runtime, database| {
+            Box::pin(launch_dev_node::<N>(args, runtime, database))
+        }));
         self.with_node_config_modifier(move |mut config| {
             config.dev.dev = true;
             config.dev.block_time = block_time;
@@ -290,9 +286,9 @@ impl<N: NodeBuilderHelper> E2ETestSetupBuilder<N> {
         F: Fn(&NodeConfig<N::ChainSpec>) -> B + Send + Sync + 'static,
         B: BackfillSyncBuilder<NodeTypesWithDBAdapter<N, TmpDB>, BackfillClient<N>> + 'static,
     {
-        self.backfill_launcher = Some(Arc::new(move |args, database| {
+        self.backfill_launcher = Some(Arc::new(move |args, runtime, database| {
             let backfill = backfill(&args.node_config);
-            Box::pin(launch_test_node(args, database, backfill))
+            Box::pin(launch_test_node(args, runtime, database, backfill))
         }));
         self
     }
@@ -335,11 +331,28 @@ impl<N: NodeBuilderHelper> E2ETestSetupBuilder<N> {
     /// Makes the nodes restartable, so they can be stopped and launched again on the same datadir
     /// with [`NodeTestContext::stop`] and [`NodeTestContext::restart`].
     ///
-    /// Each restartable node runs on a [`Runtime::test`] runtime of its own instead of the shared
-    /// one, so stopping it shuts down only its tasks. This costs a few threads per node, which is
-    /// why nodes are not restartable by default. Conflicts with [`Self::with_runtime`].
+    /// Each restartable node runs on a runtime of its own instead of the one the nodes of a setup
+    /// share, so stopping it shuts down only its tasks. This costs a few threads per node, which is
+    /// why nodes are not restartable by default.
     pub const fn with_restartable_nodes(mut self) -> Self {
         self.restartable = true;
+        self
+    }
+
+    /// Sets whether startup makes genesis the head, safe and finalized block (default: true).
+    ///
+    /// Disable to test a node with no finalized block. Dev mining always skips this update.
+    pub const fn with_initial_forkchoice(mut self, enabled: bool) -> Self {
+        self.initial_forkchoice = enabled;
+        self
+    }
+
+    // Launches the nodes on `datadirs`, one per node, which already hold a chain, instead of new
+    // ones. The nodes remove them on shutdown. Disable the initial forkchoice update to keep their
+    // head.
+    #[cfg(feature = "chain-import")]
+    pub(crate) fn with_existing_datadirs(mut self, datadirs: Vec<PathBuf>) -> Self {
+        self.datadirs = Some(datadirs);
         self
     }
 
@@ -349,11 +362,6 @@ impl<N: NodeBuilderHelper> E2ETestSetupBuilder<N> {
             self.dev_launcher.is_none() || self.num_nodes == 1,
             "dev mining requires a single node setup, got {} nodes",
             self.num_nodes
-        );
-        ensure!(
-            !self.restartable || self.runtime.is_none(),
-            "restartable nodes run on a runtime of their own and can not use the runtime set with \
-             `with_runtime`"
         );
         ensure!(
             self.dev_launcher.is_none() || self.backfill_launcher.is_none(),
@@ -366,17 +374,29 @@ impl<N: NodeBuilderHelper> E2ETestSetupBuilder<N> {
             "nodes with `--snap.v2` need a backfill set with `with_backfill`, e.g. \
              `EthereumBackfill::new`"
         );
+        let datadirs = self.datadirs.clone().unwrap_or_else(|| {
+            (0..self.num_nodes).map(|_| reth_db::test_utils::tempdir_path()).collect()
+        });
+        ensure!(
+            datadirs.len() == self.num_nodes,
+            "expected a datadir for each of the {} nodes, got {}",
+            self.num_nodes,
+            datadirs.len()
+        );
         let dev_mining = self.dev_launcher.is_some();
         let launch = self.dev_launcher.as_ref().or(self.backfill_launcher.as_ref()).cloned();
         let launch = launch.unwrap_or_else(|| {
-            Arc::new(|args, database| Box::pin(launch_test_node(args, database, PipelineBackfill)))
+            Arc::new(|args, runtime, database| {
+                Box::pin(launch_test_node(args, runtime, database, PipelineBackfill))
+            })
         });
         // Restartable nodes create their own runtime when they are launched.
-        let runtime =
-            (!self.restartable).then(|| self.runtime.clone().unwrap_or_else(Runtime::test));
+        let runtime = (!self.restartable).then(Runtime::test_owned);
 
-        let mut nodes = (0..self.num_nodes)
-            .map(async |idx| {
+        let mut nodes = datadirs
+            .into_iter()
+            .enumerate()
+            .map(async |(idx, datadir)| {
                 let (node_config, tree_config) = self.node_and_tree_config();
                 // The local miner of dev nodes drives forkchoice, unless a modifier disabled dev
                 // mode.
@@ -388,7 +408,7 @@ impl<N: NodeBuilderHelper> E2ETestSetupBuilder<N> {
                     node_config,
                     runtime: runtime.clone(),
                     tree_config,
-                    datadir: reth_db::test_utils::tempdir_path(),
+                    datadir,
                     attributes_generator: self.attributes_generator.clone(),
                     dev_payload_attributes: self.dev_payload_attributes.clone(),
                 };
@@ -396,7 +416,7 @@ impl<N: NodeBuilderHelper> E2ETestSetupBuilder<N> {
                     .instrument(span!(Level::INFO, "node", idx))
                     .await?;
 
-                if !mines {
+                if !mines && self.initial_forkchoice {
                     let genesis = node.block_hash(self.chain_spec.genesis_header().number());
                     node.update_forkchoice(genesis, genesis).await?;
                 }
@@ -453,7 +473,6 @@ impl<N: NodeBuilderHelper> std::fmt::Debug for E2ETestSetupBuilder<N> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("E2ETestSetupBuilder")
             .field("num_nodes", &self.num_nodes)
-            .field("runtime", &self.runtime)
             .field("connect_nodes", &self.connect_nodes)
             .field("tree_config_modifiers", &self.tree_config_modifiers.len())
             .field("node_config_modifiers", &self.node_config_modifiers.len())
@@ -501,7 +520,7 @@ type TreeConfigModifier = Box<dyn Fn(TreeConfig) -> TreeConfig + Send + Sync>;
 type NodeConfigModifier<C> = Box<dyn Fn(NodeConfig<C>) -> NodeConfig<C> + Send + Sync>;
 
 /// Closure that generates the payload attributes for a given timestamp.
-pub(crate) type AttributesGenerator<N> = Arc<dyn Fn(u64) -> PayloadAttrTy<N> + Send + Sync>;
+type AttributesGenerator<N> = Arc<dyn Fn(u64) -> PayloadAttrTy<N> + Send + Sync>;
 
 /// Closure that maps payload attributes.
 type PayloadAttributesMapper<N> = Arc<dyn Fn(PayloadAttrTy<N>) -> PayloadAttrTy<N> + Send + Sync>;
@@ -522,9 +541,9 @@ type NodeFactory<N> = Arc<dyn Fn(usize) -> N + Send + Sync>;
 /// Closure that modifies the node builder of each test node.
 type NodeBuilderModifier<N> = Arc<dyn Fn(TestNodeBuilder<N>) -> TestNodeBuilder<N> + Send + Sync>;
 
-/// Closure that launches a single test node on the given database in its datadir.
+/// Closure that launches a single test node on the given runtime and database in its datadir.
 type NodeLauncher<N> = Arc<
-    dyn Fn(LaunchArgs<N>, TmpDB) -> BoxFuture<'static, eyre::Result<NodeHelperType<N>>>
+    dyn Fn(LaunchArgs<N>, Runtime, TmpDB) -> BoxFuture<'static, eyre::Result<NodeHelperType<N>>>
         + Send
         + Sync,
 >;
@@ -533,26 +552,26 @@ type NodeLauncher<N> = Arc<
 type BackfillClient<N> = BackfillClientFor<TmpNodeAdapter<N>, ComponentsFor<TmpNodeAdapter<N>>>;
 
 /// Arguments for launching a single test node.
-pub(crate) struct LaunchArgs<N: NodeBuilderHelper> {
+struct LaunchArgs<N: NodeBuilderHelper> {
     /// The index of the node in the setup.
-    pub(crate) idx: usize,
+    idx: usize,
     /// Factory of the node instance, called with the index of the node.
-    pub(crate) node_factory: NodeFactory<N>,
+    node_factory: NodeFactory<N>,
     /// Modifiers for the node builder, applied in order.
-    pub(crate) node_builder_modifiers: Vec<NodeBuilderModifier<N>>,
+    node_builder_modifiers: Vec<NodeBuilderModifier<N>>,
     /// The node configuration.
-    pub(crate) node_config: NodeConfig<N::ChainSpec>,
-    /// The runtime to launch the node on, or `None` to launch it on a new [`Runtime::test`]
-    /// runtime of its own.
-    pub(crate) runtime: Option<Runtime>,
+    node_config: NodeConfig<N::ChainSpec>,
+    /// The runtime the node shares with the other nodes of the setup, or `None` to launch it on a
+    /// new runtime of its own.
+    runtime: Option<Runtime>,
     /// The engine tree configuration.
-    pub(crate) tree_config: TreeConfig,
+    tree_config: TreeConfig,
     /// The datadir of the node.
-    pub(crate) datadir: PathBuf,
+    datadir: PathBuf,
     /// Generator for the payload attributes of the payloads built by the test context.
-    pub(crate) attributes_generator: AttributesGenerator<N>,
+    attributes_generator: AttributesGenerator<N>,
     /// Mapper for the payload attributes of the local miner in dev mode.
-    pub(crate) dev_payload_attributes: Option<PayloadAttributesMapper<N>>,
+    dev_payload_attributes: Option<PayloadAttributesMapper<N>>,
 }
 
 // Derived `Clone` would require the chain spec to be `Clone`.
@@ -577,7 +596,7 @@ impl<N: NodeBuilderHelper> Clone for LaunchArgs<N> {
 /// Discovery is disabled, all ports are unused, all RPC modules except `testing` are served over
 /// HTTP, the node reports an idle sync state from startup, does not persist its peers and the
 /// engine uses a cross block cache of 1 MiB.
-pub(crate) fn test_node_config<C>(chain_spec: Arc<C>) -> NodeConfig<C> {
+fn test_node_config<C>(chain_spec: Arc<C>) -> NodeConfig<C> {
     let mut config = NodeConfig::new(chain_spec)
         .with_network(NetworkArgs {
             discovery: DiscoveryArgs { disable_discovery: true, ..DiscoveryArgs::default() },
@@ -605,8 +624,9 @@ pub(crate) fn test_node_config<C>(chain_spec: Arc<C>) -> NodeConfig<C> {
 }
 
 /// Launches a test node with the engine launcher and the engine's backfill built by `backfill`.
-pub(crate) async fn launch_test_node<N, B>(
+async fn launch_test_node<N, B>(
     args: LaunchArgs<N>,
+    runtime: Runtime,
     database: TmpDB,
     backfill: B,
 ) -> eyre::Result<NodeHelperType<N>>
@@ -619,7 +639,6 @@ where
         node_factory,
         node_builder_modifiers,
         node_config,
-        runtime,
         tree_config,
         datadir,
         attributes_generator,
@@ -632,7 +651,6 @@ where
         database,
         &node_builder_modifiers,
     );
-    let runtime = runtime.unwrap_or_else(Runtime::test);
     let NodeHandle { node, node_exit_future } = builder
         .launch_with(EngineNodeLauncher::new(runtime, datadir, tree_config).with_backfill(backfill))
         .await?;
@@ -644,7 +662,11 @@ where
 }
 
 /// Launches a test node with the debug launcher, which runs a local miner in dev mode.
-async fn launch_dev_node<N>(args: LaunchArgs<N>, database: TmpDB) -> eyre::Result<NodeHelperType<N>>
+async fn launch_dev_node<N>(
+    args: LaunchArgs<N>,
+    runtime: Runtime,
+    database: TmpDB,
+) -> eyre::Result<NodeHelperType<N>>
 where
     N: NodeBuilderHelper + DebugNode<Adapter<N>>,
 {
@@ -653,11 +675,11 @@ where
         node_factory,
         node_builder_modifiers,
         node_config,
-        runtime,
         tree_config,
         datadir,
         attributes_generator,
         dev_payload_attributes,
+        ..
     } = args;
     let (builder, datadir) = test_node_builder(
         node_factory(idx),
@@ -666,7 +688,6 @@ where
         database,
         &node_builder_modifiers,
     );
-    let runtime = runtime.unwrap_or_else(Runtime::test);
     let launch = builder.launch_with(DebugNodeLauncher::new(EngineNodeLauncher::new(
         runtime,
         datadir,
@@ -708,7 +729,7 @@ fn test_node_builder<N: NodeBuilderHelper>(
 }
 
 /// Launches a test node with `launch` on the database in the datadir of `args`, which is created
-/// if it does not exist yet.
+/// if it does not exist yet. The node is shut down when the current thread ends.
 ///
 /// A `restartable` node keeps what [`NodeTestContext::stop`] needs to stop it and launch it again
 /// with the same arguments. Unless the node `mines` in dev mode, the relaunched node receives a
@@ -722,11 +743,14 @@ fn launch_node<N: NodeBuilderHelper>(
     Box::pin(async move {
         let database = open_test_database(&args.datadir)?;
         let relaunch_args = restartable.then(|| args.clone());
-        let mut node = launch(args, database.clone()).await?;
+        let runtime = args.runtime.clone().unwrap_or_else(Runtime::test_owned);
+        let launched = LaunchedNode::register(runtime.clone());
+        let mut node = launched.run(launch(args, runtime, database.clone())).await?;
+        launched.hold(&node.inner, Some(database.clone()));
         if let Some(args) = relaunch_args {
             let relaunch: Relaunch<_> =
                 Arc::new(move || relaunch_node(launch.clone(), args.clone(), mines));
-            node.restart = Some(NodeRestart { database, relaunch });
+            node.restart = Some(NodeRestart { database, launched, relaunch });
         }
         Ok(node)
     })
@@ -794,7 +818,7 @@ async fn restate_forkchoice<N: NodeBuilderHelper>(node: &NodeHelperType<N>) -> e
 /// The datadir is removed when the returned database is dropped.
 ///
 /// [`create_test_rw_db_with_datadir`]: reth_db::test_utils::create_test_rw_db_with_datadir
-pub(crate) fn open_test_database(datadir: &Path) -> eyre::Result<TmpDB> {
+fn open_test_database(datadir: &Path) -> eyre::Result<TmpDB> {
     let path = datadir.join("db");
     let database = init_db(&path, DatabaseArguments::test())
         .wrap_err_with(|| format!("failed to open the database at {}", path.display()))?;

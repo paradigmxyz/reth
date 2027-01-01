@@ -52,7 +52,7 @@ fn assert_storage_cursor_order(
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn post_state_only_accounts() {
     let accounts =
         (1..11).map(|key| (B256::with_last_byte(key), Account::default())).collect::<Vec<_>>();
@@ -70,7 +70,7 @@ fn post_state_only_accounts() {
     assert_account_cursor_order(&factory, accounts.into_iter());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn db_only_accounts() {
     let accounts =
         (1..11).map(|key| (B256::with_last_byte(key), Account::default())).collect::<Vec<_>>();
@@ -92,7 +92,7 @@ fn db_only_accounts() {
     assert_account_cursor_order(&factory, accounts.into_iter());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn account_cursor_correct_order() {
     // odd keys are in post state, even keys are in db
     let accounts =
@@ -117,7 +117,7 @@ fn account_cursor_correct_order() {
     assert_account_cursor_order(&factory, accounts.into_iter());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn removed_accounts_are_discarded() {
     // odd keys are in post state, even keys are in db
     let accounts =
@@ -148,7 +148,7 @@ fn removed_accounts_are_discarded() {
     assert_account_cursor_order(&factory, expected);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn post_state_accounts_take_precedence() {
     let accounts = (1..10)
         .map(|key| (B256::with_last_byte(key), Account { nonce: key as u64, ..Default::default() }))
@@ -174,7 +174,7 @@ fn post_state_accounts_take_precedence() {
     assert_account_cursor_order(&factory, accounts.into_iter());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn fuzz_hashed_account_cursor() {
     proptest!(ProptestConfig::with_cases(10), |(db_accounts in arb::<BTreeMap<B256, Account>>(), post_state_accounts in arb::<BTreeMap<B256, Option<Account>>>())| {
             let db = create_test_rw_db();
@@ -209,7 +209,7 @@ fn fuzz_hashed_account_cursor() {
 }
 
 /// Tests `is_storage_empty()` with empty, database-backed, and zero-value overlays.
-#[test]
+#[reth_concurrency::test]
 fn storage_is_empty() {
     let address = B256::random();
     let db = create_test_rw_db();
@@ -262,7 +262,7 @@ fn storage_is_empty() {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn storage_cursor_correct_order() {
     let address = B256::random();
     let db_storage =
@@ -297,7 +297,7 @@ fn storage_cursor_correct_order() {
     assert_storage_cursor_order(&factory, expected);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn zero_value_storage_entries_are_discarded() {
     let address = B256::random();
     let db_storage =
@@ -338,7 +338,7 @@ fn zero_value_storage_entries_are_discarded() {
     assert_storage_cursor_order(&factory, expected);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn post_state_storages_take_precedence() {
     let address = B256::random();
     let storage =
@@ -372,7 +372,7 @@ fn post_state_storages_take_precedence() {
     assert_storage_cursor_order(&factory, expected);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn fuzz_hashed_storage_cursor() {
     proptest!(ProptestConfig::with_cases(10),
         |(
@@ -415,7 +415,7 @@ fn fuzz_hashed_storage_cursor() {
     });
 }
 
-#[test]
+#[reth_concurrency::test]
 fn all_storage_slots_deleted_exact_keys() {
     // This test reproduces an edge case where:
     // - All post state entries are deletions (None values)

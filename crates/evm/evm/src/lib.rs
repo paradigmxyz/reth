@@ -169,7 +169,9 @@ pub trait EvmEnv: Debug + Clone + Send + Sync + 'static {
 #[cfg(feature = "std")]
 mod engine;
 #[cfg(feature = "std")]
-pub use engine::{ConfigureEngineEvm, ConvertTx, ExecutableTxIterator, ExecutableTxTuple};
+pub use engine::{
+    ConfigureEngineEvm, ConvertTx, ExecutableTxIterator, ExecutableTxTuple, WithConversionCost,
+};
 mod sender_recovery;
 pub use sender_recovery::SenderRecoveryCache;
 

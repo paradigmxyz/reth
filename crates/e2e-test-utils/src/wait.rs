@@ -1,8 +1,8 @@
 //! Helpers for waiting on conditions of test nodes.
 
 use eyre::{ensure, eyre};
+use reth_concurrency::_async::time::Instant;
 use std::{fmt::Display, future::Future, time::Duration};
-use tokio::time::Instant;
 
 /// Maximum time the wait helpers wait for a condition, e.g. for a node to sync to or commit a
 /// block.
@@ -67,10 +67,10 @@ where
             if let Some(value) = poll().await? {
                 return Ok(value)
             }
-            tokio::time::sleep(interval).await;
+            reth_concurrency::_async::time::sleep(interval).await;
         }
     };
-    tokio::time::timeout(timeout, wait)
+    reth_concurrency::_async::time::timeout(timeout, wait)
         .await
         .map_err(|_| eyre!("timed out after {timeout:?} waiting for {what}"))?
 }
@@ -115,7 +115,8 @@ where
         if checked_at >= deadline {
             return Ok(())
         }
-        tokio::time::sleep_until(deadline.min(Instant::now() + POLL_INTERVAL)).await;
+        reth_concurrency::_async::time::sleep_until(deadline.min(Instant::now() + POLL_INTERVAL))
+            .await;
     }
 }
 
@@ -141,7 +142,7 @@ impl Default for PollOpts {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn poll_until_with_times_out_without_final_poll() {
         let mut polls = 0;
         let opts = PollOpts { timeout: Duration::from_millis(50), interval: WAIT_TIMEOUT };
@@ -155,7 +156,7 @@ mod tests {
         assert_eq!(polls, 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn assert_holds_for_returns_after_duration() {
         let duration = Duration::from_millis(50);
         let start = Instant::now();
@@ -163,7 +164,7 @@ mod tests {
         assert!(start.elapsed() >= duration);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn assert_holds_for_fails_when_condition_breaks() {
         let mut checks = 0;
         let err = assert_holds_for(WAIT_TIMEOUT, "condition", || {
@@ -181,7 +182,7 @@ mod tests {
         assert_eq!(checks, 2);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn assert_holds_for_checks_at_deadline() {
         let duration = Duration::from_millis(50);
         let deadline = Instant::now() + duration;

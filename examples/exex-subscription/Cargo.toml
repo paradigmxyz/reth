@@ -9,6 +9,7 @@ repository.workspace = true
 exclude.workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-ethereum = { workspace = true, features = ["full", "cli"] }
 
@@ -23,3 +24,9 @@ serde_json.workspace = true
 tracing.workspace = true
 
 [lints]
+
+[features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "jsonrpsee/fuzz",
+]

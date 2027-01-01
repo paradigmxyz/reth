@@ -12,6 +12,7 @@ description = "Additional utilities for working with Tokio in reth."
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, optional = true, features = ["async"] }
 tracing.workspace = true
 
 # async
@@ -19,7 +20,9 @@ tokio = { workspace = true, features = ["sync"] }
 tokio-stream = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [features]
-time = ["tokio/time"]
+fuzz = ["reth-concurrency?/fuzz"]
+time = ["tokio/time", "reth-concurrency/async"]

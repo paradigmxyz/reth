@@ -25,7 +25,6 @@ use alloy_primitives::{
     map::{B256Map, DefaultHashBuilder, Entry},
     Address, B256, KECCAK256_EMPTY, U256,
 };
-use dashmap::DashMap;
 use derive_where::derive_where;
 use evm2::{
     bytecode::Bytecode,
@@ -38,6 +37,7 @@ use evm2::{
 };
 use reth_concurrency::sync::{
     atomic::{AtomicUsize, Ordering},
+    dashmap::DashMap,
     parking_lot::{Mutex, RwLock},
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};

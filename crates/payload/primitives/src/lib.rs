@@ -124,6 +124,20 @@ pub fn validate_payload_timestamp(
     }
 
     let is_prague = chain_spec.is_prague_active_at_timestamp(timestamp);
+    if version.is_v3() && is_prague && kind != MessageValidationKind::PayloadAttributes {
+        // From the Engine API spec:
+        // <https://github.com/ethereum/execution-apis/blob/32fae20be73cdecc8881559682f533ec371e17d3/src/engine/prague.md#update-the-methods-of-previous-forks>
+        //
+        // For `engine_newPayloadV3` and `engine_getPayloadV3`:
+        //
+        // 1. Client software **MUST** return `-38005: Unsupported fork` error if the `timestamp` of
+        //    payload is greater than or equal to the Prague activation timestamp.
+        //
+        // `engine_forkchoiceUpdatedV3` takes Prague payload attributes, so it is not subject to
+        // this rule.
+        return Err(EngineObjectValidationError::UnsupportedFork)
+    }
+
     if version.is_v4() && !is_prague {
         // From the Engine API spec:
         // <https://github.com/ethereum/execution-apis/blob/7907424db935b93c2fe6a3c0faab943adebe8557/src/engine/prague.md#specification-1>
@@ -365,6 +379,27 @@ pub fn validate_slot_number_presence(
     Ok(())
 }
 
+/// Validates the presence of the `target gas limit` field in payload attributes.
+///
+/// The attributes of `engine_forkchoiceUpdatedV4` and `engine_forkchoiceUpdatedV5` include the
+/// field, so it must be [Some] for them. A missing field is a structural error and fails with
+/// `-38003: Invalid payload attributes`.
+pub fn validate_target_gas_limit_presence(
+    version: EngineApiMessageVersion,
+    message_validation_kind: MessageValidationKind,
+    has_target_gas_limit: bool,
+) -> Result<(), EngineObjectValidationError> {
+    if message_validation_kind == MessageValidationKind::PayloadAttributes &&
+        matches!(version, EngineApiMessageVersion::V4 | EngineApiMessageVersion::V5) &&
+        !has_target_gas_limit
+    {
+        return Err(message_validation_kind
+            .to_error(VersionSpecificValidationError::NoTargetGasLimitPostAmsterdam))
+    }
+
+    Ok(())
+}
+
 /// Validates the presence of `withdrawals` for the engine method version.
 ///
 /// V1 forbids withdrawals. V2 supports both Paris and Shanghai payloads, so withdrawals must be
@@ -586,6 +621,12 @@ where
         payload_or_attrs.slot_number().is_some(),
     )?;
 
+    validate_target_gas_limit_presence(
+        version,
+        payload_or_attrs.message_validation_kind(),
+        payload_or_attrs.target_gas_limit().is_some(),
+    )?;
+
     validate_withdrawals_presence(
         chain_spec,
         version,
@@ -764,6 +805,44 @@ mod tests {
             EngineApiMessageVersion::V4,
             osaka_activation,
             MessageValidationKind::Payload,
+        );
+        assert_matches!(res, Ok(()));
+    }
+
+    #[test]
+    fn validate_prague_v3_restrictions() {
+        // Prague activates at timestamp 1000
+        let prague_activation = 1000;
+        let chain_spec = ChainSpecBuilder::mainnet()
+            .with_fork(EthereumHardfork::Cancun, ForkCondition::Timestamp(0))
+            .with_fork(EthereumHardfork::Prague, ForkCondition::Timestamp(prague_activation))
+            .build();
+
+        // `engine_newPayloadV3` and `engine_getPayloadV3` reject a Prague timestamp
+        for kind in [MessageValidationKind::Payload, MessageValidationKind::GetPayload] {
+            let res = validate_payload_timestamp(
+                &chain_spec,
+                EngineApiMessageVersion::V3,
+                prague_activation,
+                kind,
+            );
+            assert_matches!(res, Err(EngineObjectValidationError::UnsupportedFork));
+
+            let res = validate_payload_timestamp(
+                &chain_spec,
+                EngineApiMessageVersion::V3,
+                prague_activation - 1,
+                kind,
+            );
+            assert_matches!(res, Ok(()));
+        }
+
+        // `engine_forkchoiceUpdatedV3` takes Prague payload attributes
+        let res = validate_payload_timestamp(
+            &chain_spec,
+            EngineApiMessageVersion::V3,
+            prague_activation,
+            MessageValidationKind::PayloadAttributes,
         );
         assert_matches!(res, Ok(()));
     }
@@ -1193,5 +1272,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn validate_target_gas_limit_presence_in_attributes() {
+        // The fcU V4 and V5 attributes require the field.
+        for version in [EngineApiMessageVersion::V4, EngineApiMessageVersion::V5] {
+            let res = validate_target_gas_limit_presence(
+                version,
+                MessageValidationKind::PayloadAttributes,
+                true,
+            );
+            assert_matches!(res, Ok(()));
+            let res = validate_target_gas_limit_presence(
+                version,
+                MessageValidationKind::PayloadAttributes,
+                false,
+            );
+            assert_matches!(
+                res,
+                Err(EngineObjectValidationError::PayloadAttributes(
+                    VersionSpecificValidationError::NoTargetGasLimitPostAmsterdam
+                ))
+            );
+        }
+
+        // Earlier attributes and execution payloads do not carry the field.
+        let res = validate_target_gas_limit_presence(
+            EngineApiMessageVersion::V3,
+            MessageValidationKind::PayloadAttributes,
+            false,
+        );
+        assert_matches!(res, Ok(()));
+        let res = validate_target_gas_limit_presence(
+            EngineApiMessageVersion::V5,
+            MessageValidationKind::Payload,
+            false,
+        );
+        assert_matches!(res, Ok(()));
     }
 }

@@ -245,8 +245,9 @@ pub struct PruningArgs {
     #[arg(long = "prune.bodies.before", value_name = "BLOCK_NUMBER", conflicts_with_all = &["bodies_distance", "bodies_pre_merge"])]
     pub bodies_before: Option<BlockNumber>,
 
-    /// Minimum pruning distance from the tip. This controls the safety margin for reorgs and
-    /// manual unwinds.
+    /// Minimum pruning distance from the tip. Replaces each segment's default minimum (64 for
+    /// receipts and bodies, 10064 for account and storage history) and every `--prune.*.distance`
+    /// must be at least this value. The node can always unwind at least this many blocks.
     #[arg(long = "prune.minimum-distance", value_name = "BLOCKS")]
     pub minimum_distance: Option<u64>,
 }

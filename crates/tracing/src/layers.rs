@@ -48,13 +48,12 @@ pub(crate) type BoxedLayer<S> = Box<dyn Layer<S> + Send + Sync>;
 
 /// Default [directives](Directive) for [`EnvFilter`] which:
 /// 1. Disable high-frequency debug logs from dependencies such as `hyper`, `hickory-resolver`,
-///    `hickory_proto`, `discv5`, `jsonrpsee-server`, and `hyper_util::client::legacy::pool`.
+///    `hickory_proto`, `jsonrpsee-server`, and `hyper_util::client::legacy::pool`.
 /// 2. Set noisy crates like `opentelemetry_*`, `rustls`, and `tungstenite` to `WARN`.
-pub(crate) const DEFAULT_ENV_FILTER_DIRECTIVES: [&str; 11] = [
+pub(crate) const DEFAULT_ENV_FILTER_DIRECTIVES: [&str; 10] = [
     "hyper::proto::h1=off",
     "hickory_resolver=off",
     "hickory_proto=off",
-    "discv5=off",
     "jsonrpsee-server=off",
     "opentelemetry-otlp=warn",
     "opentelemetry_sdk=warn",
@@ -71,6 +70,7 @@ pub(crate) const DEFAULT_ENV_FILTER_DIRECTIVES: [&str; 11] = [
 #[derive(Default)]
 pub struct Layers {
     inner: Vec<BoxedLayer<Registry>>,
+    skip_stdout: bool,
 }
 
 impl fmt::Debug for Layers {
@@ -112,6 +112,11 @@ impl Layers {
         Ok(())
     }
 
+    /// Skips installing the built-in stdout layer when initializing the tracer.
+    pub const fn disable_stdout(&mut self) {
+        self.skip_stdout = true;
+    }
+
     /// Adds a stdout layer with specified formatting and filtering.
     ///
     /// # Arguments
@@ -133,6 +138,9 @@ impl Layers {
         color: Option<String>,
         reloadable: bool,
     ) -> eyre::Result<Option<LogFilterReloadHandle>> {
+        if self.skip_stdout {
+            return Ok(None)
+        }
         let filter = build_env_filter(Some(default_directive), filters)?;
 
         // When reloadable, always show target since the user may switch to DEBUG/TRACE

@@ -12,6 +12,7 @@ description = "Execution extensions for Reth"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 ## reth
 reth-chain-state.workspace = true
 reth-chainspec.workspace = true
@@ -44,12 +45,12 @@ tokio = { workspace = true, features = ["time"] }
 eyre.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 metrics.workspace = true
-parking_lot.workspace = true
 rmp-serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-db-common.workspace = true
 reth-evm-ethereum = { workspace = true, features = ["test-utils"] }
 reth-execution-types.workspace = true
@@ -65,15 +66,26 @@ evm2.workspace = true
 rand.workspace = true
 secp256k1.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
 
 [features]
+fuzz = [
+    "reth-chain-state/fuzz",
+    "reth-evm/fuzz",
+    "reth-node-core/fuzz",
+    "reth-provider/fuzz",
+    "reth-stages-api/fuzz",
+    "reth-tasks/fuzz",
+    "reth-payload-builder/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-trie-common/fuzz",
+    "reth-db-common/fuzz",
+]
 serde = [
     "reth-exex-types/serde",
     "alloy-consensus/serde",
     "alloy-eips/serde",
     "alloy-primitives/serde",
-    "parking_lot/serde",
     "rand/serde",
     "secp256k1/serde",
     "reth-primitives-traits/serde",

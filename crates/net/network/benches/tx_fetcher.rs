@@ -4,6 +4,7 @@
 //! `GetPooledTransactions` requests for idle peers and processing their responses.
 
 use alloy_consensus::transaction::Recovered;
+use alloy_eips::{eip2718::Encodable2718, Typed2718};
 use alloy_primitives::{
     map::{B256Map, FbBuildHasher, HashMap},
     TxHash,
@@ -31,10 +32,6 @@ use tokio::sync::mpsc;
 const PEERS: usize = 64;
 /// Number of transactions announced in the gossip scenarios, one full announcement.
 const TXS: usize = 4096;
-/// Announced size of every transaction.
-const TX_SIZE: usize = 512;
-/// Transaction type announced for every transaction.
-const TX_TYPE: u8 = 2;
 
 /// A fetcher with mock peer sessions.
 struct Rig {
@@ -131,7 +128,7 @@ fn announcement_of(txs: &[PooledTransactionVariant]) -> Vec<AnnouncedTransaction
     txs.iter()
         .map(|tx| AnnouncedTransaction {
             hash: *tx.tx_hash(),
-            metadata: Some(TransactionMetadata { tx_type: TX_TYPE, size: TX_SIZE }),
+            metadata: Some(TransactionMetadata { tx_type: tx.ty(), size: tx.encode_2718_len() }),
         })
         .collect()
 }

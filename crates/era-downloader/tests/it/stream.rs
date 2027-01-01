@@ -10,7 +10,7 @@ use test_case::test_case;
 #[test_case("https://mainnet.era1.nimbus.team/"; "nimbus")]
 #[test_case("https://era1.ethportal.net/"; "ethportal")]
 #[test_case("https://era.ithaca.xyz/era1/index.html"; "ithaca")]
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_streaming_files_after_fetching_file_list(url: &str) {
     let base_url = Url::from_str(url).unwrap();
     let folder = tempdir().unwrap();
@@ -34,7 +34,7 @@ async fn test_streaming_files_after_fetching_file_list(url: &str) {
 }
 
 #[test_case(ERE_ETHPANDAOPS_URL; "ethpandaops")]
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_streaming_ere_files_after_fetching_file_list(url: &str) {
     let base_url = Url::from_str(url).unwrap();
     let folder = tempdir().unwrap();
@@ -55,7 +55,7 @@ async fn test_streaming_ere_files_after_fetching_file_list(url: &str) {
     assert_eq!(actual_file.as_ref(), expected_file.as_ref());
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_streaming_era1_files_after_fetching_file_list_into_missing_folder_fails() {
     let base_url = Url::from_str("https://era.ithaca.xyz/era1/index.html").unwrap();
     let folder = tempdir().unwrap().path().to_owned();
@@ -72,7 +72,7 @@ async fn test_streaming_era1_files_after_fetching_file_list_into_missing_folder_
     assert_eq!(actual_error, expected_error);
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_streaming_era_files_after_fetching_file_list_into_missing_folder_fails() {
     let base_url = Url::from_str("https://mainnet.era.nimbus.team").unwrap(); //TODO: change once
                                                                               // ithaca host era

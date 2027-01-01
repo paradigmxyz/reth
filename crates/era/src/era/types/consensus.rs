@@ -27,7 +27,10 @@
 //!     Ok(())
 //! }
 //! ```
-use crate::e2s::{error::E2sError, types::Entry};
+use crate::{
+    common::compression::decompress_snappy_bounded,
+    e2s::{error::E2sError, types::Entry},
+};
 use alloy_consensus::Block;
 use alloy_eips::eip2718::Decodable2718;
 use alloy_rpc_types_beacon::block::{
@@ -38,35 +41,15 @@ use alloy_rpc_types_engine::{
     CancunPayloadFields, ExecutionPayload, ExecutionPayloadSidecar, ExecutionPayloadV1,
     ExecutionPayloadV2, ExecutionPayloadV3, PraguePayloadFields,
 };
-use snap::{read::FrameDecoder, write::FrameEncoder};
+use snap::write::FrameEncoder;
 use ssz::Decode;
-use std::io::{Read, Write};
+use std::io::Write;
 
 /// Maximum allowed decompressed size for a signed beacon block SSZ payload.
 const MAX_DECOMPRESSED_SIGNED_BEACON_BLOCK_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 
 /// Maximum allowed decompressed size for a beacon state SSZ payload.
 const MAX_DECOMPRESSED_BEACON_STATE_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB
-
-fn decompress_snappy_bounded(
-    compressed: &[u8],
-    max_decompressed_bytes: usize,
-    what: &str,
-) -> Result<Vec<u8>, E2sError> {
-    let mut decoder = FrameDecoder::new(compressed).take(max_decompressed_bytes as u64);
-    let mut decompressed = Vec::new();
-
-    Read::read_to_end(&mut decoder, &mut decompressed)
-        .map_err(|e| E2sError::SnappyDecompression(format!("Failed to decompress {what}: {e}")))?;
-
-    if decompressed.len() >= max_decompressed_bytes {
-        return Err(E2sError::SnappyDecompression(format!(
-            "Failed to decompress {what}: decompressed data exceeded limit of {max_decompressed_bytes} bytes"
-        )));
-    }
-
-    Ok(decompressed)
-}
 
 /// `CompressedSignedBeaconBlock` record type: [0x01, 0x00]
 pub const COMPRESSED_SIGNED_BEACON_BLOCK: [u8; 2] = [0x01, 0x00];

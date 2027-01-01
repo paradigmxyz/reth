@@ -59,10 +59,14 @@ impl PeerBackoffDurations {
     /// Returns the timestamp until which we should backoff.
     ///
     /// The Backoff duration is capped by the configured maximum backoff duration.
-    pub fn backoff_until(&self, kind: BackoffKind, backoff_counter: u8) -> std::time::Instant {
+    pub fn backoff_until(
+        &self,
+        kind: BackoffKind,
+        backoff_counter: u8,
+    ) -> reth_concurrency::sync::time::Instant {
         let backoff_time = self.backoff(kind);
         let backoff_time = backoff_time + backoff_time * backoff_counter as u32;
-        let now = std::time::Instant::now();
+        let now = reth_concurrency::sync::time::Instant::now();
         now + backoff_time.min(self.max)
     }
 
@@ -101,7 +105,6 @@ pub struct ConnectionsConfig {
     /// Maximum allowed inbound connections.
     pub max_inbound: usize,
     /// Maximum allowed concurrent outbound dials.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub max_concurrent_outbound_dials: usize,
 }
 
@@ -173,7 +176,7 @@ pub struct PeersConfig {
     /// How long to temporarily ban ips on incoming connection attempts.
     ///
     /// This acts as an IP based rate limit.
-    #[cfg_attr(feature = "serde", serde(default, with = "compact::required"))]
+    #[cfg_attr(feature = "serde", serde(with = "compact::required"))]
     pub incoming_ip_throttle_duration: Duration,
     /// IP address filter for restricting network connections to specific IP ranges.
     ///

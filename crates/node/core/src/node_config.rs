@@ -52,7 +52,7 @@ pub const DEFAULT_CROSS_BLOCK_CACHE_SIZE_MB: usize = 4 * 1024;
 /// #     args::RpcServerArgs,
 /// # };
 /// # use reth_rpc_server_types::RpcModuleSelection;
-/// # use tokio::runtime::Handle;
+/// # use reth_concurrency::_async::runtime::Handle;
 ///
 /// async fn t() {
 ///     // create the builder
@@ -75,7 +75,7 @@ pub const DEFAULT_CROSS_BLOCK_CACHE_SIZE_MB: usize = 4 * 1024;
 /// #     args::RpcServerArgs,
 /// # };
 /// # use reth_rpc_server_types::RpcModuleSelection;
-/// # use tokio::runtime::Handle;
+/// # use reth_concurrency::_async::runtime::Handle;
 ///
 /// async fn t() {
 ///     // create the builder with a test database, using the `test` method
@@ -163,9 +163,12 @@ pub struct NodeConfig<ChainSpec> {
 impl NodeConfig<ChainSpec> {
     /// Creates a testing [`NodeConfig`], causing the database to be launched ephemerally.
     pub fn test() -> Self {
-        Self::default()
+        let mut config = Self::default()
             // set all ports to zero by default for test instances
-            .with_unused_ports()
+            .with_unused_ports();
+        // Most tests never validate a blob, so only load the KZG trusted setup when needed.
+        config.debug.lazy_kzg_settings = true;
+        config
     }
 }
 

@@ -273,7 +273,7 @@ mod tests {
     use std::time::Duration;
     use tempfile::tempdir;
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_temp_database_cleanup() {
         // Test that TempDatabase properly cleans up its directory when dropped
         let temp_path = {
@@ -291,7 +291,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn db_version() {
         let path = tempdir().unwrap();
 
@@ -334,7 +334,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn db_client_version() {
         let path = tempdir().unwrap();
 

@@ -1,3 +1,4 @@
+use crate::BoundedMevSendBundle;
 use alloy_rpc_types_mev::{EthBundleHash, MevSendBundle, SimBundleOverrides, SimBundleResponse};
 use jsonrpsee::proc_macros::rpc;
 
@@ -9,7 +10,7 @@ pub trait MevSimApi {
     #[method(name = "simBundle")]
     async fn sim_bundle(
         &self,
-        bundle: MevSendBundle,
+        bundle: BoundedMevSendBundle,
         sim_overrides: SimBundleOverrides,
     ) -> jsonrpsee::core::RpcResult<SimBundleResponse>;
 }
@@ -30,7 +31,7 @@ pub trait MevFullApi {
     #[method(name = "simBundle")]
     async fn sim_bundle(
         &self,
-        bundle: MevSendBundle,
+        bundle: BoundedMevSendBundle,
         sim_overrides: SimBundleOverrides,
     ) -> jsonrpsee::core::RpcResult<SimBundleResponse>;
 }

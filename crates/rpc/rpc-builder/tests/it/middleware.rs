@@ -1,3 +1,5 @@
+#![cfg(not(all(feature = "fuzz", dst)))]
+
 use crate::utils::{test_address, test_rpc_builder};
 use alloy_primitives::U64;
 use jsonrpsee::{

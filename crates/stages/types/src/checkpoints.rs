@@ -368,18 +368,11 @@ impl EntitiesCheckpoint {
             return None
         }
 
-        // Calculate percentage with 2 decimal places.
-        let percentage = 100.0 * self.processed as f64 / self.total as f64;
+        // Calculate hundredths of a percent with integer math, rounding down so that 99.999%
+        // becomes 99.99% and not 100%. Floats would also turn an exact 0.29% into 0.28%.
+        let scaled = self.processed as u128 * 10_000 / self.total as u128;
 
-        // Truncate to 2 decimal places, rounding down so that 99.999% becomes 99.99% and not 100%.
-        #[cfg(not(feature = "std"))]
-        {
-            // Manual floor implementation using integer arithmetic for no_std
-            let scaled = (percentage * 100.0) as u64;
-            Some(format!("{:.2}%", scaled as f64 / 100.0))
-        }
-        #[cfg(feature = "std")]
-        Some(format!("{:.2}%", (percentage * 100.0).floor() / 100.0))
+        Some(format!("{}.{:02}%", scaled / 100, scaled % 100))
     }
 }
 
@@ -761,6 +754,27 @@ mod tests {
         let encoded = checkpoint.to_compact(&mut buf);
         let (decoded, _) = MerkleCheckpoint::from_compact(&buf, encoded);
         assert_eq!(decoded, checkpoint);
+    }
+
+    #[test]
+    fn entities_checkpoint_fmt_percentage() {
+        for (processed, total, expected) in [
+            (0, 0, None),
+            (0, 10_000, Some("0.00%")),
+            (29, 10_000, Some("0.29%")),
+            (57, 10_000, Some("0.57%")),
+            (113, 10_000, Some("1.13%")),
+            (1, 3, Some("33.33%")),
+            (99_999, 100_000, Some("99.99%")),
+            (u64::MAX - 1, u64::MAX, Some("99.99%")),
+            (u64::MAX, u64::MAX, Some("100.00%")),
+        ] {
+            assert_eq!(
+                EntitiesCheckpoint { processed, total }.fmt_percentage().as_deref(),
+                expected,
+                "{processed}/{total}"
+            );
+        }
     }
 
     /// Bytes following a checkpoint record, to check that decoding stays within the record.

@@ -5,8 +5,8 @@ use alloy_primitives::{
     map::{B256Map, B256Set, FbBuildHasher},
     BlockNumber, B256,
 };
+use imbl::{shared_ptr::DefaultSharedPtr, GenericHashMap};
 use reth_primitives_traits::NodePrimitives;
-use rpds::HashTrieMapSync;
 use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 
 /// All executed in-memory blocks, split into the canonical and the non-canonical section.
@@ -71,8 +71,8 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
     /// Returns the number of tracked blocks per section.
     pub(super) fn counts(&self) -> InMemoryStateBlockCounts {
         InMemoryStateBlockCounts {
-            canonical: self.canonical.blocks.size(),
-            non_canonical: self.non_canonical.blocks.size(),
+            canonical: self.canonical.blocks.len(),
+            non_canonical: self.non_canonical.blocks.len(),
         }
     }
 
@@ -284,7 +284,7 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
     /// tracked.
     pub(super) fn clear(&mut self) -> Self {
         let removed_count = self.removed_count +
-            (self.canonical.blocks.size() + self.non_canonical.blocks.size()) as u64;
+            (self.canonical.blocks.len() + self.non_canonical.blocks.len()) as u64;
         std::mem::replace(self, Self { removed_count, ..Default::default() })
     }
 
@@ -294,7 +294,7 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
         let Self { canonical, non_canonical, pending_hash, relink_queue, removed_count: _ } = self;
 
         // I1 and I2.
-        assert_eq!(canonical.numbers.len(), canonical.blocks.size());
+        assert_eq!(canonical.numbers.len(), canonical.blocks.len());
         for (number, hash) in &canonical.numbers {
             assert_eq!(canonical.blocks[hash].number(), *number);
             assert!(!non_canonical.blocks.contains_key(hash), "block {hash} is in both sections");
@@ -315,7 +315,7 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
             non_canonical.numbers.values().map(B256Set::len).sum::<usize>(),
             non_canonical.children.values().map(B256Set::len).sum::<usize>(),
         ] {
-            assert_eq!(index, non_canonical.blocks.size(), "an index misses non-canonical blocks");
+            assert_eq!(index, non_canonical.blocks.len(), "an index misses non-canonical blocks");
         }
 
         // I3.
@@ -337,7 +337,7 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
         // I4.
         assert_eq!(
             canonical.head().map_or(0, |head| head.chain().count()),
-            canonical.blocks.size(),
+            canonical.blocks.len(),
             "the canonical section is not one chain"
         );
 
@@ -407,7 +407,7 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
             queue.extend(self.children_of(&relinked));
             let section =
                 if canonical { &mut self.canonical.blocks } else { &mut self.non_canonical.blocks };
-            section.insert_mut(hash, relinked);
+            section.insert(hash, relinked);
         }
         self.relink_queue = queue;
     }
@@ -459,7 +459,7 @@ impl<N: NodePrimitives> InMemoryCanonicalBlocks<N> {
     /// Returns the number of canonical blocks.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.blocks.size()
+        self.blocks.len()
     }
 
     /// Returns `true` if `hash` is a canonical in-memory block or the block the chain builds on.
@@ -491,7 +491,7 @@ impl<N: NodePrimitives> InMemoryCanonicalBlocks<N> {
         let hash = state.hash();
         let displaced = self.numbers.insert(state.number(), hash);
         debug_assert!(displaced.is_none(), "canonical height {} is not vacant", state.number());
-        self.blocks.insert_mut(hash, state);
+        self.blocks.insert(hash, state);
     }
 
     /// Removes the canonical block with the given hash and returns its state.
@@ -500,7 +500,7 @@ impl<N: NodePrimitives> InMemoryCanonicalBlocks<N> {
     ///
     /// If the block is not canonical.
     fn remove(&mut self, hash: &B256) -> Arc<BlockState<N>> {
-        let Some(state) = remove_state(&mut self.blocks, hash) else {
+        let Some(state) = self.blocks.remove(hash) else {
             unreachable!("block {hash} is not canonical")
         };
         let indexed = self.numbers.remove(&state.number());
@@ -516,7 +516,7 @@ impl<N: NodePrimitives> InMemoryCanonicalBlocks<N> {
             *first.key() <= number
         {
             let hash = first.remove();
-            let Some(state) = remove_state(&mut self.blocks, &hash) else {
+            let Some(state) = self.blocks.remove(&hash) else {
                 unreachable!("canonical block {hash} is indexed by number but not tracked")
             };
             removed.push(state);
@@ -553,7 +553,7 @@ impl<N: NodePrimitives> InMemoryNonCanonicalBlocks<N> {
         self.numbers.entry(state.number()).or_default().insert(hash);
         self.children.entry(state.parent_hash()).or_default().insert(hash);
         debug_assert!(!self.blocks.contains_key(&hash), "block {hash} is already non-canonical");
-        self.blocks.insert_mut(hash, state);
+        self.blocks.insert(hash, state);
     }
 
     /// Removes the non-canonical block with the given hash from the blocks and the indexes, and
@@ -563,7 +563,7 @@ impl<N: NodePrimitives> InMemoryNonCanonicalBlocks<N> {
     ///
     /// If the block is not non-canonical.
     fn remove(&mut self, hash: &B256) -> Arc<BlockState<N>> {
-        let Some(state) = remove_state(&mut self.blocks, hash) else {
+        let Some(state) = self.blocks.remove(hash) else {
             unreachable!("block {hash} is not non-canonical")
         };
         if remove_indexed(self.numbers.get_mut(&state.number()), hash) {
@@ -653,7 +653,8 @@ fn remove_indexed(hashes: Option<&mut B256Set>, hash: &B256) -> bool {
 
 /// Block states by hash, in a persistent map, so that a snapshot shares its nodes with the map it
 /// was taken from.
-pub(super) type BlockStateMap<N> = HashTrieMapSync<B256, Arc<BlockState<N>>, FbBuildHasher<32>>;
+pub(super) type BlockStateMap<N> =
+    GenericHashMap<B256, Arc<BlockState<N>>, FbBuildHasher<32>, DefaultSharedPtr>;
 
 /// The executed in-memory blocks an [`InMemoryState`](super::InMemoryState) tracked at one
 /// moment, taken with [`InMemoryState::snapshot_during`](super::InMemoryState::snapshot_during).
@@ -687,18 +688,6 @@ impl<N: NodePrimitives> InMemoryStateSnapshot<N> {
     }
 }
 
-/// Removes the state of block `hash` from `blocks` and returns it.
-///
-/// A persistent map's removal does not return the removed value, so the state is read first.
-fn remove_state<N: NodePrimitives>(
-    blocks: &mut BlockStateMap<N>,
-    hash: &B256,
-) -> Option<Arc<BlockState<N>>> {
-    let state = blocks.get(hash).cloned()?;
-    blocks.remove_mut(hash);
-    Some(state)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,7 +708,7 @@ mod tests {
 
     /// Returns the number of canonical and of non-canonical blocks.
     fn counts(blocks: &InMemoryBlocks<EthPrimitives>) -> (usize, usize) {
-        (blocks.canonical.blocks.size(), blocks.non_canonical.blocks.size())
+        (blocks.canonical.blocks.len(), blocks.non_canonical.blocks.len())
     }
 
     /// Returns the hashes both sections index at the given height, the canonical one first.

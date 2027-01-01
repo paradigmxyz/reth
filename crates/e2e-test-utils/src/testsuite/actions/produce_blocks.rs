@@ -15,7 +15,6 @@ use futures_util::future::BoxFuture;
 use reth_node_api::{EngineTypes, PayloadKind, PayloadTypes};
 use serde_json::Value;
 use std::{collections::HashSet, marker::PhantomData, time::Duration};
-use tokio::time::sleep;
 use tracing::debug;
 
 /// Mine a single block with the given transactions and verify the block was created
@@ -317,17 +316,16 @@ where
 
             env.active_node_state_mut()?.next_payload_id = Some(payload_id);
 
+            // RPC-only clients do not expose the local payload builder. Their nodes are Ethereum
+            // nodes, whose `engine_getPayloadV3` below waits for the build itself.
             if let Some(builder) = &env.node_clients[producer_idx].payload_builder {
                 // Wait for the pending build rather than racing it with an empty fallback payload.
-                tokio::time::timeout(
+                reth_concurrency::_async::time::timeout(
                     Duration::from_secs(30),
                     builder.resolve_kind(payload_id, PayloadKind::WaitForPending),
                 )
                 .await?
                 .ok_or_else(|| eyre::eyre!("Unknown payload {payload_id}"))??;
-            } else {
-                // RPC-only clients do not expose the local payload builder.
-                sleep(Duration::from_secs(1)).await;
             }
 
             let built_payload_envelope =

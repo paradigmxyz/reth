@@ -245,7 +245,7 @@ pub async fn fee_history_cache_new_blocks_task<St, Provider, N>(
 
         let chain_spec = provider.chain_spec();
 
-        tokio::select! {
+        reth_concurrency::_async::select! {
             res = &mut fetch_missing_block =>  {
                 if let Ok(res) = res {
                     let res = res.as_ref()
@@ -414,7 +414,7 @@ mod tests {
     use alloy_primitives::Signature;
     use reth_ethereum_primitives::{Receipt, Transaction as EthTransaction, TransactionSigned};
 
-    #[test]
+    #[reth_concurrency::test]
     fn reward_percentiles_use_receipt_gas_weight_for_eip8037() {
         const BASE_FEE: u64 = 1;
         const LOW_GAS: u64 = 100_000;

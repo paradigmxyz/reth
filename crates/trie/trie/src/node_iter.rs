@@ -529,7 +529,7 @@ mod tests {
         );
 
         let mock_trie_nodes = vec![branch_node_0.clone(), branch_node_2.clone()];
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             hash_builder_branch_nodes.into_iter().sorted().collect::<Vec<_>>(),
             mock_trie_nodes,
         );
@@ -567,7 +567,7 @@ mod tests {
         // Walk the iterator until it's exhausted.
         while iter.try_next().unwrap().is_some() {}
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             *trie_cursor_factory.visited_account_keys(),
             vec![
                 KeyVisit {
@@ -588,7 +588,7 @@ mod tests {
                 }
             ]
         );
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             *hashed_cursor_factory.visited_account_keys(),
             vec![
                 // Why do we always seek this key first?

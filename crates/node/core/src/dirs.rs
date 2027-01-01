@@ -16,35 +16,35 @@ pub fn config_path_prefix(chain: Chain) -> String {
 
 /// Returns the path to the reth data directory.
 ///
-/// Refer to [`dirs_next::data_dir`] for cross-platform behavior.
+/// Refer to [`dirs::data_dir`] for cross-platform behavior.
 pub fn data_dir() -> Option<PathBuf> {
-    dirs_next::data_dir().map(|root| root.join("reth"))
+    dirs::data_dir().map(|root| root.join("reth"))
 }
 
 /// Returns the path to the reth database.
 ///
-/// Refer to [`dirs_next::data_dir`] for cross-platform behavior.
+/// Refer to [`dirs::data_dir`] for cross-platform behavior.
 pub fn database_path() -> Option<PathBuf> {
     data_dir().map(|root| root.join("db"))
 }
 
 /// Returns the path to the reth configuration directory.
 ///
-/// Refer to [`dirs_next::config_dir`] for cross-platform behavior.
+/// Refer to [`dirs::config_dir`] for cross-platform behavior.
 pub fn config_dir() -> Option<PathBuf> {
-    dirs_next::config_dir().map(|root| root.join("reth"))
+    dirs::config_dir().map(|root| root.join("reth"))
 }
 
 /// Returns the path to the reth cache directory.
 ///
-/// Refer to [`dirs_next::cache_dir`] for cross-platform behavior.
+/// Refer to [`dirs::cache_dir`] for cross-platform behavior.
 pub fn cache_dir() -> Option<PathBuf> {
-    dirs_next::cache_dir().map(|root| root.join("reth"))
+    dirs::cache_dir().map(|root| root.join("reth"))
 }
 
 /// Returns the path to the reth logs directory.
 ///
-/// Refer to [`dirs_next::cache_dir`] for cross-platform behavior.
+/// Refer to [`dirs::cache_dir`] for cross-platform behavior.
 pub fn logs_dir() -> Option<PathBuf> {
     cache_dir().map(|root| root.join("logs"))
 }
@@ -65,7 +65,7 @@ impl XdgPath for DataDirPath {
 
 /// Returns the path to the reth logs directory.
 ///
-/// Refer to [`dirs_next::cache_dir`] for cross-platform behavior.
+/// Refer to [`dirs::cache_dir`] for cross-platform behavior.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct LogsDir;

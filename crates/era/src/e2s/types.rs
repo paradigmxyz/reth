@@ -203,20 +203,27 @@ pub trait IndexEntry: Sized {
             ));
         }
 
-        // Extract count from last 8 bytes
+        // Derive the offset count from the entry length, not from the untrusted `count`, so a
+        // crafted `count` can't overflow `* 8` and drive a huge `Vec::with_capacity`.
+        let offsets_bytes = entry.data.len() - 16;
+        if !offsets_bytes.is_multiple_of(8) {
+            return Err(E2sError::Ssz(format!(
+                "Index entry has incorrect length: {} is not 16 plus a multiple of 8",
+                entry.data.len()
+            )));
+        }
+        let count = offsets_bytes / 8;
+
+        // The declared count must match the stored offsets exactly.
         let count_bytes = &entry.data[entry.data.len() - 8..];
-        let count = i64::from_le_bytes(
+        let declared_count = u64::from_le_bytes(
             count_bytes
                 .try_into()
                 .map_err(|_| E2sError::Ssz("Failed to read count bytes".to_string()))?,
-        ) as usize;
-
-        // Verify entry has correct size
-        let expected_len = 8 + count * 8 + 8;
-        if entry.data.len() != expected_len {
+        );
+        if declared_count != count as u64 {
             return Err(E2sError::Ssz(format!(
-                "Index entry has incorrect length: expected {expected_len}, got {}",
-                entry.data.len()
+                "Index entry count mismatch: declared {declared_count}, stored {count} offsets"
             )));
         }
 
@@ -227,20 +234,57 @@ pub trait IndexEntry: Sized {
                 .map_err(|_| E2sError::Ssz("Failed to read starting_number bytes".to_string()))?,
         );
 
-        // Extract all offsets
-        let mut offsets = Vec::with_capacity(count);
-        for i in 0..count {
-            let start = 8 + i * 8;
-            let end = start + 8;
-            let offset_bytes = &entry.data[start..end];
-            let offset = i64::from_le_bytes(
-                offset_bytes
-                    .try_into()
-                    .map_err(|_| E2sError::Ssz(format!("Failed to read offset {i} bytes")))?,
-            );
-            offsets.push(offset);
-        }
+        let offsets = entry.data[8..8 + offsets_bytes]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| i64::from_le_bytes(*chunk))
+            .collect();
 
         Ok(Self::new(starting_number, offsets))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{era::types::group::SlotIndex, era1::types::group::BlockIndex};
+
+    fn index_data(starting_number: u64, offsets: &[i64], count: u64) -> Vec<u8> {
+        let mut data = starting_number.to_le_bytes().to_vec();
+        for offset in offsets {
+            data.extend_from_slice(&offset.to_le_bytes());
+        }
+        data.extend_from_slice(&count.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn index_entry_rejects_count_that_overflows_the_length() {
+        // `count * 8` wraps to 0 for 2^61, so the old length check accepted 16 bytes.
+        for count in [1u64 << 61, u64::MAX] {
+            let data = index_data(0, &[], count);
+            assert!(BlockIndex::from_entry(&Entry::new(BlockIndex::entry_type(), data.clone()))
+                .is_err());
+            assert!(SlotIndex::from_entry(&Entry::new(SlotIndex::entry_type(), data)).is_err());
+        }
+    }
+
+    #[test]
+    fn index_entry_rejects_count_mismatch_and_misaligned_length() {
+        let data = index_data(0, &[8, 16], 3);
+        assert!(SlotIndex::from_entry(&Entry::new(SlotIndex::entry_type(), data)).is_err());
+
+        let mut data = index_data(0, &[8], 1);
+        data.insert(8, 0);
+        assert!(SlotIndex::from_entry(&Entry::new(SlotIndex::entry_type(), data)).is_err());
+    }
+
+    #[test]
+    fn index_entry_roundtrip() {
+        let index = SlotIndex::new(8192, vec![8, -16, 24]);
+        assert_eq!(SlotIndex::from_entry(&index.to_entry()).unwrap(), index);
+        let empty = SlotIndex::new(0, vec![]);
+        assert_eq!(SlotIndex::from_entry(&empty.to_entry()).unwrap(), empty);
     }
 }

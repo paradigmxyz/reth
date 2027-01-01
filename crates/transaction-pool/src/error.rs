@@ -221,6 +221,10 @@ pub enum Eip4844PoolTransactionError {
     /// Thrown if blob transaction has an EIP-7594 style sidecar but EIP-7594 support is disabled.
     #[error("eip-7594 sidecar disallowed")]
     Eip7594SidecarDisallowed,
+    /// Thrown if a blob transaction fetched as cells keeps no cells at all, so there is nothing
+    /// to store.
+    #[error("too few eip-7594 cells")]
+    TooFewEip7594Cells,
 }
 
 /// Represents all errors that can happen when validating transactions for the pool for EIP-7702
@@ -309,8 +313,13 @@ pub enum InvalidPoolTransactionError {
     Other(Box<dyn PoolTransactionError>),
     /// The transaction is specified to use less gas than required to start the
     /// invocation.
-    #[error("intrinsic gas too low")]
-    IntrinsicGasTooLow,
+    #[error("intrinsic gas too low: have {got}, want {required}")]
+    IntrinsicGasTooLow {
+        /// The higher of the intrinsic gas and the EIP-7623 calldata floor.
+        required: u64,
+        /// Gas limit of the transaction.
+        got: u64,
+    },
     /// The transaction priority fee is below the minimum required priority fee.
     #[error("transaction priority fee below minimum required priority fee {minimum_priority_fee}")]
     PriorityFeeBelowMinimum {
@@ -390,7 +399,7 @@ impl InvalidPoolTransactionError {
                 // local setting
                 false
             }
-            Self::IntrinsicGasTooLow => true,
+            Self::IntrinsicGasTooLow { .. } => true,
             Self::Overdraft { .. } => false,
             Self::Other(err) => err.is_bad_transaction(),
             Self::Eip2681 => true,
@@ -420,7 +429,8 @@ impl InvalidPoolTransactionError {
                     }
                     Eip4844PoolTransactionError::UnexpectedEip4844SidecarAfterOsaka |
                     Eip4844PoolTransactionError::UnexpectedEip7594SidecarBeforeOsaka |
-                    Eip4844PoolTransactionError::Eip7594SidecarDisallowed => {
+                    Eip4844PoolTransactionError::Eip7594SidecarDisallowed |
+                    Eip4844PoolTransactionError::TooFewEip7594Cells => {
                         // for now we do not want to penalize peers for broadcasting different
                         // sidecars
                         false

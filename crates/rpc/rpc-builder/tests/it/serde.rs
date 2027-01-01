@@ -1,4 +1,5 @@
 //! various serde test
+#![cfg(not(all(feature = "fuzz", dst)))]
 
 use crate::utils::launch_http;
 use alloy_primitives::U256;

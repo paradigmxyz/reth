@@ -36,9 +36,9 @@ tracing.workspace = true
 
 # misc
 derive_more.workspace = true
+imbl.workspace = true
 metrics.workspace = true
 pin-project.workspace = true
-rpds.workspace = true
 serde = { workspace = true, optional = true }
 
 # test-utils
@@ -68,10 +68,9 @@ serde = [
     "reth-primitives-traits/serde",
     "reth-trie/serde",
     "evm2?/serde",
-    "rpds/serde",
+    "imbl/serde",
 ]
 test-utils = [
-    "reth-concurrency/test-utils",
     "alloy-primitives/getrandom",
     "dep:evm2",
     "alloy-signer",

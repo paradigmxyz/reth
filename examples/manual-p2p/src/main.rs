@@ -35,7 +35,7 @@ type AuthedEthStream = EthStream<P2PStream<ECIESStream<TcpStream>>, EthNetworkPr
 
 pub static MAINNET_BOOT_NODES: LazyLock<Vec<NodeRecord>> = LazyLock::new(mainnet_nodes);
 
-#[tokio::main]
+#[reth_concurrency::main]
 async fn main() -> eyre::Result<()> {
     // Setup configs related to this 'node' by creating a new random
     let our_key = rng_secret_key();
@@ -50,7 +50,7 @@ async fn main() -> eyre::Result<()> {
     let mut discv4_stream = discv4.update_stream().await?;
 
     while let Some(update) = discv4_stream.next().await {
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             if let DiscoveryUpdate::Added(peer) = update {
                 // Boot nodes hard at work, lets not disturb them
                 if MAINNET_BOOT_NODES.contains(&peer) {
@@ -116,7 +116,7 @@ async fn handshake_eth(
         .build();
 
     let status = UnifiedStatus {
-        version: p2p_stream.shared_capabilities().eth()?.version().try_into()?,
+        version: p2p_stream.shared_capabilities().eth_version()?,
         ..unified_status
     };
     let eth_unauthed = UnauthedEthStream::new(p2p_stream);

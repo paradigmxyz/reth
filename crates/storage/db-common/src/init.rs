@@ -5,7 +5,7 @@ use alloy_genesis::GenesisAccount;
 use alloy_primitives::{
     keccak256,
     map::{AddressMap, B256Map, B256Set, HashMap},
-    Address, B256, U256,
+    Address, Bytes, B256, U256,
 };
 use reth_chainspec::EthChainSpec;
 use reth_codecs::Compact;
@@ -391,17 +391,10 @@ where
 
     for (address, account) in alloc {
         let bytecode_hash = if let Some(code) = &account.code {
-            match Bytecode::new_raw_checked(code.clone()) {
-                Ok(bytecode) => {
-                    let hash = bytecode.hash_slow();
-                    contracts.insert(hash, bytecode);
-                    Some(hash)
-                }
-                Err(err) => {
-                    error!(%address, %err, "Failed to decode genesis bytecode.");
-                    return Err(DatabaseError::Other(err.to_string()).into());
-                }
-            }
+            let bytecode = genesis_bytecode(code);
+            let hash = bytecode.hash_slow();
+            contracts.insert(hash, bytecode);
+            Some(hash)
         } else {
             None
         };
@@ -1063,8 +1056,7 @@ fn write_account_to_db<TX: DbTx + DbTxMut>(
     seen_bytecodes: &mut B256Set,
 ) -> Result<(), eyre::Error> {
     let bytecode_hash = if let Some(code) = &genesis_account.code {
-        let bytecode = Bytecode::new_raw_checked(code.clone())
-            .map_err(|e| eyre::eyre!("Invalid bytecode for {address}: {e}"))?;
+        let bytecode = genesis_bytecode(code);
         let hash = bytecode.hash_slow();
         if seen_bytecodes.insert(hash) {
             tx.put::<tables::Bytecodes>(hash, bytecode)?;
@@ -1168,8 +1160,7 @@ where
     N: NodePrimitives,
 {
     let bytecode_hash = if let Some(code) = &genesis_account.code {
-        let bytecode = Bytecode::new_raw_checked(code.clone())
-            .map_err(|e| eyre::eyre!("Invalid bytecode for {address}: {e}"))?;
+        let bytecode = genesis_bytecode(code);
         let hash = bytecode.hash_slow();
         if seen_bytecodes.insert(hash) {
             tx.put::<tables::Bytecodes>(hash, bytecode)?;
@@ -1389,6 +1380,14 @@ fn provider_db_err(e: impl std::fmt::Display) -> InitStorageError {
     InitStorageError::from(StateRootError::Database(DatabaseError::Other(e.to_string())))
 }
 
+/// Creates [`Bytecode`] from genesis or state-dump account code.
+///
+/// Code is stored as given, like geth does. Code that starts with the EIP-7702 magic but is not a
+/// valid delegation designator becomes legacy code instead of an error.
+fn genesis_bytecode(code: &Bytes) -> Bytecode {
+    Bytecode(evm2::bytecode::Bytecode::from_stored(code.clone()))
+}
+
 /// Type to deserialize state root from state dump file.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct StateRoot {
@@ -1413,6 +1412,7 @@ mod tests {
         HOLESKY_GENESIS_HASH, MAINNET_GENESIS_HASH, SEPOLIA_GENESIS_HASH,
     };
     use alloy_genesis::Genesis;
+    use evm2::constants::{EIP7702_MAGIC_BYTES, EIP7702_VERSION};
     use reth_chainspec::{Chain, ChainSpec, HOLESKY, MAINNET, SEPOLIA};
     use reth_db::DatabaseEnv;
     use reth_db_api::{
@@ -1472,7 +1472,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn dump_state_uses_storage_v2_destinations() {
         let storage_key = B256::with_last_byte(3);
         let input = br#"{"address":"0x0000000000000000000000000000000000000001","balance":"0x1"}
@@ -1546,7 +1547,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn dump_state_v2_resets_presnapshot_changeset_static_files() {
         let storage_key = B256::with_last_byte(3);
         let input = br#"{"address":"0x0000000000000000000000000000000000000002","balance":"0x0","storage":{"0x0000000000000000000000000000000000000000000000000000000000000003":"0x0000000000000000000000000000000000000000000000000000000000000004"}}
@@ -1681,6 +1683,7 @@ mod tests {
                 dump_only,
                 GenesisAccount {
                     balance: U256::from(5),
+                    code: Some(invalid_designator_code()),
                     storage: Some(BTreeMap::from([(slot(5), val(0x25))])),
                     ..Default::default()
                 },
@@ -1803,6 +1806,7 @@ mod tests {
                 assert_eq!(plain_storage, expected);
             }
         }
+        assert_account_code(&factory, dump_only, &invalid_designator_code(), true);
 
         // Replaced accounts and slots keep their genesis values as change set pre-images and their
         // genesis block in history.
@@ -2305,5 +2309,73 @@ mod tests {
         let result = init_genesis_with_settings(&factory, settings);
 
         assert!(result.is_ok());
+    }
+
+    /// Code that starts with the EIP-7702 magic but is not a valid designator, as its version is
+    /// unknown.
+    fn invalid_designator_code() -> Bytes {
+        [EIP7702_MAGIC_BYTES, &[EIP7702_VERSION + 1], Address::repeat_byte(0xaa).as_slice()]
+            .concat()
+            .into()
+    }
+
+    /// A valid EIP-7702 designator.
+    fn valid_designator_code() -> Bytes {
+        [EIP7702_MAGIC_BYTES, &[EIP7702_VERSION], Address::repeat_byte(0xbb).as_slice()]
+            .concat()
+            .into()
+    }
+
+    /// Reads the code of `address` back from the database and checks its bytes and kind.
+    fn assert_account_code(
+        factory: &ProviderFactory<MockNodeTypesWithDB>,
+        address: Address,
+        code: &Bytes,
+        is_legacy: bool,
+    ) {
+        let bytecode =
+            reth_provider::StateProvider::account_code(&factory.latest().unwrap(), &address)
+                .unwrap()
+                .unwrap();
+        assert_eq!(bytecode.original_bytes(), *code);
+        assert_eq!(bytecode.is_legacy(), is_legacy);
+    }
+
+    #[test]
+    fn init_genesis_keeps_invalid_eip7702_designator_code() {
+        let invalid = Address::with_last_byte(1);
+        let valid = Address::with_last_byte(2);
+        let chain_spec = Arc::new(ChainSpec {
+            chain: Chain::from_id(1),
+            genesis: Genesis {
+                alloc: BTreeMap::from([
+                    (
+                        invalid,
+                        GenesisAccount {
+                            code: Some(invalid_designator_code()),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        valid,
+                        GenesisAccount {
+                            code: Some(valid_designator_code()),
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            },
+            hardforks: Default::default(),
+            paris_block_and_final_difficulty: None,
+            deposit_contract: None,
+            ..Default::default()
+        });
+
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+
+        assert_account_code(&factory, invalid, &invalid_designator_code(), true);
+        assert_account_code(&factory, valid, &valid_designator_code(), false);
     }
 }

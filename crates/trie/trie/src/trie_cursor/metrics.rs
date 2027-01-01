@@ -1,7 +1,6 @@
 use super::{TrieCursor, TrieCursorFactory, TrieStorageCursor};
-use crate::{BranchNodeCompact, Nibbles, TrieType};
+use crate::{BranchNodeCompact, FastInstant as Instant, Nibbles, TrieType};
 use alloy_primitives::B256;
-use reth_concurrency::sync::time::FastInstant as Instant;
 use reth_metrics::metrics::{self, Histogram};
 use reth_storage_errors::db::DatabaseError;
 use std::time::Duration;

@@ -27,7 +27,7 @@ fn default_engine_tree_setup() -> Setup<EthEngineTypes> {
 
 /// Verifies that an FCU to a canonical ancestor above finality can start a payload build on top
 /// of the ancestor whose block eventually reorgs out the current head.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_fcu_to_canonical_ancestor_around_finalized() -> Result<()> {
     reth_tracing::init_test_tracing();
 

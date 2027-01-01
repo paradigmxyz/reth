@@ -8,7 +8,7 @@ use reth_node_ethereum::EthereumNode;
 
 /// Tests that imported blocks become the head, while the safe and finalized blocks follow the
 /// finality policy of the test context.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn imported_blocks_follow_finality_policy() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

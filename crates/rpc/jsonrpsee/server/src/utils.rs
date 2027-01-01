@@ -25,7 +25,6 @@
 // DEALINGS IN THE SOFTWARE.
 
 use std::{
-    borrow::Cow,
     future::Future,
     io,
     pin::{pin, Pin},
@@ -39,14 +38,12 @@ use crate::{ConnectionPermit, HttpBody};
 use futures_util::{future, ready};
 use hyper::body::{Bytes, Frame};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use jsonrpsee_core::{middleware::Notification, BoxError, JsonRawValue};
-use jsonrpsee_types::TwoPointZero;
+use jsonrpsee_core::BoxError;
 use pin_project::pin_project;
-use serde::{Deserialize, Deserializer};
+use reth_concurrency::_async::time::Sleep;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::Notify,
-    time::Sleep,
 };
 
 /// Largest data frame [`PermitBody`] yields.
@@ -54,6 +51,10 @@ const BODY_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Default for how long a connection may take to send its first request.
 pub(crate) const DEFAULT_FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default timeout for reading a request body after its head has arrived, matching the
+/// compressed-body read timeout.
+pub(crate) const DEFAULT_REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long an accept loop pauses after `accept` fails for a reason that outlasts the attempt.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
@@ -64,6 +65,11 @@ pub(crate) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default interval at which WebSocket connections are pinged, matching geth.
 pub(crate) const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a connection or WebSocket session may take to finish its in-flight requests once the
+/// server is stopped, before it is dropped. hyper's graceful shutdown waits forever on a peer that
+/// holds a partial request.
+pub(crate) const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
 
 /// Notifies `request_received` whenever hyper passes a request to the service.
 #[derive(Debug, Clone)]
@@ -98,7 +104,9 @@ pub(crate) async fn no_request_within(
     timeout: Option<Duration>,
 ) -> BoxError {
     if let Some(timeout) = timeout &&
-        tokio::time::timeout(timeout, request_received.notified()).await.is_err()
+        reth_concurrency::_async::time::timeout(timeout, request_received.notified())
+            .await
+            .is_err()
     {
         return io::Error::new(io::ErrorKind::TimedOut, "no request received in time").into();
     }
@@ -107,7 +115,8 @@ pub(crate) async fn no_request_within(
 }
 
 /// Serve a service over a TCP connection with graceful shutdown.
-/// This means that pending requests will be completed before the server is stopped.
+/// This means that pending requests are given 10 seconds to complete before the connection is
+/// closed.
 ///
 /// Connections which don't send a request within 30 seconds are closed.
 pub async fn serve_with_graceful_shutdown<S, B, I>(
@@ -141,39 +150,19 @@ where
 
     tokio::pin!(stopped, conn);
 
-    tokio::select! {
+    reth_concurrency::_async::select! {
         // Return if the connection was completed.
         res = &mut conn => res,
         // If the server is stopped, we should gracefully shutdown
         // the connection and poll it until it finishes.
         _ = &mut stopped => {
             conn.as_mut().graceful_shutdown();
-            conn.await
+            reth_concurrency::_async::time::timeout(SHUTDOWN_GRACE_PERIOD, conn)
+                .await
+                .unwrap_or_else(|e| Err(e.into()))
         }
         err = no_request_within(&request_received, Some(DEFAULT_FIRST_REQUEST_TIMEOUT)) => Err(err),
     }
-}
-
-/// Deserializes a JSON-RPC notification, rejecting objects that contain an `id` member.
-pub(crate) fn deserialize_notification(data: &[u8]) -> Result<Notification<'_>, serde_json::Error> {
-    let notif = serde_json::from_slice::<NotificationWithoutId<'_>>(data)?;
-    Ok(Notification::new(notif.method, notif.params.map(Cow::Borrowed)))
-}
-
-#[derive(Deserialize)]
-struct NotificationWithoutId<'a> {
-    #[serde(rename = "jsonrpc")]
-    _jsonrpc: TwoPointZero,
-    #[serde(borrow)]
-    method: Cow<'a, str>,
-    #[serde(borrow)]
-    params: Option<&'a JsonRawValue>,
-    #[serde(default, rename = "id", deserialize_with = "reject_notification_id")]
-    _id: (),
-}
-
-fn reject_notification_id<'de, D: Deserializer<'de>>(_: D) -> Result<(), D::Error> {
-    Err(serde::de::Error::custom("notification must not contain an id"))
 }
 
 /// Pauses an accept loop after `accept` failed with `err`.
@@ -197,7 +186,9 @@ where
         return Some(stopped);
     }
 
-    match future::select(pin!(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)), stopped).await {
+    match future::select(pin!(reth_concurrency::_async::time::sleep(ACCEPT_ERROR_BACKOFF)), stopped)
+        .await
+    {
         future::Either::Left((_, stopped)) => Some(stopped),
         future::Either::Right(_) => None,
     }
@@ -343,37 +334,18 @@ fn poll_write_timeout(
         return poll;
     }
 
-    let stalled = stalled.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+    let stalled =
+        stalled.get_or_insert_with(|| Box::pin(reth_concurrency::_async::time::sleep(timeout)));
     match stalled.as_mut().poll(cx) {
         Poll::Ready(()) => Poll::Ready(Err(io::ErrorKind::TimedOut.into())),
         Poll::Pending => Poll::Pending,
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use tokio::time::Instant;
-
-    #[test]
-    fn notification_id_classification_notification_metadata() {
-        for (raw, expected) in [
-            (
-                r#"{"jsonrpc":"2.0","method":"example","params":[1],"extra":{"id":true}}"#,
-                Some("[1]"),
-            ),
-            (r#"{"jsonrpc":"2.0","method":"example"}"#, None),
-        ] {
-            let notification = deserialize_notification(raw.as_bytes()).unwrap();
-            assert_eq!(notification.method_name(), "example");
-            assert_eq!(notification.params().as_ref().map(|p| p.get()), expected);
-            assert!(!matches!(notification.params(), Some(Cow::Owned(_))));
-        }
-        for id in ["true", "false", "{}", "[]", "null", "0", "\"valid\""] {
-            let raw = format!(r#"{{"jsonrpc":"2.0","method":"example","id":{id}}}"#);
-            assert!(deserialize_notification(raw.as_bytes()).is_err());
-        }
-    }
 
     #[tokio::test(start_paused = true)]
     async fn accept_error_backoff_skips_connection_errors() {

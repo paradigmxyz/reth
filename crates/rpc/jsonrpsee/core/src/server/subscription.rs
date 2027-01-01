@@ -39,7 +39,7 @@ use jsonrpsee_types::{
     response::SubscriptionPayloadError, ErrorCode, ErrorObjectOwned, Id, SubscriptionId,
     SubscriptionPayload, SubscriptionResponse,
 };
-use parking_lot::Mutex;
+use reth_concurrency::sync::parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -245,6 +245,33 @@ pub struct PendingSubscriptionSink {
 }
 
 impl PendingSubscriptionSink {
+    /// Creates the pending subscription for the subscribe call `id`, and the future that resolves
+    /// to the call's response.
+    pub(crate) fn new(
+        id: Id<'static>,
+        method: &'static str,
+        subscribers: Subscribers,
+        inner: MethodSink,
+        conn: SubscriptionState<'_>,
+    ) -> (Self, impl Future<Output = MethodResponse> + use<>) {
+        let (subscribe, rx) = oneshot::channel();
+        let uniq_sub =
+            SubscriptionKey { conn_id: conn.conn_id, sub_id: conn.id_provider.next_id() };
+        let sink = Self {
+            inner,
+            method,
+            subscribers,
+            uniq_sub,
+            id: id.clone(),
+            subscribe,
+            permit: conn.subscription_permit,
+        };
+        let response = async move {
+            rx.await.unwrap_or_else(|_| MethodResponse::error(id, ErrorCode::InternalError))
+        };
+        (sink, response)
+    }
+
     /// Reject the subscription by responding to the subscription method call with
     /// the error message from [`jsonrpsee_types::error::ErrorObject`].
     ///
@@ -448,7 +475,7 @@ impl SubscriptionSink {
     /// Completes when the subscription has been closed.
     pub async fn closed(&self) {
         // Both are cancel-safe thus ok to use select here.
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = self.inner.closed() => (),
             _ = self.unsubscribe.unsubscribed() => (),
         }
@@ -484,8 +511,8 @@ impl Drop for SubscriptionSink {
     }
 }
 
-/// This wraps [`tokio::sync::Semaphore`] and is used to limit the number of subscriptions per
-/// connection.
+/// This wraps [`tokio::sync::Semaphore`] and is used to limit the number of
+/// subscriptions per connection.
 #[derive(Debug, Clone)]
 pub struct BoundedSubscriptions {
     guard: Arc<Semaphore>,
@@ -571,7 +598,7 @@ pub(crate) fn sub_err_to_json(
     .expect("Serialize infallible; qed")
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use crate::server::{MethodCallback, Methods, RpcModule};
@@ -794,6 +821,20 @@ mod tests {
         let sink = pending.accept().await.unwrap();
         assert_eq!(harness.unsubscribe(4, conn_id), r#"{"jsonrpc":"2.0","id":4,"result":true}"#);
         assert!(sink.is_closed());
+    }
+
+    #[tokio::test]
+    async fn dropping_pending_sink_answers_with_internal_error() {
+        let mut harness = Harness::new();
+        let (tx, _rx) = mpsc::channel(1);
+
+        let (pending, response) = harness.subscribe(1, ConnectionId(0), &tx);
+        drop(pending);
+
+        assert_eq!(
+            response.await.into_json(),
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error"}}"#
+        );
     }
 
     #[tokio::test]

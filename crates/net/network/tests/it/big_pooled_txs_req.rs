@@ -11,7 +11,7 @@ use reth_transaction_pool::{
 
 // peer0: `GetPooledTransactions` requester
 // peer1: `GetPooledTransactions` responder
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_large_tx_req() {
     reth_tracing::init_test_tracing();
 
@@ -53,6 +53,10 @@ async fn test_large_tx_req() {
         })
         .await
         .unwrap();
+
+    assert!(!txs.is_empty());
+    // Only the debug output shows that the session computed the hashes.
+    assert!(!format!("{txs:?}").contains("<uninit>"));
 
     // check all txs have been received
     for tx in txs {

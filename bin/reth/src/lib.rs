@@ -209,8 +209,6 @@ pub mod rpc {
 pub use reth_cli_runner::{CliContext, CliRunner};
 
 // for rendering diagrams
-use aquamarine as _;
-
 // used in main
 use clap as _;
 use reth_cli_util as _;

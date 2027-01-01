@@ -607,6 +607,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> DownloadCo
             downloads,
             target_dir,
             static_files_dir.as_deref(),
+            self.resumable,
             self.download_concurrency.max(1),
             cancel_token,
             self.retry_backoff,
@@ -1650,17 +1651,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_manifest_source_requires_explicit_source_for_non_mainnet_defaults() {
+    #[reth_concurrency::test]
+    async fn resolve_manifest_source_requires_explicit_source_for_non_mainnet_defaults() {
         let args = CommandParser::<DownloadCommand<EthereumChainSpecParser>>::parse_from([
             "reth", "--chain", "holesky",
         ])
         .args;
 
-        let err = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(args.resolve_manifest_source(HOLESKY.chain.id()))
-            .unwrap_err();
+        let err = args.resolve_manifest_source(HOLESKY.chain.id()).await.unwrap_err();
 
         let message = err.to_string();
         assert!(message.contains("only auto-discovered for Ethereum mainnet"));
@@ -1668,8 +1666,8 @@ mod tests {
         assert!(message.contains("-u <SNAPSHOT-URL>"));
     }
 
-    #[test]
-    fn resolve_manifest_source_allows_manifest_path_for_non_mainnet_defaults() {
+    #[reth_concurrency::test]
+    async fn resolve_manifest_source_allows_manifest_path_for_non_mainnet_defaults() {
         let args = CommandParser::<DownloadCommand<EthereumChainSpecParser>>::parse_from([
             "reth",
             "--chain",
@@ -1679,10 +1677,7 @@ mod tests {
         ])
         .args;
 
-        let source = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(args.resolve_manifest_source(HOLESKY.chain.id()))
-            .unwrap();
+        let source = args.resolve_manifest_source(HOLESKY.chain.id()).await.unwrap();
 
         assert_eq!(source, "./manifest.json");
     }
@@ -1815,7 +1810,7 @@ mod tests {
         assert_eq!(download_command_for_binary("tempo"), "tempo download");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restore_rejects_incompatible_layout_at_finalization() -> Result<()> {
         let source = tempdir()?;
         snapshot_db(&source)?.update(|tx| {
@@ -1826,7 +1821,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_download_explicit_source_and_datadir_allow_other_chains() {
         let dir = tempfile::tempdir().unwrap();
         let manifest_path = dir.path().join("manifest.json");
@@ -1861,7 +1856,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_download_chain_derived_datadir_rejects_other_chains() {
         let dir = tempfile::tempdir().unwrap();
         let manifest_path = dir.path().join("manifest.json");
@@ -1970,7 +1965,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restore_bundled_v1_history() -> Result<()> {
         for (setting, flag, mode) in [
             ("receipts_in_static_files", "--with-state-history", None),
@@ -2015,7 +2010,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn future_history_keeps_v1_checkpoint_progress() -> Result<()> {
         let source = tempdir()?;
         let interrupted = PruneCheckpoint {
@@ -2034,7 +2029,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restore_v2_history_uses_selected_range_and_retention() -> Result<()> {
         let source = tempdir()?;
         snapshot_db(&source)?.update(|tx| {
@@ -2070,7 +2065,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restore_v2_without_history_or_indices() -> Result<()> {
         let source = tempdir()?;
         let indexed = StageCheckpoint::new(SNAPSHOT_TIP);
@@ -2160,7 +2155,7 @@ mod tests {
         Ok(source)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn retry_repairs_repackaged_transaction_history() -> Result<()> {
         let source = source_with_transactions()?;
         let old_tip = PruneCheckpoint {
@@ -2208,7 +2203,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restored_bodies_survive_pruning_and_reopen() -> Result<()> {
         let source = source_with_transactions()?;
         let target = tempdir()?;
@@ -2256,7 +2251,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restore_transaction_bodies_and_retention() -> Result<()> {
         for (bodies, boundary) in [(Some(3..=3), 2), (None, 3)] {
             let source = snapshot_source(bodies)?;
@@ -2274,7 +2269,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restore_uses_explicit_config_for_bodies() -> Result<()> {
         let source = snapshot_source(None)?;
         let target = tempdir()?;
@@ -2324,7 +2319,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restore_rejects_a_requested_range_past_the_transaction_files() -> Result<()> {
         let source = snapshot_source(Some(0..=19))?;
         let target = tempdir()?;
@@ -2338,7 +2333,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn retry_advances_an_empty_transaction_anchor() -> Result<()> {
         let source = snapshot_source(None)?;
         let target = tempdir()?;
@@ -2378,7 +2373,7 @@ mod tests {
         check_anchor(26)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restore_rejects_incomplete_transaction_jar() -> Result<()> {
         for extension in ["", CONFIG_FILE_EXTENSION, OFFSETS_FILE_EXTENSION] {
             let source = snapshot_source(Some(0..=24))?;
@@ -2398,7 +2393,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn minimal_restore_with_existing_archive_config() -> Result<()> {
         let source = tempdir()?;
         snapshot_db(&source)?.update(|tx| set_layout(tx, StorageSettings::v2()))?;
@@ -2407,8 +2402,11 @@ mod tests {
         let archive_config = "[prune.segments]\n";
         fs::write(&config_path, archive_config)?;
 
-        restore_snapshot(&source, &target, SNAPSHOT_TIP, &["--minimal"]).await?;
+        restore_snapshot(&source, &target, SNAPSHOT_TIP, &["--minimal", "--resumable=false"])
+            .await?;
 
+        // `--resumable=false` streams the archives, so it does not create the download cache.
+        assert!(!target.path().join(".download-cache").exists());
         assert_eq!(fs::read_to_string(config_path)?, archive_config);
         let db = snapshot_db(&target)?;
         let tx = db.tx()?;
@@ -2431,5 +2429,23 @@ mod tests {
     pub(super) fn set_layout(tx: &impl DbTxMut, settings: impl serde::Serialize) {
         let bytes = serde_json::to_vec(&settings).unwrap();
         tx.put::<tables::Metadata>(keys::STORAGE_SETTINGS.to_owned(), bytes).unwrap();
+    }
+
+    #[reth_concurrency::test]
+    async fn restore_ranges_from_repackaged_transactions() -> Result<()> {
+        let source = source_with_transactions()?;
+        let retained = tempdir()?;
+        restore_snapshot(&source, &retained, 24, &["--with-txs-since=13", "--db.growth-step=4MB"])
+            .await?;
+        for flag in ["--with-txs-since=21", "--with-txs-distance=1"] {
+            let target = tempdir()?;
+            restore_snapshot(&retained, &target, 24, &[flag]).await?;
+            let files = target.path().join("static_files");
+            assert!(!files.join("static_file_transactions_10_19").exists(), "{flag}");
+            assert!(files.join("static_file_transactions_20_29").exists(), "{flag}");
+            let checkpoint = bodies_checkpoint(&target)?.unwrap();
+            assert_eq!((checkpoint.block_number, checkpoint.tx_number), (Some(19), Some(19)));
+        }
+        Ok(())
     }
 }

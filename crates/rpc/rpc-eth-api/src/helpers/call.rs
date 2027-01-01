@@ -42,7 +42,11 @@ use reth_rpc_eth_types::{
 use reth_storage_api::{BlockIdReader, ProviderTx, StateProvider};
 use reth_tasks::cancel::is_cancelled;
 use std::fmt;
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, trace};
+
+// Most calls settle in two runs. The cap bounds calls that keep reaching new accounts or slots.
+const MAX_ACCESS_LIST_RUNS: usize = 4;
 
 /// Result type for `eth_simulateV1` RPC method.
 pub type SimulatedBlocksResult<N, E> = Result<Vec<SimulatedBlock<RpcBlock<N>>>, E>;
@@ -51,6 +55,11 @@ pub type SimulatedBlocksResult<N, E> = Result<Vec<SimulatedBlock<RpcBlock<N>>>, 
 /// the `eth_` namespace.
 pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     /// Estimate gas needed for execution of the `request` at the [`BlockId`].
+    ///
+    /// Waits for a blocking IO permit, which the blocking task holds until the estimate is done,
+    /// even if the returned future is dropped. `eth_estimateGas`, `eth_fillTransaction` and
+    /// `eth_sendTransaction` take no permit of their own, so overrides must do the same to stay
+    /// under `--rpc.max-blocking-io-requests`.
     fn estimate_gas_at(
         &self,
         request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
@@ -63,11 +72,30 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     /// `eth_simulateV1` executes an arbitrary number of transactions on top of the requested state.
     /// The transactions are packed into individual blocks. Overrides can be provided.
     ///
+    /// Holds a tracing permit until the simulation ends, so a caller that already holds one must
+    /// use [`simulate_v1_with_permit`](Self::simulate_v1_with_permit) instead.
+    ///
     /// See also: <https://github.com/ethereum/go-ethereum/pull/27720>
     fn simulate_v1(
         &self,
         payload: SimulatePayload<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>>,
         block: Option<BlockId>,
+    ) -> impl Future<Output = SimulatedBlocksResult<Self::NetworkTypes, Self::Error>> + Send {
+        async move {
+            let permit =
+                self.acquire_owned_tracing().await.map_err(|_| EthApiError::InternalEthError)?;
+            self.simulate_v1_with_permit(payload, block, permit).await
+        }
+    }
+
+    /// Like [`simulate_v1`](Self::simulate_v1), with a tracing permit the caller already holds.
+    ///
+    /// The permit moves into the blocking task and is released when the simulation finishes.
+    fn simulate_v1_with_permit(
+        &self,
+        payload: SimulatePayload<RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>>,
+        block: Option<BlockId>,
+        tracing_permit: OwnedSemaphorePermit,
     ) -> impl Future<Output = SimulatedBlocksResult<Self::NetworkTypes, Self::Error>> + Send {
         async move {
             if payload.block_state_calls.len() > self.max_simulate_blocks() as usize {
@@ -87,6 +115,8 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 return Err(EthApiError::InvalidParams(String::from("calls are empty.")).into())
             }
 
+            // Both permits move into the blocking task, so a dropped request does not release
+            // them while the simulation still runs.
             let permit = self
                 .acquire_owned_blocking_io()
                 .await
@@ -104,6 +134,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
             self.spawn_with_state_at_block(state_at, move |this, db| {
                 let _permit = permit;
+                let _tracing_permit = tracing_permit;
                 let state_provider = db.db.into_inner().into_inner().0;
                 let mut db = CacheDB::new(evm2::evm::Db::new(StateProviderDatabase::new(
                     (&state_provider).into_evm_state_provider(),
@@ -148,9 +179,11 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     // Always disable EIP-3607
                     evm_env.version_mut().features.remove(evm2::EvmFeatures::EIP3607);
 
-                    // EIP-7825's transaction gas cap is only active with Amsterdam's
-                    // regular/state-gas accounting, and only in validation mode. Without
-                    // validation the whole gas limit is execution gas.
+                    evm_env.version_mut().memory_limit = this.evm_memory_limit();
+
+                    // EIP-7825 caps the transaction gas limit from Osaka. Before Amsterdam, it is
+                    // lifted so the default gas limit, the remaining block gas, is valid. From
+                    // Amsterdam, EIP-8037 limits it to execution gas, and validation keeps it.
                     if !validation || !evm_env.version().feature(evm2::EvmFeatures::EIP8037) {
                         evm_env.version_mut().tx_gas_limit_cap = u64::MAX;
                     }
@@ -163,6 +196,9 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                         evm_env.version_mut().features.remove(evm2::EvmFeatures::NONCE_CHECK);
                         evm_env.version_mut().features.remove(evm2::EvmFeatures::BASE_FEE_CHECK);
                         evm_env.block_env_mut().basefee = U256::ZERO;
+                        // The spec zeroes the blob base fee without validation, so a default
+                        // `maxFeePerBlobGas` of 0 passes the cap check and no blob fee is charged.
+                        evm_env.block_env_mut().blob_basefee = U256::ZERO;
                     }
 
                     // Set prevrandao to zero for simulated blocks by default,
@@ -379,7 +415,12 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     }
 
                     let mut bundle_results = Vec::with_capacity(transactions.len());
-                    let block_overrides = block_override.map(Box::new);
+                    // The block overrides hold for every transaction in the bundle, so apply them
+                    // once rather than before each call.
+                    let mut bundle_evm_env = evm_env.clone();
+                    if let Some(block_override) = block_override {
+                        apply_block_overrides(block_override, &mut db, &mut bundle_evm_env);
+                    }
 
                     // transact all transactions in the bundle
                     for (tx_index, tx) in transactions.into_iter().enumerate() {
@@ -389,11 +430,10 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
                         // Apply overrides, state overrides are only applied for the first tx in the
                         // request
-                        let overrides =
-                            EvmOverrides::new(state_override.take(), block_overrides.clone());
+                        let overrides = EvmOverrides::state(state_override.take());
 
                         let (current_evm_env, mut prepared_tx) = this
-                            .prepare_call_env(evm_env.clone(), tx, &mut db, overrides)
+                            .prepare_call_env(bundle_evm_env.clone(), tx, &mut db, overrides)
                             .map_err(|err| {
                                 Self::Error::from_eth_err(EthApiError::call_many_error(
                                     bundle_index,
@@ -468,7 +508,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     /// Creates [`AccessListResult`] for the [`RpcTxReq`] at the given
     /// [`BlockId`].
     ///
-    /// Waits for a blocking IO permit, which the blocking task holds until both executions are
+    /// Waits for a blocking IO permit, which the blocking task holds until all executions are
     /// done, even if the returned future is dropped.
     fn create_access_list_with(
         &self,
@@ -507,33 +547,59 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
                 let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
 
-                // EIP-7702 authorities are warmed during authorization processing, so listing them
-                // would only add access list cost.
-                let inspector = AccessListInspector::new(initial)
-                    .with_excluded_from_tx(tx_env.inner(), chain_id);
-                let (inspector, result) = evm
-                    .transact_with_inspector(&tx_env, inspector)
-                    .map_err(Self::Error::from_evm_err)?;
-                let access_list = inspector.into_access_list();
-                let gas_used = result.result.tx_gas_used();
-                if let Err(err) =
-                    Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result.result)
-                {
-                    return Ok(AccessListResult {
-                        access_list,
-                        gas_used: U256::from(gas_used),
-                        error: Some(err.to_string()),
-                    });
-                }
+                // Rerun with the touched entries until a run touches nothing new, since a warmer
+                // run can reach further.
+                let mut access_list = initial.clone().normalized();
+                let mut run = 1;
+                let mut succeeded = None;
+                let (access_list, result) = loop {
+                    tx_env.inner_mut().set_access_list(access_list.clone());
+                    // Starts from the requested list, so entries only an earlier run touched are
+                    // dropped. EIP-7702 authorities are warmed during authorization processing, so
+                    // listing them would only add access list cost.
+                    let inspector = AccessListInspector::new(initial.clone())
+                        .with_excluded_from_tx(tx_env.inner(), chain_id);
+                    let outcome = evm.transact_with_inspector(&tx_env, inspector);
+                    // A failed rerun must not replace a successful one.
+                    if !outcome.as_ref().is_ok_and(|(_, result)| result.result.status) &&
+                        let Some(succeeded) = succeeded
+                    {
+                        break succeeded
+                    }
+                    let (inspector, result) = outcome.map_err(Self::Error::from_evm_err)?;
+                    let touched = inspector.into_access_list();
 
-                if is_cancelled() {
-                    return Err(EthApiError::InternalEthError.into())
-                }
+                    // A rerun can skip a listed slot, so it only has to touch nothing new. The
+                    // first run must match, as it drops requested entries that are always warm.
+                    let settled = if run == 1 {
+                        touched == access_list
+                    } else {
+                        // Both lists are sorted, so one pass over each is enough.
+                        let mut listed = access_list.iter();
+                        touched.iter().all(|item| {
+                            listed.find(|listed| listed.address == item.address).is_some_and(
+                                |listed| {
+                                    let mut slots = listed.storage_keys.iter();
+                                    item.storage_keys.iter().all(|slot| slots.any(|s| s == slot))
+                                },
+                            )
+                        })
+                    };
+                    if settled || run == MAX_ACCESS_LIST_RUNS {
+                        break (access_list, result.result)
+                    }
+                    if is_cancelled() {
+                        return Err(EthApiError::InternalEthError.into())
+                    }
 
-                tx_env.inner_mut().set_access_list(access_list.clone());
+                    // A requested list counts too, so sending a returned list back keeps working.
+                    succeeded = ((run > 1 || !initial.is_empty()) && result.result.status)
+                        .then_some((access_list, result.result));
+                    access_list = touched;
+                    run += 1;
+                };
 
-                // Transact again to get the exact gas used with the returned access list.
-                let result = evm.transact_result(&tx_env).map_err(Self::Error::from_evm_err)?;
+                // Gas and error come from the run with the returned list.
                 let gas_used = result.tx_gas_used();
                 let error = Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result)
                     .err()
@@ -885,6 +951,9 @@ pub trait Call:
     /// the block's receipts and state. The executor does not apply the block's pre-execution
     /// changes: callers apply them to `db` first or position `db` with the block's BAL, see
     /// [`attach_bal_before_tx`].
+    ///
+    /// The block may hold no senders, as for a caller-supplied block in `debug_traceBlock`, so
+    /// overrides should read `block.sealed_block()`.
     fn block_executor<'a>(
         &'a self,
         block: &'a RecoveredBlock<BlockTy<Self::Primitives>>,

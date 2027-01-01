@@ -18,6 +18,7 @@ reth-engine-primitives.workspace = true
 reth-network-peers.workspace = true
 reth-trie-common = { workspace = true, features = ["serde"] }
 reth-chain-state.workspace = true
+reth-rpc-server-types.workspace = true
 
 # ethereum
 alloy-eips.workspace = true
@@ -31,7 +32,6 @@ alloy-rpc-types-anvil.workspace = true
 alloy-rpc-types-mev.workspace = true
 alloy-rpc-types-txpool.workspace = true
 alloy-rpc-types-admin.workspace = true
-alloy-serde.workspace = true
 alloy-rpc-types-beacon.workspace = true
 alloy-rpc-types-engine.workspace = true
 alloy-genesis.workspace = true

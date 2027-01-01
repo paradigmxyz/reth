@@ -42,7 +42,7 @@ mod utils;
 
 pub mod middleware;
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests;
 
 pub use future::{

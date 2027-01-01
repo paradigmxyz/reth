@@ -26,12 +26,11 @@
 #[cfg(feature = "metrics")]
 pub mod metrics;
 
-use crate::error::StateRootTaskError;
+use crate::{error::StateRootTaskError, FastInstant as Instant};
 use alloy_primitives::B256;
 use reth_concurrency::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     channel::{unbounded, Receiver, Sender},
-    time::FastInstant as Instant,
 };
 use reth_provider::{DatabaseProviderROFactory, ProviderError, ProviderResult, StateProofProvider};
 use reth_tasks::{Runtime, WorkerPool};

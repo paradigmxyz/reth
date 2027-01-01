@@ -30,7 +30,7 @@ type RequestsTestnet = TestnetHandle<Arc<MockEthProvider>, TestPool>;
 
 #[test_case(None; "default")]
 #[test_case(Some(EthVersion::Eth69); "eth69")]
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_get_body(version: Option<EthVersion>) {
     let (provider, net) = spawn_testnet(MockEthProvider::default(), version).await;
     let fetch0 = net.peers()[0].network().fetch_client().await.unwrap();
@@ -54,7 +54,7 @@ async fn test_get_body(version: Option<EthVersion>) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_get_body_range() {
     let (provider, net) = spawn_testnet(MockEthProvider::default(), None).await;
     let fetch0 = net.peers()[0].network().fetch_client().await.unwrap();
@@ -91,7 +91,7 @@ async fn test_get_body_range() {
 
 #[test_case(None; "default")]
 #[test_case(Some(EthVersion::Eth69); "eth69")]
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_get_header(version: Option<EthVersion>) {
     let (provider, net) = spawn_testnet(MockEthProvider::default(), version).await;
     let fetch0 = net.peers()[0].network().fetch_client().await.unwrap();
@@ -118,7 +118,7 @@ async fn test_get_header(version: Option<EthVersion>) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_get_header_range() {
     let (provider, net) = spawn_testnet(MockEthProvider::default(), None).await;
     let fetch0 = net.peers()[0].network().fetch_client().await.unwrap();
@@ -142,7 +142,7 @@ async fn test_get_header_range() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_get_header_range_falling() {
     let (provider, net) = spawn_testnet(MockEthProvider::default(), None).await;
     let fetch0 = net.peers()[0].network().fetch_client().await.unwrap();
@@ -169,7 +169,7 @@ async fn test_get_header_range_falling() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth68_get_receipts() {
     let (provider, net) = spawn_testnet(MockEthProvider::default(), Some(EthVersion::Eth68)).await;
     let [peer0, peer1] = net.peers_array();
@@ -189,7 +189,7 @@ async fn test_eth68_get_receipts() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth69_get_receipts() {
     let (provider, net) = spawn_testnet(MockEthProvider::default(), Some(EthVersion::Eth69)).await;
     let [peer0, peer1] = net.peers_array();
@@ -211,7 +211,7 @@ async fn test_eth69_get_receipts() {
 
 // Ensures the fetch client picks the eth/70 receipts request for a peer that only advertises
 // eth/71.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth71_fetch_client_get_receipts() {
     let (provider, net) = spawn_testnet(MockEthProvider::default(), Some(EthVersion::Eth71)).await;
     let hash = add_receipts(&provider, 1);
@@ -226,7 +226,7 @@ async fn test_eth71_fetch_client_get_receipts() {
     assert_eq!(response.receipts[0][1].cumulative_gas_used, 42000);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth71_get_block_access_lists() {
     let (provider, net) =
         spawn_testnet(bal_provider(InMemoryBalStore::default()), Some(EthVersion::Eth71)).await;
@@ -245,7 +245,7 @@ async fn test_eth71_get_block_access_lists() {
 }
 
 // Ensures BAL responses stop at the soft response limit while keeping the item that crosses it.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth71_get_block_access_lists_respects_response_soft_limit() {
     let (provider, net) =
         spawn_testnet(bal_provider(InMemoryBalStore::default()), Some(EthVersion::Eth71)).await;
@@ -268,7 +268,7 @@ async fn test_eth71_get_block_access_lists_respects_response_soft_limit() {
 }
 
 // Ensures a single BAL larger than the soft limit is still returned.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth71_get_block_access_lists_returns_single_oversized_bal() {
     let (provider, net) =
         spawn_testnet(bal_provider(InMemoryBalStore::default()), Some(EthVersion::Eth71)).await;
@@ -287,7 +287,7 @@ async fn test_eth71_get_block_access_lists_returns_single_oversized_bal() {
 }
 
 // Ensures an empty BAL request roundtrips to an empty response.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth71_get_block_access_lists_empty_request() {
     let (_, net) =
         spawn_testnet(bal_provider(InMemoryBalStore::default()), Some(EthVersion::Eth71)).await;
@@ -298,7 +298,7 @@ async fn test_eth71_get_block_access_lists_empty_request() {
 }
 
 // Ensures BAL responses are capped at MAX_BLOCK_ACCESS_LISTS_SERVE entries.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth71_get_block_access_lists_caps_count() {
     let (provider, net) =
         spawn_testnet(bal_provider(InMemoryBalStore::default()), Some(EthVersion::Eth71)).await;
@@ -318,7 +318,7 @@ async fn test_eth71_get_block_access_lists_caps_count() {
 }
 
 // Ensures the fetch client can request BALs through an eth/71 peer.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth71_fetch_client_get_block_access_lists() {
     let (provider, net) =
         spawn_testnet(bal_provider(InMemoryBalStore::default()), Some(EthVersion::Eth71)).await;
@@ -337,7 +337,7 @@ async fn test_eth71_fetch_client_get_block_access_lists() {
 
 // Ensures store errors produce a valid empty BAL response instead of synthesizing unavailable
 // entries.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth71_get_block_access_lists_returns_empty_on_store_error() {
     let (_, net) =
         spawn_testnet(bal_provider(FailingLookupBalStore), Some(EthVersion::Eth71)).await;
@@ -348,7 +348,7 @@ async fn test_eth71_get_block_access_lists_returns_empty_on_store_error() {
 }
 
 // Ensures default fetch client BAL requests are rejected when no eth/71 peer is available.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth70_fetch_client_rejects_default_block_access_lists_request() {
     let (_, net) = spawn_testnet(MockEthProvider::default(), Some(EthVersion::Eth70)).await;
 
@@ -360,7 +360,7 @@ async fn test_eth70_fetch_client_rejects_default_block_access_lists_request() {
 
 // Ensures a receipts request is rejected locally when its variant doesn't match the negotiated eth
 // version.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth70_rejects_eth69_get_receipts_request() {
     let (_, net) = spawn_testnet(MockEthProvider::default(), Some(EthVersion::Eth70)).await;
     let [peer0, peer1] = net.peers_array();

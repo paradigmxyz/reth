@@ -1,5 +1,6 @@
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
+use alloy_primitives::map::HashMap;
 use itertools::Itertools;
 use metrics::{Counter, Histogram};
 use reth_db::Tables;
