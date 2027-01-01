@@ -40,7 +40,7 @@ impl BranchChildIdx {
 
     /// Counts the number of occupied child slots below `nibble` in the dense children array.
     const fn count_below(state_mask: TrieMask, nibble: u8) -> u8 {
-        (state_mask.get() & ((1u16 << nibble) - 1)).count_ones() as u8
+        (state_mask.get() & ((1u16 << nibble as u32) - 1)).count_ones() as u8
     }
 
     /// Computes the dense index for `nibble` without checking whether the bit is set.

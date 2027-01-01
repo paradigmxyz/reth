@@ -112,15 +112,11 @@ impl ArenaSparseNodeBranch {
         self.children[1 - child_idx.get()]
     }
 
-    /// Iterates over `(nibble, child)` pairs in nibble order.
-    pub(super) fn child_iter(&self) -> impl Iterator<Item = (u8, BranchChild)> + '_ {
-        BranchChildIter::new(self.state_mask).map(|(idx, nibble)| (nibble, self.children[idx]))
-    }
-
     /// Returns a [`BranchNodeCompact`] from this branch's masks and children hashes.
     pub(super) fn branch_node_compact(&self, arena: &NodeArena) -> BranchNodeCompact {
         let mut hashes = Vec::with_capacity(self.branch_masks.hash_mask.count_bits() as usize);
-        for (nibble, child) in self.child_iter() {
+        for (dense_idx, nibble) in BranchChildIter::new(self.state_mask) {
+            let child = self.children[dense_idx];
             if self.branch_masks.hash_mask.is_bit_set(nibble) {
                 let hash = match child.revealed_index() {
                     Some(child_idx) => arena[child_idx].cached_hash(),
@@ -206,7 +202,12 @@ impl ArenaSparseNode {
         }
     }
 
-    /// Returns `true` if this node's RLP encoding is cached.
+    /// Returns `true` if this node is dirty.
+    pub(super) fn is_dirty(&self) -> bool {
+        matches!(self.state_ref(), Some(ArenaSparseNodeState::Dirty))
+    }
+
+    /// Returns `true` if this node has a cached RLP encoding.
     pub(super) fn is_cached(&self) -> bool {
         self.state_ref().is_some_and(|s| matches!(s, ArenaSparseNodeState::Cached { .. }))
     }
@@ -225,6 +226,27 @@ impl ArenaSparseNode {
             Self::Extension { key, .. } => Some(key),
             _ => None,
         }
+    }
+
+    /// Returns the length of this extension's key, or 0 for other nodes.
+    pub(super) const fn extension_key_len(&self) -> usize {
+        match self {
+            Self::Extension { key, .. } => key.len(),
+            _ => 0,
+        }
+    }
+
+    /// Returns `true` for a subtrie whose root is [`Self::EmptyRoot`].
+    pub(super) fn is_empty_subtrie(&self) -> bool {
+        match self {
+            Self::Subtrie(s) => matches!(s.arena[s.root], Self::EmptyRoot { .. }),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` for a subtrie taken out for a parallel update.
+    pub(super) const fn is_taken_subtrie(&self) -> bool {
+        matches!(self, Self::TakenSubtrie)
     }
 
     /// Returns the revealed branch index of this extension, or `None` for a blinded child.
@@ -318,10 +340,13 @@ impl ArenaSparseNode {
                 value: leaf.value,
             },
             TrieNode::Branch(branch) => {
-                let children = branch.stack[..branch.state_mask.count_bits() as usize]
-                    .iter()
-                    .map(|rlp| arena.insert_blinded(rlp.clone()))
-                    .collect();
+                let stack = &branch.stack[..branch.state_mask.count_bits() as usize];
+                let mut children = SmallVec::new();
+                let mut i = 0;
+                while i < stack.len() {
+                    children.push(arena.insert_blinded(stack[i].clone()));
+                    i += 1;
+                }
                 Self::Branch(ArenaSparseNodeBranch {
                     state: ArenaSparseNodeState::Revealed,
                     children,
