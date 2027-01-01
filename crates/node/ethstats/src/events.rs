@@ -3,7 +3,7 @@
 
 use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, U256};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 /// Collection of meta information about a node that is displayed on the monitoring page.
 /// This information is used to identify and display node details in the ethstats monitoring
@@ -85,6 +85,7 @@ pub struct UncleStats(pub Vec<Header>);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockStats {
     /// Block number (height in the chain).
+    #[serde(serialize_with = "serialize_as_number")]
     pub number: U256,
 
     /// Hash of this block.
@@ -95,6 +96,7 @@ pub struct BlockStats {
     pub parent_hash: B256,
 
     /// Timestamp of the block (Unix time).
+    #[serde(serialize_with = "serialize_as_number")]
     pub timestamp: U256,
 
     /// Address of the miner who produced this block.
@@ -316,6 +318,12 @@ impl PayloadMsg {
     }
 }
 
+/// Serializes the value as a JSON number like geth does, because the ethstats server compares block
+/// heights as numbers and a hex string never matches.
+fn serialize_as_number<S: Serializer>(value: &U256, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(value.saturating_to())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +350,41 @@ mod tests {
         // Verify the structure contains all expected fields
         assert!(parsed["emit"][1]["payload"]["hash"].is_string());
         assert!(parsed["emit"][1]["payload"]["processingTime"].is_number());
+    }
+
+    #[test]
+    fn block_number_and_timestamp_are_json_numbers() {
+        let block = BlockStats {
+            number: U256::from(19_426_587),
+            hash: B256::ZERO,
+            parent_hash: B256::ZERO,
+            timestamp: U256::from(1_710_338_135),
+            miner: Address::ZERO,
+            gas_used: 21_000,
+            gas_limit: 30_000_000,
+            diff: "0".to_string(),
+            total_diff: "0".to_string(),
+            txs: vec![],
+            tx_root: B256::ZERO,
+            root: B256::ZERO,
+            uncles: UncleStats(vec![]),
+        };
+
+        let message =
+            BlockMsg { id: "test-node".to_string(), block: block.clone() }.generate_block_message();
+        let parsed: serde_json::Value = serde_json::from_str(&message).expect("Valid JSON");
+        assert_eq!(parsed["emit"][1]["block"]["number"], 19_426_587);
+        assert_eq!(parsed["emit"][1]["block"]["timestamp"], 1_710_338_135);
+
+        let message = HistoryMsg { id: "test-node".to_string(), history: vec![block.clone()] }
+            .generate_history_message();
+        let parsed: serde_json::Value = serde_json::from_str(&message).expect("Valid JSON");
+        assert_eq!(parsed["emit"][1]["history"][0]["number"], 19_426_587);
+        assert_eq!(parsed["emit"][1]["history"][0]["timestamp"], 1_710_338_135);
+
+        let decoded: BlockStats =
+            serde_json::from_value(parsed["emit"][1]["history"][0].clone()).unwrap();
+        assert_eq!(decoded.number, block.number);
+        assert_eq!(decoded.timestamp, block.timestamp);
     }
 }
