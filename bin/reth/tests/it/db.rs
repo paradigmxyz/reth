@@ -291,3 +291,35 @@ fn db_list_empty_page() {
         Some("Error: Invalid hex content after 0x prefix in --search (expected valid hex like 0xdeadbeef).")
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn db_list_restores_terminal_on_broken_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().to_str().unwrap();
+    reth_ok(&["init", "--chain", "dev", "--datadir", datadir]);
+
+    // Run inside a fresh PTY with no reader for the alternate screen escape sequence.
+    let probe = r#"
+        stty echo icanon isig || exit 2
+        "$RETH" db --chain dev --datadir "$DB" list HeaderNumbers | true
+        test "$(stty -a | tr ' ;' '\n' | grep -Ecx 'echo|icanon|isig')" = 3
+    "#;
+    let mut script = Command::new("script");
+    #[cfg(target_os = "linux")]
+    script.env("SHELL", "/bin/sh").args(["-qec", probe, "/dev/null"]);
+    #[cfg(target_os = "macos")]
+    script.args(["-q", "/dev/null", "sh", "-c", probe]);
+    let output = script
+        .env("RUST_BACKTRACE", "0")
+        .env("RETH", RETH)
+        .env("DB", datadir)
+        .env("RUST_LOG", "off")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Broken pipe (os error 32)"),
+        "{output:?}"
+    );
+}

@@ -1,10 +1,7 @@
-use crossterm::{
-    event::{self, Event, KeyCode, MouseEventKind},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use crate::tui::run_tui;
+use crossterm::event::{self, Event, KeyCode, MouseEventKind};
 use ratatui::{
-    backend::{Backend, CrosstermBackend},
+    backend::Backend,
     layout::{Alignment, Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
@@ -156,23 +153,7 @@ impl<'a> DbListTUI<'a> {
 
     /// Show the [`DbListTUI`] in the terminal.
     pub(crate) fn run(mut self) -> eyre::Result<()> {
-        // Setup backend
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
-        let backend = CrosstermBackend::new(stdout);
-        let mut terminal = Terminal::new(backend)?;
-
-        // Run event loop
-        let tick_rate = Duration::from_millis(250);
-        let res = event_loop(&mut terminal, &mut self, tick_rate);
-
-        // Restore terminal
-        disable_raw_mode()?;
-        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-        terminal.show_cursor()?;
-
-        res
+        run_tui(|terminal| event_loop(terminal, &mut self, Duration::from_millis(250)))
     }
 }
 
