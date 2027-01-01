@@ -476,6 +476,12 @@ pub enum ForkSpec {
     Osaka,
     /// Amsterdam.
     Amsterdam,
+    /// Heze devnet, activated by Bogota.
+    #[serde(alias = "Heze")]
+    Bogota,
+    /// Amsterdam to Heze devnet at timestamp 15,000.
+    #[serde(alias = "AmsterdamToHezeAtTime15k")]
+    AmsterdamToBogotaAtTime15k,
     /// Prague to Osaka at timestamp 15,000.
     PragueToOsakaAtTime15k,
     /// First mainnet blob-parameter-only update.
@@ -527,7 +533,11 @@ impl ForkSpec {
 
         let scheduled = match self {
             Self::BPO1 => vec![(0, BlobParams::bpo1())],
-            Self::BPO2 | Self::Amsterdam | Self::BPO2ToAmsterdamAtTime15k => {
+            Self::BPO2 |
+            Self::Amsterdam |
+            Self::BPO2ToAmsterdamAtTime15k |
+            Self::Bogota |
+            Self::AmsterdamToBogotaAtTime15k => {
                 vec![(0, BlobParams::bpo2())]
             }
             Self::OsakaToBPO1AtTime15k => vec![(15_000, BlobParams::bpo1())],
@@ -598,6 +608,10 @@ impl ForkSpec {
             Self::Prague => spec_builder.prague_activated(),
             Self::Osaka => spec_builder.osaka_activated(),
             Self::Amsterdam => spec_builder.amsterdam_activated(),
+            Self::Bogota => spec_builder.bogota_activated(),
+            Self::AmsterdamToBogotaAtTime15k => {
+                spec_builder.amsterdam_activated().with_bogota_at(15_000)
+            }
             Self::PragueToOsakaAtTime15k => spec_builder
                 .prague_activated()
                 .with_fork(EthereumHardfork::Osaka, ForkCondition::Timestamp(15_000)),
@@ -758,6 +772,7 @@ fn fixture_chain_spec(
         (ForkSpec::BPO1, EthereumHardfork::Bpo1, BlobParams::bpo1()),
         (ForkSpec::BPO2, EthereumHardfork::Bpo2, BlobParams::bpo2()),
         (ForkSpec::Amsterdam, EthereumHardfork::Amsterdam, BlobParams::bpo2()),
+        (ForkSpec::Bogota, EthereumHardfork::Bogota, BlobParams::bpo2()),
     ];
     let mut scheduled = BTreeMap::new();
     for (fork, hardfork, defaults) in

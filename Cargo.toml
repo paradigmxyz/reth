@@ -692,3 +692,9 @@ walkdir = "2.3.3"
 
 # networking
 ipnet = "2.11"
+
+[patch.crates-io]
+evm2 = { git = "https://github.com/Rimeeeeee/evm2", rev = "81cf2dff8bc93090455d93bc4f32d791f98b7b25" }
+evm2-inspectors = { git = "https://github.com/Rimeeeeee/evm2", rev = "81cf2dff8bc93090455d93bc4f32d791f98b7b25" }
+evm2-jit = { git = "https://github.com/Rimeeeeee/evm2", rev = "81cf2dff8bc93090455d93bc4f32d791f98b7b25" }
+alloy-eip7928 = { git = "https://github.com/Soubhik-10/eips", rev = "03ef32c57ebc8f074776623bd2eeddeaa8572f7d" }

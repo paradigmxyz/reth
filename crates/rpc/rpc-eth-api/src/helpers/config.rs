@@ -6,7 +6,9 @@ use alloy_eips::{
     eip7910::{EthConfig, EthForkConfig, SystemContract},
 };
 use alloy_primitives::Address;
-use evm2::evm::EmptyDB;
+use evm2::evm::{
+    EmptyDB, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
+};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks, Hardforks, Head};
 use reth_errors::{ProviderError, RethError};
@@ -66,6 +68,23 @@ where
 
         if chain_spec.is_amsterdam_active_at_timestamp(timestamp) {
             system_contracts.extend(SystemContract::amsterdam());
+        }
+
+        if chain_spec.is_bogota_active_at_timestamp(timestamp) {
+            system_contracts.extend([
+                (
+                    SystemContract::Other(
+                        "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS".into(),
+                    ),
+                    VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
+                ),
+                (
+                    SystemContract::Other(
+                        "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS".into(),
+                    ),
+                    BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
+                ),
+            ]);
         }
 
         // Fork config only exists for timestamp-based hardforks.

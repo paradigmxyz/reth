@@ -145,7 +145,14 @@ mod tests {
         test_utils::{ExtendedAccount, MockEthProvider},
         ChainSpecProvider,
     };
-    use reth_rpc_eth_api::{helpers::SpawnBlocking, node::RpcNodeCoreAdapter, RpcTxReq};
+    use reth_rpc_eth_api::{
+        helpers::{
+            config::{EthConfigApiServer, EthConfigHandler},
+            SpawnBlocking,
+        },
+        node::RpcNodeCoreAdapter,
+        RpcTxReq,
+    };
     use reth_transaction_pool::{
         test_utils::{testing_pool, TestPool, TransactionGenerator},
         PoolPooledTx, TransactionOrigin, TransactionPool,
@@ -210,6 +217,36 @@ mod tests {
         mock_provider.add_block(genesis_hash, Block::new(genesis_header, Default::default()));
 
         EthApi::builder(mock_provider, pool, NoopNetwork::default(), evm_config)
+    }
+
+    #[reth_concurrency::test]
+    fn eth_config_reports_pq_registration_predeploys_from_bogota() {
+        let provider = MockEthProvider::default().with_chain_spec(
+            ChainSpecBuilder::mainnet().amsterdam_activated().with_bogota_at(10).build(),
+        );
+        provider.add_block(
+            B256::ZERO,
+            Block::new(Header { timestamp: 1, ..Default::default() }, Default::default()),
+        );
+        let handler =
+            EthConfigHandler::new(provider.clone(), EthEvmConfig::new(provider.chain_spec()));
+        let config = serde_json::to_value(EthConfigApiServer::config(&handler).unwrap()).unwrap();
+        assert_eq!(config["next"]["activationTime"], 10);
+        for (name, address) in [
+            (
+                "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+                "0x8b60b223eedaaffd3d87794c0233a8cb540a8483",
+            ),
+            (
+                "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+                "0xfda7e1f25b9142e1e4e3e2b01cf8be40620b8483",
+            ),
+        ] {
+            assert!(config["current"]["systemContracts"].get(name).is_none());
+            for fork in ["next", "last"] {
+                assert_eq!(config[fork]["systemContracts"][name], address);
+            }
+        }
     }
 
     fn raw_transfer_tx() -> Bytes {
