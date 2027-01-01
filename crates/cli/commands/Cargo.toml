@@ -77,7 +77,7 @@ socket2 = { workspace = true, features = ["all"] }
 eyre.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 lz4.workspace = true
-zstd.workspace = true
+zstd = { workspace = true, features = ["zstdmt"] }
 serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true

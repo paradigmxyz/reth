@@ -60,6 +60,14 @@ pub struct SnapshotManifestCommand {
     /// fail to parse the manifest, so only enable this once they have updated.
     #[arg(long)]
     rocksdb_archive_per_file: bool,
+
+    /// Compare files with `--previous-manifest` by path and size instead of by checksum.
+    ///
+    /// Skips reading sealed chunks and, with `--rocksdb-archive-per-file`, unchanged RocksDB
+    /// files. Content that changed without changing the file size is not detected, so run without
+    /// this flag periodically and after the source datadir is restored or rebuilt.
+    #[arg(long, requires = "previous_manifest")]
+    trust_previous_manifest: bool,
 }
 
 impl SnapshotManifestCommand {
@@ -101,6 +109,7 @@ impl SnapshotManifestCommand {
             blocks_per_file,
             previous.as_ref(),
             self.rocksdb_archive_per_file,
+            self.trust_previous_manifest,
         )?;
 
         let num_components = manifest.components.len();

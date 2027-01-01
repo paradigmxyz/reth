@@ -1949,7 +1949,8 @@ mod tests {
     ) -> Result<()> {
         let archives = tempdir()?;
         let output = archives.path();
-        let manifest = generate_manifest(source.path(), output, None, tip, 1, 10, None, false)?;
+        let manifest =
+            generate_manifest(source.path(), output, None, tip, 1, 10, None, false, false)?;
         let path = output.join("manifest.json");
         fs::write(&path, serde_json::to_vec(&manifest)?)?;
         let args = [

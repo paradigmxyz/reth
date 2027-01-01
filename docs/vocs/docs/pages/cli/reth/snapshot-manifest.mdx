@@ -43,6 +43,11 @@ Options:
 
           Unchanged files keep their archive name between snapshots, so they can be uploaded once and reused with `--previous-manifest`. Downloaders without support for per-file archives fail to parse the manifest, so only enable this once they have updated.
 
+      --trust-previous-manifest
+          Compare files with `--previous-manifest` by path and size instead of by checksum.
+
+          Skips reading sealed chunks and, with `--rocksdb-archive-per-file`, unchanged RocksDB files. Content that changed without changing the file size is not detected, so run without this flag periodically and after the source datadir is restored or rebuilt.
+
   -h, --help
           Print help (see a summary with '-h')
 

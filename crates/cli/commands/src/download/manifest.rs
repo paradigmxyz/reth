@@ -761,6 +761,9 @@ pub async fn fetch_manifest(manifest_url: &str) -> Result<SnapshotManifest> {
 /// such an archive in the previous manifest is not packaged again and points at the previously
 /// published archive. Files that are new or changed are packaged, since compaction replaces them
 /// between snapshots.
+///
+/// With `trust_previous`, files are compared with the previous manifest by path and size instead of
+/// by checksum, so a content change that keeps the size is not detected.
 #[expect(clippy::too_many_arguments)]
 pub fn generate_manifest(
     source_datadir: &Path,
@@ -771,6 +774,7 @@ pub fn generate_manifest(
     blocks_per_file: u64,
     previous: Option<&SnapshotManifest>,
     rocksdb_archive_per_file: bool,
+    trust_previous: bool,
 ) -> Result<SnapshotManifest> {
     eyre::ensure!(blocks_per_file > 0, "blocks_per_file must be greater than zero");
     if let Some(previous) = previous {
@@ -885,16 +889,20 @@ pub fn generate_manifest(
                         let Some((manifest, chunked)) = previous_chunks
                     {
                         let idx = planned.chunk_idx as usize;
-                        let output_files = hash_chunk_files(&planned.source_files)?;
+                        let output_files = &chunked.chunk_output_files[idx];
                         eyre::ensure!(
-                            output_files == chunked.chunk_output_files[idx],
+                            matches_previous(
+                                &chunk_planned_files(&planned.source_files)?,
+                                output_files,
+                                trust_previous
+                            )?,
                             "{file_name} differs from the previous manifest"
                         );
 
                         return Ok(PackagedChunk {
                             chunk_idx: planned.chunk_idx,
                             size: chunked.chunk_sizes[idx],
-                            output_files,
+                            output_files: output_files.clone(),
                             file: resolve_archive_url(
                                 manifest.base_url_or_empty(),
                                 &chunked.chunk_relative_path(key, planned.chunk_idx),
@@ -982,7 +990,8 @@ pub fn generate_manifest(
     let rocksdb_files = rocksdb_source_files(source_datadir)?;
     if !rocksdb_files.is_empty() {
         let rocksdb = if rocksdb_archive_per_file {
-            let archives = package_rocksdb_archives(output_dir, rocksdb_files, previous)?;
+            let archives =
+                package_rocksdb_archives(output_dir, rocksdb_files, previous, trust_previous)?;
             info!(target: "reth::cli",
                 archives = archives.len(),
                 size = %super::DownloadProgress::format_size(
@@ -1155,7 +1164,8 @@ fn package_single_component(
     }
 
     let archive_path = output_dir.join(archive_file_name);
-    let output_files = write_archive_from_planned_files(&archive_path, files)?;
+    let workers = std::thread::available_parallelism()?.get() as u32;
+    let output_files = write_archive_from_planned_files(&archive_path, files, workers)?;
     let size = std::fs::metadata(&archive_path)?.len();
     Ok((size, output_files))
 }
@@ -1172,6 +1182,7 @@ fn package_rocksdb_archives(
     output_dir: &Path,
     files: Vec<PlannedFile>,
     previous: Option<&SnapshotManifest>,
+    trust_previous: bool,
 ) -> Result<Vec<SingleArchive>> {
     // Only immutable table and blob files directly under the RocksDB directory get their own
     // archive: their file numbers are unique there, while nested directories may repeat them.
@@ -1189,7 +1200,7 @@ fn package_rocksdb_archives(
         for archive in &set.archives {
             if let [output] = archive.output_files.as_slice() {
                 published.insert(
-                    output.clone(),
+                    Path::new(&output.path),
                     SingleArchive {
                         file: resolve_archive_url(previous.base_url_or_empty(), &archive.file),
                         ..archive.clone()
@@ -1204,8 +1215,12 @@ fn package_rocksdb_archives(
     let mut archives = sst_files
         .into_par_iter()
         .map(|planned| -> Result<SingleArchive> {
-            if !published.is_empty() &&
-                let Some(archive) = published.get(&hash_planned_file(&planned)?)
+            if let Some(archive) = published.get(planned.relative_path.as_path()) &&
+                matches_previous(
+                    std::slice::from_ref(&planned),
+                    &archive.output_files,
+                    trust_previous,
+                )?
             {
                 return Ok(archive.clone());
             }
@@ -1221,7 +1236,7 @@ fn package_rocksdb_archives(
             // The archive name depends on the checksum, which is known once the file is read.
             let temp_path = sst_dir.join(format!("{stem}.tar.zst.tmp"));
             let output_files =
-                write_archive_from_planned_files(&temp_path, std::slice::from_ref(&planned))?;
+                write_archive_from_planned_files(&temp_path, std::slice::from_ref(&planned), 0)?;
             let output = &output_files[0];
             let file = format!("rocksdb_indices/{stem}-{}.tar.zst", output.blake3);
             std::fs::rename(&temp_path, output_dir.join(&file))?;
@@ -1253,12 +1268,29 @@ fn package_rocksdb_archives(
 }
 
 fn write_chunk_archive(path: &Path, source_files: &[PathBuf]) -> Result<Vec<OutputFileChecksum>> {
-    write_archive_from_planned_files(path, &chunk_planned_files(source_files)?)
+    write_archive_from_planned_files(path, &chunk_planned_files(source_files)?, 0)
 }
 
-/// Computes the output checksums a chunk archive of these files would record, without packaging.
-fn hash_chunk_files(source_files: &[PathBuf]) -> Result<Vec<OutputFileChecksum>> {
-    chunk_planned_files(source_files)?.iter().map(hash_planned_file).collect()
+/// Returns whether these files are the ones recorded in a previous manifest.
+///
+/// Compares paths and sizes, and also checksums unless `trust_previous` is set.
+fn matches_previous(
+    files: &[PlannedFile],
+    expected: &[OutputFileChecksum],
+    trust_previous: bool,
+) -> Result<bool> {
+    if files.len() != expected.len() {
+        return Ok(false);
+    }
+    for (file, expected) in files.iter().zip(expected) {
+        if file.relative_path != Path::new(&expected.path) ||
+            reth_fs_util::metadata(&file.source_path)?.len() != expected.size ||
+            (!trust_previous && hash_planned_file(file)? != *expected)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Computes the output checksum an archive would record for this file, without packaging.
@@ -1287,15 +1319,19 @@ fn chunk_planned_files(source_files: &[PathBuf]) -> Result<Vec<PlannedFile>> {
         .collect()
 }
 
+/// Writes the files to a `tar.zst` archive, compressing on `workers` threads, or on the calling
+/// thread if zero.
 fn write_archive_from_planned_files(
     path: &Path,
     files: &[PlannedFile],
+    workers: u32,
 ) -> Result<Vec<OutputFileChecksum>> {
     let file = std::fs::File::create(path)?;
     let mut encoder = zstd::Encoder::new(file, 0)?;
     // Emit standard zstd frames with checksums for compatibility with external
     // tools such as `pzstd -d`.
     encoder.include_checksum(true)?;
+    encoder.multithread(workers)?;
     let mut builder = tar::Builder::new(encoder);
 
     let mut output_files = Vec::with_capacity(files.len());
@@ -1543,6 +1579,7 @@ pub(super) mod tests {
             500_000,
             None,
             true,
+            false,
         )
         .unwrap();
         let previous_archives = rocksdb_archives(&previous);
@@ -1560,6 +1597,7 @@ pub(super) mod tests {
             500_000,
             Some(&previous),
             true,
+            false,
         )
         .unwrap();
         let archives = rocksdb_archives(&next);
@@ -1593,6 +1631,7 @@ pub(super) mod tests {
             500_000,
             Some(&next),
             true,
+            false,
         )
         .unwrap();
         let later_archives = rocksdb_archives(&later);
@@ -1615,9 +1654,18 @@ pub(super) mod tests {
         std::fs::write(rocksdb_dir.join("000007.sst"), b"sst-7").unwrap();
 
         for _ in 0..2 {
-            let manifest =
-                generate_manifest(source.path(), source.path(), None, 0, 1, 500_000, None, true)
-                    .unwrap();
+            let manifest = generate_manifest(
+                source.path(),
+                source.path(),
+                None,
+                0,
+                1,
+                500_000,
+                None,
+                true,
+                false,
+            )
+            .unwrap();
             let Some(ComponentManifest::Files(set)) =
                 manifest.component(SnapshotComponentType::RocksdbIndices)
             else {
@@ -2052,9 +2100,18 @@ pub(super) mod tests {
         std::fs::create_dir_all(&db_dir).unwrap();
         std::fs::write(db_dir.join("mdbx.dat"), b"state-data").unwrap();
 
-        let manifest =
-            generate_manifest(source.path(), output.path(), None, 0, 1, 500_000, None, false)
-                .unwrap();
+        let manifest = generate_manifest(
+            source.path(),
+            output.path(),
+            None,
+            0,
+            1,
+            500_000,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
 
         let state = manifest.component(SnapshotComponentType::State).unwrap();
         let ComponentManifest::Single(state) = state else {
@@ -2078,9 +2135,18 @@ pub(super) mod tests {
         std::fs::create_dir_all(&rocksdb_dir).unwrap();
         std::fs::write(rocksdb_dir.join("CURRENT"), b"MANIFEST-000001").unwrap();
 
-        let manifest =
-            generate_manifest(source.path(), output.path(), None, 0, 1, 500_000, None, false)
-                .unwrap();
+        let manifest = generate_manifest(
+            source.path(),
+            output.path(),
+            None,
+            0,
+            1,
+            500_000,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
 
         let rocksdb = manifest.component(SnapshotComponentType::RocksdbIndices).unwrap();
         let ComponentManifest::Single(rocksdb) = rocksdb else {
@@ -2114,7 +2180,7 @@ pub(super) mod tests {
 
         let output = tempdir().unwrap();
         let manifest =
-            generate_manifest(source.path(), output.path(), None, 0, 1, 500_000, None, true)
+            generate_manifest(source.path(), output.path(), None, 0, 1, 500_000, None, true, false)
                 .unwrap();
 
         let rocksdb = manifest.component(SnapshotComponentType::RocksdbIndices).unwrap();
@@ -2158,9 +2224,18 @@ pub(super) mod tests {
         std::fs::remove_file(rocksdb_dir.join("000009.sst")).unwrap();
         std::fs::write(rocksdb_dir.join("000011.sst"), b"sst-11").unwrap();
         let later_output = tempdir().unwrap();
-        let later =
-            generate_manifest(source.path(), later_output.path(), None, 0, 1, 500_000, None, true)
-                .unwrap();
+        let later = generate_manifest(
+            source.path(),
+            later_output.path(),
+            None,
+            0,
+            1,
+            500_000,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
         let Some(ComponentManifest::Files(later_set)) =
             later.component(SnapshotComponentType::RocksdbIndices)
         else {
@@ -2349,7 +2424,8 @@ pub(super) mod tests {
         reth_fs_util::create_dir_all(dir.join("static_file_receipts_10_19.dir")).unwrap();
 
         let manifest =
-            generate_manifest(source.path(), output.path(), None, 24, 1, 10, None, false).unwrap();
+            generate_manifest(source.path(), output.path(), None, 24, 1, 10, None, false, false)
+                .unwrap();
         let Some(ComponentManifest::Chunked(receipts)) =
             manifest.component(SnapshotComponentType::Receipts)
         else {
@@ -2379,7 +2455,8 @@ pub(super) mod tests {
 
         // The declared height is beyond both components' actual tips, within the same chunk.
         let manifest =
-            generate_manifest(source.path(), output.path(), None, 29, 1, 10, None, false).unwrap();
+            generate_manifest(source.path(), output.path(), None, 29, 1, 10, None, false, false)
+                .unwrap();
         assert_eq!(manifest.block, 29);
         for (component, expected_blocks) in
             [(SnapshotComponentType::Headers, 25), (SnapshotComponentType::Transactions, 22)]
@@ -2408,9 +2485,18 @@ pub(super) mod tests {
             let output = tempdir().unwrap();
             write_test_static_files(source.path(), StaticFileSegment::Headers, tip);
 
-            let manifest =
-                generate_manifest(source.path(), output.path(), None, tip, 1, 10, None, false)
-                    .unwrap();
+            let manifest = generate_manifest(
+                source.path(),
+                output.path(),
+                None,
+                tip,
+                1,
+                10,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
             let ComponentManifest::Chunked(chunked) =
                 manifest.component(SnapshotComponentType::Headers).unwrap()
             else {
@@ -2431,9 +2517,18 @@ pub(super) mod tests {
         // Selecting a chunk copies its whole file, including blocks beyond the declared height.
         for (block, expected_blocks) in [(9, 10), (10, 20), (20, 25), (39, 25)] {
             let output = tempdir().unwrap();
-            let manifest =
-                generate_manifest(source.path(), output.path(), None, block, 1, 10, None, false)
-                    .unwrap();
+            let manifest = generate_manifest(
+                source.path(),
+                output.path(),
+                None,
+                block,
+                1,
+                10,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
 
             let ComponentManifest::Chunked(chunked) =
                 manifest.component(SnapshotComponentType::Headers).unwrap()
@@ -2460,6 +2555,7 @@ pub(super) mod tests {
             10,
             None,
             false,
+            false,
         )
         .unwrap();
 
@@ -2474,6 +2570,7 @@ pub(super) mod tests {
             1,
             10,
             Some(&previous),
+            false,
             false,
         )
         .unwrap();
@@ -2526,6 +2623,7 @@ pub(super) mod tests {
             10,
             Some(&manifest),
             false,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -2553,6 +2651,7 @@ pub(super) mod tests {
             10,
             None,
             false,
+            false,
         )
         .unwrap();
         let Some(ComponentManifest::Chunked(headers)) =
@@ -2572,9 +2671,72 @@ pub(super) mod tests {
             10,
             Some(&previous),
             false,
+            false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("differs from the previous manifest"), "{err}");
+    }
+
+    #[reth_concurrency::test]
+    fn generate_manifest_trusts_previous_manifest_by_path_and_size() {
+        let source = snapshot_source();
+        write_test_static_files(source.path(), StaticFileSegment::Headers, 24);
+        let rocksdb_dir = source.path().join("rocksdb");
+        reth_fs_util::create_dir_all(&rocksdb_dir).unwrap();
+        reth_fs_util::write(rocksdb_dir.join("000007.sst"), b"sst-7").unwrap();
+        let generate = |previous: Option<&SnapshotManifest>, trust_previous| {
+            generate_manifest(
+                source.path(),
+                tempdir().unwrap().path(),
+                Some("https://example.com/current"),
+                24,
+                1,
+                10,
+                previous,
+                true,
+                trust_previous,
+            )
+        };
+        let mut previous = generate(None, false).unwrap();
+        previous.base_url = Some("https://example.com/previous".to_string());
+
+        // Same size, different content: only the full check notices.
+        let jar = source.path().join("static_files/static_file_headers_0_9");
+        let mut contents = reth_fs_util::read(&jar).unwrap();
+        contents[0] ^= 1;
+        reth_fs_util::write(&jar, &contents).unwrap();
+        reth_fs_util::write(rocksdb_dir.join("000007.sst"), b"sst-X").unwrap();
+        let sst = format!("rocksdb_indices/000007-{}.tar.zst", blake3::hash(b"sst-7").to_hex());
+
+        let manifest = generate(Some(&previous), true).unwrap();
+        assert_eq!(
+            manifest.archive_urls(SnapshotComponentType::Headers),
+            [
+                "https://example.com/previous/headers-0-9.tar.zst",
+                "https://example.com/previous/headers-10-19.tar.zst",
+                "https://example.com/current/headers-20-29.tar.zst",
+            ]
+        );
+        assert_eq!(
+            manifest.archive_urls(SnapshotComponentType::RocksdbIndices),
+            [format!("https://example.com/previous/{sst}")]
+        );
+        let err = generate(Some(&previous), false).unwrap_err();
+        assert_eq!(err.to_string(), "headers-0-9.tar.zst differs from the previous manifest");
+
+        // A changed SST size is packaged again, and a changed sealed chunk size is rejected.
+        reth_fs_util::write(rocksdb_dir.join("000007.sst"), b"sst-7-longer").unwrap();
+        let manifest = generate(Some(&previous), true).unwrap();
+        let sst =
+            format!("rocksdb_indices/000007-{}.tar.zst", blake3::hash(b"sst-7-longer").to_hex());
+        assert_eq!(
+            manifest.archive_urls(SnapshotComponentType::RocksdbIndices),
+            [format!("https://example.com/current/{sst}")]
+        );
+        contents.push(0);
+        reth_fs_util::write(&jar, &contents).unwrap();
+        let err = generate(Some(&previous), true).unwrap_err();
+        assert_eq!(err.to_string(), "headers-0-9.tar.zst differs from the previous manifest");
     }
 
     #[reth_concurrency::test]
@@ -2590,6 +2752,7 @@ pub(super) mod tests {
             10,
             None,
             false,
+            false,
         )
         .unwrap();
 
@@ -2603,6 +2766,7 @@ pub(super) mod tests {
                 1,
                 10,
                 Some(&previous),
+                false,
                 false,
             )
             .unwrap_err();
@@ -2626,6 +2790,7 @@ pub(super) mod tests {
             10,
             None,
             false,
+            false,
         )
         .unwrap();
         let Some(ComponentManifest::Chunked(headers)) =
@@ -2645,6 +2810,7 @@ pub(super) mod tests {
             1,
             10,
             Some(&previous),
+            false,
             false,
         )
         .unwrap();
@@ -2668,6 +2834,7 @@ pub(super) mod tests {
             10,
             None,
             false,
+            false,
         )
         .unwrap();
         let Some(ComponentManifest::Chunked(headers)) =
@@ -2687,6 +2854,7 @@ pub(super) mod tests {
             1,
             10,
             Some(&previous),
+            false,
             false,
         )
         .unwrap();
