@@ -370,7 +370,7 @@ impl DataReader {
         let offset_mmap = unsafe { Mmap::map(&offset_file)? };
 
         // First byte is the size of one offset in bytes
-        let offset_size = offset_mmap[0];
+        let offset_size = offset_mmap.first().copied().unwrap_or_default();
 
         // Ensure that the size of an offset is at most 8 bytes.
         if offset_size > 8 {
@@ -1366,5 +1366,73 @@ mod tests {
         assert_eq!(jar.rows(), 1);
         NippyJarChecker::new(jar).check_consistency().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"row");
+    }
+
+    #[test]
+    fn test_writer_recovers_missing_offsets_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = &dir.path().join("jar");
+        let jar = NippyJarWriter::new(NippyJar::new_without_header(1, path)).unwrap().into_jar();
+
+        // The config survived a crash but the initial offsets write did not.
+        for len in [9, 0] {
+            reth_fs_util::write(jar.offsets_path(), vec![0; len]).unwrap();
+            let mut writer =
+                NippyJarWriter::new(NippyJar::load_without_header(path).unwrap()).unwrap();
+            assert_eq!(
+                reth_fs_util::read(jar.offsets_path()).unwrap(),
+                [8, 0, 0, 0, 0, 0, 0, 0, 0]
+            );
+            writer.commit().unwrap();
+            let reopened = NippyJar::load_without_header(path).unwrap();
+            assert_eq!(reopened.rows(), 0);
+            NippyJarChecker::new(reopened).check_consistency().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_writer_preserves_rows_with_missing_offsets_header() {
+        // Neither a fresh caller nor a stale config alone authorizes a reset.
+        for (committed, len) in [(false, 0), (true, 9)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = &dir.path().join("jar");
+            let mut writer = NippyJarWriter::new(NippyJar::new_without_header(1, path)).unwrap();
+            writer.append_column(Some(Ok(b"row"))).unwrap();
+            writer.sync_all().unwrap();
+            let jar = if committed {
+                writer.finalize().unwrap();
+                drop(writer);
+                NippyJar::new_without_header(1, path)
+            } else {
+                writer.into_jar()
+            };
+            reth_fs_util::write(jar.offsets_path(), vec![0; len]).unwrap();
+            assert!(matches!(
+                NippyJarWriter::new(jar),
+                Err(NippyJarError::OffsetSizeTooSmall { offset_size: 0 })
+            ));
+            assert_eq!(reth_fs_util::read(path).unwrap(), b"row");
+            assert_eq!(NippyJar::load_without_header(path).unwrap().rows(), usize::from(committed));
+        }
+    }
+
+    #[test]
+    fn test_writer_preserves_files_with_unreadable_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = &dir.path().join("jar");
+        let jar = NippyJar::new_without_header(1, path);
+        let offsets = jar.offsets_path();
+        let config = jar.config_path();
+        reth_fs_util::write(path, b"row").unwrap();
+        reth_fs_util::write(&offsets, [0; 9]).unwrap();
+        reth_fs_util::write(&config, []).unwrap();
+
+        assert!(matches!(
+            NippyJarWriter::new(jar),
+            Err(NippyJarError::Bincode(err)) if matches!(&*err, bincode::ErrorKind::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof)
+        ));
+        assert_eq!(reth_fs_util::read(path).unwrap(), b"row");
+        assert_eq!(reth_fs_util::read(offsets).unwrap(), [0; 9]);
+        assert!(reth_fs_util::read(config).unwrap().is_empty());
     }
 }
