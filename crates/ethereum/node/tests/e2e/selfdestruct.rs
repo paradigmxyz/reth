@@ -7,11 +7,16 @@
 //! We disable prewarming to ensure deterministic cache behavior and verify the execution
 //! output state contains the expected account status after SELFDESTRUCT.
 
-use alloy_primitives::{bytes, Bytes, U256};
+use alloy_primitives::{bytes, keccak256, Bytes, B256, U256};
 use alloy_provider::Provider;
 use reth_chainspec::EthereumHardfork;
 use reth_e2e_test_utils::{wallet::Wallet, E2ETestSetupExt, NodeHelperType};
+use reth_ethereum_engine_primitives::EthBuiltPayload;
+use reth_ethereum_primitives::EthPrimitives;
 use reth_node_ethereum::EthereumNode;
+use reth_primitives_traits::{Account, RecoveredBlock};
+use reth_storage_api::{HashedPostStateProvider, StateProviderFactory, StateRootProvider};
+use std::sync::Arc;
 
 /// Launches a node for the given hardfork with prewarming disabled, so the execution output state
 /// is deterministic.
@@ -355,4 +360,109 @@ async fn test_selfdestruct_same_tx_preexisting_account_post_dencun() -> eyre::Re
     assert_eq!(slot0_final, U256::ZERO, "Storage should remain cleared");
 
     Ok(())
+}
+
+/// Init code of a CREATE2 factory whose runtime creates a contract from the calldata, with salt 0.
+const fn create2_factory_init_code() -> Bytes {
+    bytes!(
+        "600f600c600039600f6000f3" // CODECOPY the 15-byte runtime and RETURN it
+        "36600060003760003660006000f500" // CALLDATACOPY, CREATE2(0, 0, CALLDATASIZE, 0), STOP
+    )
+}
+
+/// Init code that stores 1 at the slot given by the block number, then deploys a runtime that
+/// selfdestructs to the caller on any call.
+const fn recreatable_init_code() -> Bytes {
+    bytes!(
+        "600143556002601060003960026000f3" // SSTORE(NUMBER, 1), CODECOPY and RETURN the runtime
+        "33ff" // SELFDESTRUCT(CALLER)
+    )
+}
+
+/// What the block of the pre-Dencun SELFDESTRUCT of a contract does, and the wrong state root a
+/// sibling of that block carries.
+#[derive(Debug, Clone, Copy)]
+enum PreDencunSelfdestruct {
+    /// The block only destroys the contract; the sibling keeps it as an empty account with its
+    /// old storage.
+    Alone,
+    /// The block re-creates the contract after destroying it; the sibling keeps its old slot.
+    RecreateInSameBlock,
+}
+
+/// Tests that a default Shanghai node imports a block in which a contract with storage
+/// selfdestructs, and rejects a sibling whose state root keeps the destroyed storage.
+async fn test_pre_dencun_selfdestruct_state_root(case: PreDencunSelfdestruct) -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut producer, wallet) =
+        EthereumNode::test_setup_for(EthereumHardfork::Shanghai).build_single().await?;
+    let (receiver, _) =
+        EthereumNode::test_setup_for(EthereumHardfork::Shanghai).build_single().await?;
+    let mut account = wallet.account(0);
+
+    // Block 1 deploys the factory, block 2 creates the contract, which stores 1 at slot 2.
+    let factory = account.next_contract_address();
+    let contract = factory.create2_from_code(B256::ZERO, recreatable_init_code());
+    for tx in [
+        account.deploy(create2_factory_init_code()).await,
+        account.call(factory, recreatable_init_code()).await,
+    ] {
+        let mined = producer.mine([tx]).await?.ensure_success()?;
+        let status = receiver.submit_payload_with_status(mined.payload.clone()).await?;
+        assert!(status.is_valid(), "{status}");
+        receiver.update_optimistic_forkchoice(mined.block().hash()).await?;
+    }
+
+    let mut txs = vec![account.tx().to(contract).await];
+    if matches!(case, PreDencunSelfdestruct::RecreateInSameBlock) {
+        txs.push(account.call(factory, recreatable_init_code()).await);
+    }
+    let target = producer.mine(txs).await?.ensure_success()?;
+
+    // The root of the target block's state if the old storage of the contract had been kept.
+    let state = producer.inner.provider.state_by_block_hash(target.block().parent_hash)?;
+    let mut hashed_state = state.hashed_post_state(&target.chain.execution_outcome().bundle)?;
+    let hashed_contract = keccak256(contract);
+    match case {
+        PreDencunSelfdestruct::Alone => {
+            hashed_state.storages.remove(&hashed_contract);
+            hashed_state.accounts.insert(hashed_contract, Some(Account::default()));
+        }
+        PreDencunSelfdestruct::RecreateInSameBlock => {
+            hashed_state
+                .storages
+                .entry(hashed_contract)
+                .or_default()
+                .storage
+                .insert(keccak256(B256::from(U256::from(2))), U256::from(1));
+        }
+    }
+    let stale_root = state.state_root(hashed_state)?;
+    assert_ne!(stale_root, target.block().state_root);
+
+    let mut block = target.payload.block().clone_block();
+    block.header.state_root = stale_root;
+    let block =
+        RecoveredBlock::new_unhashed(block, target.payload.recovered_block().senders().to_vec());
+    let stale =
+        EthBuiltPayload::<EthPrimitives>::new(Arc::new(block), target.payload.fees(), None, None);
+    let status = receiver.submit_payload_with_status(stale).await?;
+    assert!(status.is_invalid(), "{status}");
+
+    let status = receiver.submit_payload_with_status(target.payload).await?;
+    assert!(status.is_valid(), "{status}");
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
+async fn test_pre_dencun_selfdestruct_state_root_rejects_stale_account() -> eyre::Result<()> {
+    test_pre_dencun_selfdestruct_state_root(PreDencunSelfdestruct::Alone).await
+}
+
+#[reth_concurrency::test]
+async fn test_pre_dencun_selfdestruct_and_recreate_state_root_rejects_stale_slot(
+) -> eyre::Result<()> {
+    test_pre_dencun_selfdestruct_state_root(PreDencunSelfdestruct::RecreateInSameBlock).await
 }
