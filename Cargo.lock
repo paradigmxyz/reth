@@ -7886,6 +7886,7 @@ dependencies = [
  "secp256k1 0.33.1",
  "serde",
  "snmalloc-rs",
+ "tempfile",
  "thiserror 2.0.21",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",

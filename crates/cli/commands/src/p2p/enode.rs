@@ -2,8 +2,8 @@
 
 use clap::Parser;
 use eyre::WrapErr;
+use reth_cli_util::read_secret_key;
 use reth_network_peers::NodeRecord;
-use secp256k1::SecretKey;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
@@ -29,10 +29,8 @@ pub struct Command {
 impl Command {
     /// Execute the enode command.
     pub fn execute(self) -> eyre::Result<()> {
-        let contents = reth_fs_util::read_to_string(&self.discovery_secret)?;
-        // Parse exactly like the node's key loader so only keys it accepts produce an enode.
-        let sk = contents.parse::<SecretKey>().wrap_err_with(|| {
-            format!("Invalid secret key in {}", self.discovery_secret.display())
+        let sk = read_secret_key(&self.discovery_secret).wrap_err_with(|| {
+            format!("Failed to load secret key from {}", self.discovery_secret.display())
         })?;
         let ip = self.ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let addr = SocketAddr::new(ip, self.port);
@@ -53,5 +51,13 @@ mod tests {
         let cmd = Command::parse_from(["enode", path.to_str().unwrap()]);
         assert!(cmd.execute().is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn accepts_trailing_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        reth_fs_util::write(&path, format!("{}\n", "11".repeat(32))).unwrap();
+        Command::parse_from(["enode", path.to_str().unwrap()]).execute().unwrap();
     }
 }

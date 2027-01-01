@@ -39,16 +39,11 @@ pub enum SecretKeyError {
 /// Attempts to load a [`SecretKey`] from a specified path. If no file exists there, then it
 /// generates a secret key and stores it in the provided path. I/O errors might occur during write
 /// operations in the form of a [`SecretKeyError`]
-///
-/// Trailing whitespace in the file, such as a final newline, is ignored.
 pub fn get_secret_key(secret_key_path: &Path) -> Result<SecretKey, SecretKeyError> {
     let exists = secret_key_path.try_exists();
 
     match exists {
-        Ok(true) => {
-            let contents = fs::read_to_string(secret_key_path)?;
-            Ok(contents.trim_end().parse().map_err(SecretKeyError::SecretKeyDecodeError)?)
-        }
+        Ok(true) => read_secret_key(secret_key_path),
         Ok(false) => {
             if let Some(dir) = secret_key_path.parent() {
                 // Create parent directory
@@ -83,6 +78,11 @@ pub fn parse_secret_key_from_hex(hex_str: &str) -> Result<SecretKey, SecretKeyEr
         bytes.try_into().map_err(|_| SecretKeyBaseError::InvalidSecretKey)?,
     )
     .map_err(SecretKeyError::SecretKeyDecodeError)
+}
+
+/// Loads an existing [`SecretKey`] from a file.
+pub fn read_secret_key(secret_key_path: &Path) -> Result<SecretKey, SecretKeyError> {
+    Ok(fs::read_to_string(secret_key_path)?.trim_end().parse()?)
 }
 
 #[cfg(test)]
@@ -150,14 +150,42 @@ mod tests {
     #[test]
     fn test_get_secret_key_trailing_newline() {
         let hex = "4c0883a69102937d6231471b5dbb6204fe512961708279f8c5c58b3b9c4e8b8f";
-        let path = std::env::temp_dir().join(format!("reth-secret-key-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
 
         for contents in [hex.to_string(), format!("{hex}\n"), format!("{hex}\r\n")] {
             fs::write(&path, &contents).unwrap();
-            let result = get_secret_key(&path);
-            fs::remove_file(&path).unwrap();
+            assert_eq!(
+                get_secret_key(&path).unwrap(),
+                parse_secret_key_from_hex(hex).unwrap(),
+                "{contents:?}"
+            );
+        }
+    }
 
-            assert_eq!(result.unwrap(), parse_secret_key_from_hex(hex).unwrap(), "{contents:?}");
+    #[test]
+    fn test_get_secret_key_rejects_invalid_file() {
+        let hex = "4c0883a69102937d6231471b5dbb6204fe512961708279f8c5c58b3b9c4e8b8f";
+        let (start, end) = hex.split_at(32);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+
+        // Empty, truncated, split over two lines, and two keys.
+        for contents in [
+            String::new(),
+            format!("{start}\n"),
+            format!("{start}\n{end}"),
+            format!("{hex}\n{hex}"),
+        ] {
+            fs::write(&path, &contents).unwrap();
+            assert!(
+                matches!(
+                    get_secret_key(&path),
+                    Err(SecretKeyError::SecretKeyDecodeError(SecretKeyBaseError::InvalidSecretKey))
+                ),
+                "{contents:?}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
         }
     }
 }
