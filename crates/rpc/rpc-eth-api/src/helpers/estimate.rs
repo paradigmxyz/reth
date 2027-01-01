@@ -149,7 +149,7 @@ pub trait EstimateCall: Call {
         }
 
         // Execute the transaction with the highest possible gas limit.
-        let mut res = match execute(highest_gas_limit) {
+        let res = match execute(highest_gas_limit) {
             // Handle the exceptional case where the transaction initialization uses too much
             // gas. If the gas price or gas limit was specified in the request,
             // retry the transaction with the block's gas limit to determine if
@@ -175,9 +175,7 @@ pub trait EstimateCall: Call {
             ethres => ethres?,
         };
 
-        let gas_refund = if res.status {
-            res.final_refunded()
-        } else if res.stop == InstrStop::Revert {
+        if !res.status && res.stop == InstrStop::Revert {
             // if price or limit was included in the request then we can execute the request
             // again with the block's gas limit to check if revert is gas related or not
             return if tx_request_gas_limit.is_some() || tx_request_gas_price.is_some() {
@@ -187,11 +185,11 @@ pub trait EstimateCall: Call {
                 // the transaction did revert
                 Err(Self::Error::from_revert(res.output))
             }
-        } else {
+        } else if !res.status {
             // here we don't check for invalid opcode because already executed with highest gas
             // limit
             return Err(Self::Error::from_evm_halt(res.stop, highest_gas_limit))
-        };
+        }
 
         // At this point we know the call succeeded but want to find the _best_ (lowest) gas the
         // transaction succeeds with. We find this by doing a binary search over the possible range.
@@ -199,37 +197,31 @@ pub trait EstimateCall: Call {
         // NOTE: this is the gas the transaction used, which is less than the
         // transaction requires to succeed.
         let mut gas_used = res.tx_gas_used();
-        // the lowest value is capped by the gas used by the unconstrained transaction
-        let mut lowest_gas_limit = gas_used.saturating_sub(1);
+        let mut lowest_gas_limit = gas_used.max(res.intrinsic_gas_required).saturating_sub(1);
 
-        // As stated in Geth, there is a good chance that the transaction will pass if we set the
-        // gas limit to the execution gas used plus the gas refund, so we check this first
-        // <https://github.com/ethereum/go-ethereum/blob/a5a4fa7032bb248f5a7c40f4e8df2b131c4186a4/eth/gasestimator/gasestimator.go#L135
-        //
-        // Calculate the optimistic gas limit by adding gas used and gas refund,
-        // then applying a 64/63 multiplier to account for gas forwarding rules.
-        let optimistic_gas_limit = (gas_used + gas_refund + CALL_STIPEND_GAS) * 64 / 63;
-        if optimistic_gas_limit < highest_gas_limit {
-            // Re-execute the transaction with the new gas limit and update the result and
-            // environment.
-            res = execute(optimistic_gas_limit)?;
-
-            // Update the gas used based on the new result.
+        // Start from the admission requirement if returned state gas made it larger than spent gas.
+        // The 64/63 multiplier accounts for gas forwarding rules.
+        let probe_base = res.total_gas_spent.max(res.floor_gas).max(res.intrinsic_gas_required);
+        let padded = probe_base.saturating_add(CALL_STIPEND_GAS);
+        // x * 64 / 63 is x + x / 63. A saturated limit cannot pass the cap check below.
+        let optimistic_gas_limit = padded.saturating_add(padded / 63);
+        // Custom handlers without an intrinsic requirement reported must use the search directly.
+        if res.intrinsic_gas_required != 0 && optimistic_gas_limit < highest_gas_limit {
+            let res = execute(optimistic_gas_limit)?;
             gas_used = res.tx_gas_used();
-            // Update the gas limit estimates (highest and lowest) based on the execution result.
             update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
                 res,
                 optimistic_gas_limit,
                 &mut highest_gas_limit,
                 &mut lowest_gas_limit,
             )?;
-        };
+        }
 
-        // Pick a point that's close to the estimated gas
-        let mut mid_gas_limit = std::cmp::min(
-            gas_used * 3,
-            ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64,
-        );
+        // Prefer a point close to gas used, unless it is already below the search range.
+        let midpoint = lowest_gas_limit.midpoint(highest_gas_limit);
+        let near_gas_used = gas_used.saturating_mul(3);
+        let mut mid_gas_limit =
+            if near_gas_used > lowest_gas_limit { near_gas_used.min(midpoint) } else { midpoint };
 
         trace!(target: "rpc::eth::estimate", ?highest_gas_limit, ?lowest_gas_limit, ?mid_gas_limit, "Starting binary search for gas");
 
@@ -270,7 +262,7 @@ pub trait EstimateCall: Call {
             }
 
             // New midpoint
-            mid_gas_limit = ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64;
+            mid_gas_limit = lowest_gas_limit.midpoint(highest_gas_limit);
         }
 
         Ok(U256::from(highest_gas_limit))
