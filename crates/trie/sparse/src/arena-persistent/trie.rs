@@ -225,19 +225,15 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
         // Count total dirty leaves across all subtries to make one global parallelism decision.
         let mut total_dirty_leaves: u64 = 0;
         let mut taken: Vec<(NodeIndex, Box<ArenaSparseSubtrie>)> = Vec::new();
-        // Select before borrowing mutably so clean shared nodes stay shared.
-        self.upper_arena.for_each_mut_if(
-            |node| matches!(node, ArenaSparseNode::Subtrie(s) if s.num_dirty_leaves > 0),
-            |idx, node| {
-                let ArenaSparseNode::Subtrie(subtrie) =
-                    mem::replace(node, ArenaSparseNode::TakenSubtrie)
-                else {
-                    unreachable!()
-                };
-                total_dirty_leaves += subtrie.num_dirty_leaves;
-                taken.push((idx, subtrie));
-            },
-        );
+        for idx in self.subtrie_indices(true) {
+            let ArenaSparseNode::Subtrie(subtrie) =
+                mem::replace(&mut self.upper_arena[idx], ArenaSparseNode::TakenSubtrie)
+            else {
+                unreachable!()
+            };
+            total_dirty_leaves += subtrie.num_dirty_leaves;
+            taken.push((idx, subtrie));
+        }
 
         // Hash taken subtries in parallel if total dirty leaves meet the threshold.
         if !taken.is_empty() {
@@ -824,9 +820,12 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
     }
 
     fn snapshot(&mut self) -> Self {
-        self.snapshot_slot_count = self.snapshot_slot_count.max(self.retained_slot_count());
+        let subtries = self.subtrie_indices(false);
+        let retained = self.upper_arena.retained_slot_count() +
+            self.upper_arena.retained_subtrie_slot_count(&subtries);
+        self.snapshot_slot_count = self.snapshot_slot_count.max(retained);
         Self {
-            upper_arena: self.upper_arena.snapshot(),
+            upper_arena: self.upper_arena.snapshot(&subtries),
             root: self.root,
             buffers: self.buffers.clone(),
             parallelism_thresholds: self.parallelism_thresholds,

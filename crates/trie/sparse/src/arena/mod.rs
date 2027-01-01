@@ -2802,18 +2802,38 @@ impl SparseTrie for ArenaParallelSparseTrie {
         // Count total dirty leaves across all subtries to make one global parallelism decision.
         let mut total_dirty_leaves: u64 = 0;
         let mut taken: Vec<(Index, Box<ArenaSparseSubtrie>)> = Vec::new();
-        for (idx, node) in self.upper_arena.iter_mut() {
-            let ArenaSparseNode::Subtrie(s) = node else { continue };
-            if s.num_dirty_leaves == 0 {
+        let mut pending = SmallVec::<[_; 16]>::new();
+        pending.push((self.root, 0));
+        while let Some((idx, depth)) = pending.pop() {
+            let node = &self.upper_arena[idx];
+            if let ArenaSparseNode::Subtrie(subtrie) = node {
+                if subtrie.num_dirty_leaves > 0 {
+                    let ArenaSparseNode::Subtrie(subtrie) =
+                        mem::replace(&mut self.upper_arena[idx], ArenaSparseNode::TakenSubtrie)
+                    else {
+                        unreachable!()
+                    };
+                    total_dirty_leaves += subtrie.num_dirty_leaves;
+                    taken.push((idx, subtrie));
+                }
                 continue;
             }
-            total_dirty_leaves += s.num_dirty_leaves;
-            let ArenaSparseNode::Subtrie(subtrie) =
-                mem::replace(node, ArenaSparseNode::TakenSubtrie)
-            else {
-                unreachable!()
-            };
-            taken.push((idx, subtrie));
+            if node.is_cached() {
+                continue;
+            }
+            // An extension can skip the split depth; no lower subtrie can start below it.
+            let child_depth = depth + node.extension_key().map_or(0, Nibbles::len) + 1;
+            if child_depth <= UPPER_TRIE_MAX_DEPTH &&
+                let Some(branch) = branch_idx(&self.upper_arena, idx)
+            {
+                pending.extend(
+                    self.upper_arena[branch]
+                        .branch_ref()
+                        .children
+                        .iter()
+                        .filter_map(|child| child.revealed_index().map(|idx| (idx, child_depth))),
+                );
+            }
         }
 
         // Hash taken subtries in parallel if total dirty leaves meet the threshold.
