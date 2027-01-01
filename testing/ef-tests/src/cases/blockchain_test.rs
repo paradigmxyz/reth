@@ -313,7 +313,7 @@ fn run_case(
                     check_delivered_access_list(
                         block,
                         access_list,
-                        chain_spec.is_heze_active_at_timestamp(block.timestamp),
+                        chain_spec.is_bogota_active_at_timestamp(block.timestamp),
                     )
                 })
                 .transpose()
@@ -345,7 +345,7 @@ fn run_case(
                     let bal = Bal::from(bal);
                     bal.validate_gas_limit_for_fork(
                         block.gas_limit,
-                        chain_spec.is_heze_active_at_timestamp(block.timestamp),
+                        chain_spec.is_bogota_active_at_timestamp(block.timestamp),
                     )
                     .map(|()| bal.compute_hash_with_buf(&mut bal_buf))
                 })

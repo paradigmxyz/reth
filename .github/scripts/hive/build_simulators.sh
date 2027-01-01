@@ -13,6 +13,7 @@ reorg_tag="${stable_tag}@sha256:3bad340f1f8d24809beb93b8ba06a89ca854b604d7af136e
 mkdir hive_assets/
 
 cd hivetests
+git apply ../.github/scripts/hive/heze_timestamp.diff
 go build .
 
 ./hive -client reth # first builds and caches the client

@@ -70,7 +70,7 @@ where
             system_contracts.extend(SystemContract::amsterdam());
         }
 
-        if chain_spec.is_heze_active_at_timestamp(timestamp) {
+        if chain_spec.is_bogota_active_at_timestamp(timestamp) {
             system_contracts.extend([
                 (
                     SystemContract::Other(

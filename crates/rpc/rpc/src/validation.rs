@@ -248,13 +248,13 @@ where
             },
         )?;
 
-        // Validate the submitted BAL with the EIP-8483 system allowance from Heze.
+        // Validate the submitted BAL with the EIP-8483 system allowance from Bogota.
         if let Some(decoded_bal) = decoded_bal {
             decoded_bal
                 .as_bal()
                 .validate_gas_limit_for_fork(
                     block.gas_limit(),
-                    self.provider.chain_spec().is_heze_active_at_timestamp(block.timestamp()),
+                    self.provider.chain_spec().is_bogota_active_at_timestamp(block.timestamp()),
                 )
                 .map_err(ConsensusError::from)?;
         }

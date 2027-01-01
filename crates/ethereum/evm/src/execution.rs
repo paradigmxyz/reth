@@ -183,7 +183,7 @@ mod tests {
             SpecId::SHANGHAI => builder.shanghai_activated(),
             SpecId::PRAGUE => builder.prague_activated(),
             SpecId::AMSTERDAM => builder.amsterdam_activated(),
-            SpecId::HEZE => builder.heze_activated(),
+            SpecId::BOGOTA => builder.bogota_activated(),
             _ => panic!("unsupported test fork"),
         }
         .build();
@@ -616,7 +616,7 @@ mod tests {
 
     #[reth_concurrency::test]
     fn pq_registration_verifies_proofs_and_collects_requests() {
-        for spec in [SpecId::AMSTERDAM, SpecId::HEZE] {
+        for spec in [SpecId::AMSTERDAM, SpecId::BOGOTA] {
             let caller = Address::repeat_byte(0x42);
             let mut database = pq_registration_database();
             database.insert_account_info(
@@ -698,7 +698,7 @@ mod tests {
             );
             assert_eq!(
                 output.result.requests,
-                if spec == SpecId::HEZE { expected } else { Requests::default() }
+                if spec == SpecId::BOGOTA { expected } else { Requests::default() }
             );
             for (address, count) in [
                 (VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, 2u64),
@@ -707,7 +707,7 @@ mod tests {
                 assert_eq!(output.account(&address).unwrap().unwrap().balance, U256::ZERO);
                 assert_eq!(
                     output.storage(&address, U256::from(3)).unwrap_or_default(),
-                    U256::from(if spec == SpecId::HEZE { 0 } else { count })
+                    U256::from(if spec == SpecId::BOGOTA { 0 } else { count })
                 );
             }
         }
@@ -732,7 +732,7 @@ mod tests {
             }
         }
         let output = execute_block(
-            SpecId::HEZE,
+            SpecId::BOGOTA,
             BlockEnv { gas_limit: U256::ZERO, ..Default::default() },
             database,
             core::iter::empty::<Recovered<TransactionSigned>>(),

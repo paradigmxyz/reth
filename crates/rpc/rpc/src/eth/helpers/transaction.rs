@@ -220,9 +220,9 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    fn eth_config_reports_pq_registration_predeploys_from_heze() {
+    fn eth_config_reports_pq_registration_predeploys_from_bogota() {
         let provider = MockEthProvider::default().with_chain_spec(
-            ChainSpecBuilder::mainnet().amsterdam_activated().with_heze_at(10).build(),
+            ChainSpecBuilder::mainnet().amsterdam_activated().with_bogota_at(10).build(),
         );
         provider.add_block(
             B256::ZERO,

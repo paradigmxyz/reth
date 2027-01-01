@@ -25,8 +25,8 @@ pub fn spec_id_by_timestamp_and_block_number<C>(
 where
     C: EthereumHardforks,
 {
-    if chain_spec.is_heze_active_at_timestamp(timestamp) {
-        SpecId::HEZE
+    if chain_spec.is_bogota_active_at_timestamp(timestamp) {
+        SpecId::BOGOTA
     } else if chain_spec.is_amsterdam_active_at_timestamp(timestamp) {
         SpecId::AMSTERDAM
     } else if chain_spec.is_osaka_active_at_timestamp(timestamp) {
@@ -199,16 +199,15 @@ mod tests {
     }
 
     #[test]
-    fn heze_activates_at_its_scheduled_timestamp() {
+    fn bogota_activates_at_its_scheduled_timestamp() {
         let chain = ChainSpec::builder()
             .chain(Chain::mainnet())
             .genesis(Genesis::default())
             .amsterdam_activated()
-            .with_heze_at(10)
-            .with_bogota_at(20)
+            .with_bogota_at(10)
             .build();
         for (timestamp, expected) in
-            [(9, SpecId::AMSTERDAM), (10, SpecId::HEZE), (20, SpecId::HEZE)]
+            [(9, SpecId::AMSTERDAM), (10, SpecId::BOGOTA), (20, SpecId::BOGOTA)]
         {
             assert_eq!(spec_id_by_timestamp_and_block_number(&chain, timestamp, 1), expected);
         }
@@ -217,6 +216,6 @@ mod tests {
             .genesis(Genesis::default())
             .bogota_activated()
             .build()
-            .is_heze_active_at_timestamp(0));
+            .is_bogota_active_at_timestamp(0));
     }
 }

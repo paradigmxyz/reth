@@ -596,12 +596,12 @@ where
             ensure_ok!(input.try_decoded_access_list().map_err(BlockAccessListDecodeError::new))
                 .map(Arc::new);
 
-        let is_heze = Into::<SpecId>::into(evm_env.spec_id()).enables(SpecId::HEZE);
+        let is_bogota = Into::<SpecId>::into(evm_env.spec_id()).enables(SpecId::BOGOTA);
         if let Some(decoded_bal) = decoded_bal.as_deref() {
             // Reject oversized BAL sidecars before executing the block.
             ensure_ok!(decoded_bal
                 .as_bal()
-                .validate_gas_limit_for_fork(input.gas_limit(), is_heze)
+                .validate_gas_limit_for_fork(input.gas_limit(), is_bogota)
                 .map_err(ConsensusError::from));
         }
 
@@ -837,7 +837,7 @@ where
                 &mut ctx,
                 receipt_root_bloom,
                 built_bal,
-                is_heze
+                is_bogota
             ),
             block
         );
@@ -1469,7 +1469,7 @@ where
         ctx: &mut TreeCtx<'_, N>,
         receipt_root_bloom: Option<ReceiptRootBloom>,
         built_bal: Option<BlockAccessList>,
-        is_heze: bool,
+        is_bogota: bool,
     ) -> Result<(), InsertBlockErrorKind>
     where
         V: PayloadValidator<T, Block = N::Block>,
@@ -1489,7 +1489,7 @@ where
         let validation_result = built_bal
             .as_ref()
             .map(|bal| {
-                bal.validate_gas_limit_for_fork(block.gas_limit(), is_heze)
+                bal.validate_gas_limit_for_fork(block.gas_limit(), is_bogota)
                     .map_err(ConsensusError::from)
             })
             .transpose()

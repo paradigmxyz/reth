@@ -2,6 +2,7 @@
 # set -x
 
 cd hivetests/
+git apply ../.github/scripts/hive/heze_timestamp.diff || exit 1
 
 sim="${1}"
 limit="${2}"
