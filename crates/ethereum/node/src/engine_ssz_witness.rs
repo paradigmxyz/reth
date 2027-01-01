@@ -91,7 +91,7 @@ where
                         .unwrap_or_else(|| block_number.saturating_sub(1));
                     let witness = ExecutionWitnessRecord::new(&db)
                         .with_canonical_codes(codes)
-                        .into_execution_witness_without_headers(
+                        .into_execution_witness_without_headers_and_keys(
                             state_provider.as_ref(),
                             ExecutionWitnessMode::Canonical,
                         )
