@@ -103,6 +103,16 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         self.in_memory().canonical_head()
     }
 
+    /// Returns `true` if a storage hit in block `number` can be trusted after the in-memory chain
+    /// was searched without a match.
+    ///
+    /// Every canonical block above the in-memory anchor is in the in-memory chain. After a reorg,
+    /// the new chain is published in memory before the replaced blocks are removed from storage,
+    /// so a storage hit above the anchor belongs to a block that is no longer canonical.
+    fn is_canonical_storage_hit(&self, number: BlockNumber) -> bool {
+        self.head_block().is_none_or(|head| number <= head.anchor().number)
+    }
+
     /// Returns the in-memory blocks tracked when this view was created.
     pub(crate) const fn in_memory(&self) -> &InMemoryStateSnapshot<N::Primitives> {
         self.storage_provider.snapshot()
@@ -955,7 +965,16 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ConsistentProvider<N> {
             return Ok(Some(tx))
         }
 
-        self.storage_provider.transaction_by_hash(hash)
+        let Some(id) = self.storage_provider.transaction_id(hash)? else { return Ok(None) };
+        if self.head_block().is_some() &&
+            !self
+                .storage_provider
+                .block_by_transaction_id(id)?
+                .is_some_and(|number| self.is_canonical_storage_hit(number))
+        {
+            return Ok(None)
+        }
+        self.storage_provider.transaction_by_id_unhashed(id)
     }
 
     fn transaction_by_hash_with_meta(
@@ -968,7 +987,10 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ConsistentProvider<N> {
             return Ok(Some((tx, meta)))
         }
 
-        self.storage_provider.transaction_by_hash_with_meta(tx_hash)
+        Ok(self
+            .storage_provider
+            .transaction_by_hash_with_meta(tx_hash)?
+            .filter(|(_, meta)| self.is_canonical_storage_hit(meta.block_number)))
     }
 
     fn transaction_by_hash_with_meta_and_sender(
@@ -984,7 +1006,10 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ConsistentProvider<N> {
             return Ok(Some(found))
         }
 
-        self.storage_provider.transaction_by_hash_with_meta_and_sender(tx_hash)
+        Ok(self
+            .storage_provider
+            .transaction_by_hash_with_meta_and_sender(tx_hash)?
+            .filter(|(_, meta, _)| self.is_canonical_storage_hit(meta.block_number)))
     }
 
     fn transactions_by_block(
