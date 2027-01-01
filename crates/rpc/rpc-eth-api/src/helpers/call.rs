@@ -499,9 +499,16 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     {
         async move {
             let block_id = block_number.unwrap_or_default();
-            let (evm_env, at) = self.evm_env_at(block_id).await?;
+            let permit = self
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(|_| EthApiError::InternalEthError)?;
 
-            self.create_access_list_with(evm_env, at, request, state_override).await
+            self.spawn_with_state_and_env_at_block(block_id, move |this, db, evm_env| {
+                let _permit = permit;
+                this.create_access_list_with_state(evm_env, db, request, state_override)
+            })
+            .await
         }
     }
 
@@ -526,89 +533,97 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 .await
                 .map_err(|_| EthApiError::InternalEthError)?;
 
-            self.spawn_with_state_at_block(at, move |this, mut db| {
+            self.spawn_with_state_at_block(at, move |this, db| {
                 let _permit = permit;
-                let initial = request.as_ref().access_list().cloned().unwrap_or_default();
-                let tx_gas_limit_cap = evm_env.version().tx_gas_limit_cap;
-                let (mut evm_env, mut tx_env) = this.prepare_call_env(
-                    evm_env,
-                    request,
-                    &mut db,
-                    EvmOverrides::state(state_override),
-                )?;
-                // The access list is used to send a transaction, so under EIP-8037 keep the
-                // execution gas cap that the transaction will run with, like geth does. The total
-                // gas cap stays lifted, also like geth, so with an RPC gas cap above `2^32 - 1`
-                // this can return an access list for a gas limit no transaction can have.
-                if evm_env.version().feature(evm2::EvmFeatures::EIP8037) {
-                    evm_env.version_mut().tx_gas_limit_cap = tx_gas_limit_cap;
-                }
-                let chain_id = evm_env.chain_id();
-
-                let mut evm = this.evm_config().evm_with_env(&mut db, evm_env);
-
-                // Rerun with the touched entries until a run touches nothing new, since a warmer
-                // run can reach further.
-                let mut access_list = initial.clone().normalized();
-                let mut run = 1;
-                let mut succeeded = None;
-                let (access_list, result) = loop {
-                    tx_env.inner_mut().set_access_list(access_list.clone());
-                    // Starts from the requested list, so entries only an earlier run touched are
-                    // dropped. EIP-7702 authorities are warmed during authorization processing, so
-                    // listing them would only add access list cost.
-                    let inspector = AccessListInspector::new(initial.clone())
-                        .with_excluded_from_tx(tx_env.inner(), chain_id);
-                    let outcome = evm.transact_with_inspector(&tx_env, inspector);
-                    // A failed rerun must not replace a successful one.
-                    if !outcome.as_ref().is_ok_and(|(_, result)| result.result.status) &&
-                        let Some(succeeded) = succeeded
-                    {
-                        break succeeded
-                    }
-                    let (inspector, result) = outcome.map_err(Self::Error::from_evm_err)?;
-                    let touched = inspector.into_access_list();
-
-                    // A rerun can skip a listed slot, so it only has to touch nothing new. The
-                    // first run must match, as it drops requested entries that are always warm.
-                    let settled = if run == 1 {
-                        touched == access_list
-                    } else {
-                        // Both lists are sorted, so one pass over each is enough.
-                        let mut listed = access_list.iter();
-                        touched.iter().all(|item| {
-                            listed.find(|listed| listed.address == item.address).is_some_and(
-                                |listed| {
-                                    let mut slots = listed.storage_keys.iter();
-                                    item.storage_keys.iter().all(|slot| slots.any(|s| s == slot))
-                                },
-                            )
-                        })
-                    };
-                    if settled || run == MAX_ACCESS_LIST_RUNS {
-                        break (access_list, result.result)
-                    }
-                    if is_cancelled() {
-                        return Err(EthApiError::InternalEthError.into())
-                    }
-
-                    // A requested list counts too, so sending a returned list back keeps working.
-                    succeeded = ((run > 1 || !initial.is_empty()) && result.result.status)
-                        .then_some((access_list, result.result));
-                    access_list = touched;
-                    run += 1;
-                };
-
-                // Gas and error come from the run with the returned list.
-                let gas_used = result.tx_gas_used();
-                let error = Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result)
-                    .err()
-                    .map(|e| e.to_string());
-
-                Ok(AccessListResult { access_list, gas_used: U256::from(gas_used), error })
+                this.create_access_list_with_state(evm_env, db, request, state_override)
             })
             .await
         }
+    }
+
+    /// Creates an access list using an already selected environment and state.
+    fn create_access_list_with_state(
+        &self,
+        evm_env: EvmEnvFor<Self::Evm>,
+        mut db: StateCacheDb,
+        request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
+        state_override: Option<StateOverride>,
+    ) -> Result<AccessListResult, Self::Error>
+    where
+        Self: Trace,
+    {
+        let initial = request.as_ref().access_list().cloned().unwrap_or_default();
+        let tx_gas_limit_cap = evm_env.version().tx_gas_limit_cap;
+        let (mut evm_env, mut tx_env) =
+            self.prepare_call_env(evm_env, request, &mut db, EvmOverrides::state(state_override))?;
+        // The access list is used to send a transaction, so under EIP-8037 keep the execution
+        // gas cap that the transaction will run with, like geth does. The total gas cap stays
+        // lifted, also like geth, so with an RPC gas cap above `2^32 - 1` this can return an
+        // access list for a gas limit no transaction can have.
+        if evm_env.version().feature(evm2::EvmFeatures::EIP8037) {
+            evm_env.version_mut().tx_gas_limit_cap = tx_gas_limit_cap;
+        }
+        let chain_id = evm_env.chain_id();
+
+        let mut evm = self.evm_config().evm_with_env(&mut db, evm_env);
+
+        // Rerun with the touched entries until a run touches nothing new, since a warmer
+        // run can reach further.
+        let mut access_list = initial.clone().normalized();
+        let mut run = 1;
+        let mut succeeded = None;
+        let (access_list, result) = loop {
+            tx_env.inner_mut().set_access_list(access_list.clone());
+            // Starts from the requested list, so entries only an earlier run touched are
+            // dropped. EIP-7702 authorities are warmed during authorization processing, so
+            // listing them would only add access list cost.
+            let inspector = AccessListInspector::new(initial.clone())
+                .with_excluded_from_tx(tx_env.inner(), chain_id);
+            let outcome = evm.transact_with_inspector(&tx_env, inspector);
+            // A failed rerun must not replace a successful one.
+            if !outcome.as_ref().is_ok_and(|(_, result)| result.result.status) &&
+                let Some(succeeded) = succeeded
+            {
+                break succeeded
+            }
+            let (inspector, result) = outcome.map_err(Self::Error::from_evm_err)?;
+            let touched = inspector.into_access_list();
+
+            // A rerun can skip a listed slot, so it only has to touch nothing new. The
+            // first run must match, as it drops requested entries that are always warm.
+            let settled = if run == 1 {
+                touched == access_list
+            } else {
+                // Both lists are sorted, so one pass over each is enough.
+                let mut listed = access_list.iter();
+                touched.iter().all(|item| {
+                    listed.find(|listed| listed.address == item.address).is_some_and(|listed| {
+                        let mut slots = listed.storage_keys.iter();
+                        item.storage_keys.iter().all(|slot| slots.any(|s| s == slot))
+                    })
+                })
+            };
+            if settled || run == MAX_ACCESS_LIST_RUNS {
+                break (access_list, result.result)
+            }
+            if is_cancelled() {
+                return Err(EthApiError::InternalEthError.into())
+            }
+
+            // A requested list counts too, so sending a returned list back keeps working.
+            succeeded = ((run > 1 || !initial.is_empty()) && result.result.status)
+                .then_some((access_list, result.result));
+            access_list = touched;
+            run += 1;
+        };
+
+        // Gas and error come from the run with the returned list.
+        let gas_used = result.tx_gas_used();
+        let error = Self::Error::ensure_success::<EvmTypesFor<Self::Evm>>(result)
+            .err()
+            .map(|e| e.to_string());
+
+        Ok(AccessListResult { access_list, gas_used: U256::from(gas_used), error })
     }
 }
 
@@ -782,6 +797,29 @@ pub trait Call:
         })
     }
 
+    /// Executes the closure with the EVM environment and state that correspond to the given
+    /// [`BlockId`] on a new task.
+    ///
+    /// See [`LoadState::spawn_blocking_io_with_state_and_env`].
+    fn spawn_with_state_and_env_at_block<F, R>(
+        &self,
+        at: BlockId,
+        f: F,
+    ) -> impl Future<Output = Result<R, Self::Error>> + Send
+    where
+        F: FnOnce(Self, StateCacheDb, EvmEnvFor<Self::Evm>) -> Result<R, Self::Error>
+            + Send
+            + 'static,
+        R: Send + 'static,
+    {
+        self.spawn_blocking_io_with_state_and_env(at, move |this, state, evm_env| {
+            let db = evm2::evm::CacheDB::new(evm2::evm::Db::new(StateProviderDatabase::new(
+                state.into_evm_state_provider(),
+            )));
+            f(this, db, evm_env)
+        })
+    }
+
     /// Prepares the state and env for the given [`RpcTxReq`] at the given [`BlockId`] and
     /// executes the closure on a new task returning the result of the closure.
     ///
@@ -816,8 +854,7 @@ pub trait Call:
         R: Send + 'static,
     {
         async move {
-            let (evm_env, at) = self.evm_env_at(at).await?;
-            self.spawn_with_state_at_block(at, move |this, mut db| {
+            self.spawn_with_state_and_env_at_block(at, move |this, mut db, evm_env| {
                 let (evm_env, tx_env) =
                     this.prepare_call_env(evm_env, request, &mut db, overrides)?;
 
