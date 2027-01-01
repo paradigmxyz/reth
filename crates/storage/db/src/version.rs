@@ -1,7 +1,8 @@
 //! Database version utils.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -74,8 +75,14 @@ pub fn get_db_version<P: AsRef<Path>>(db_path: P) -> Result<u64, DatabaseVersion
 ///
 /// This function will create a file if it does not exist,
 /// and will entirely replace its contents if it does.
+///
+/// The file is written atomically and synced to disk, so a power loss right after the database is
+/// created cannot leave an empty file that every later start rejects as malformed.
 pub fn create_db_version_file<P: AsRef<Path>>(db_path: P) -> io::Result<()> {
-    fs::write(db_version_file_path(db_path), DB_VERSION.to_string())
+    reth_fs_util::atomic_write_file(&db_version_file_path(db_path), |file| {
+        file.write_all(DB_VERSION.to_string().as_bytes())
+    })
+    .map_err(io::Error::other)
 }
 
 /// Returns a database version file path.
@@ -85,10 +92,26 @@ pub fn db_version_file_path<P: AsRef<Path>>(db_path: P) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_db_version_file, db_version_file_path, DatabaseVersionError};
+    use super::{
+        check_db_version_file, create_db_version_file, db_version_file_path, DatabaseVersionError,
+        DB_VERSION_FILE_NAME,
+    };
     use assert_matches::assert_matches;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn create_file() {
+        let dir = tempdir().unwrap();
+        fs::write(db_version_file_path(&dir), "").unwrap();
+
+        create_db_version_file(&dir).unwrap();
+        assert_matches!(check_db_version_file(&dir), Ok(()));
+
+        // Only the version file is left, not the temporary file it was written through.
+        let names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, [DB_VERSION_FILE_NAME]);
+    }
 
     #[test]
     fn missing_file() {
