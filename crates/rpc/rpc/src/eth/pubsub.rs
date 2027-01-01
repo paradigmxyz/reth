@@ -650,7 +650,7 @@ mod tests {
     use super::*;
     use crate::EthApiBuilder;
     use alloy_consensus::Transaction as _;
-    use alloy_primitives::Address;
+    use alloy_primitives::{logs_bloom, Address};
     use futures::stream;
     use jsonrpsee::{
         server::{
@@ -670,6 +670,7 @@ mod tests {
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_types::{Chain, ExecutionOutcome};
     use reth_network_api::noop::NoopNetwork;
+    use reth_primitives_traits::Block as _;
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{
@@ -722,14 +723,15 @@ mod tests {
     /// Returns a chain of one block with transactions whose receipts have logs.
     fn chain_with_logs(number: u64) -> Chain {
         let mut rng = generators::rng();
-        let block = generators::random_block(
+        let mut block = generators::random_block(
             &mut rng,
             number,
             BlockParams { tx_count: Some(3), ommers_count: Some(0), ..Default::default() },
-        );
+        )
+        .unseal();
         let mut cumulative_gas_used = 0;
         let receipts = block
-            .body()
+            .body
             .transactions
             .iter()
             .map(|tx| {
@@ -741,9 +743,10 @@ mod tests {
                     logs: (0..2).map(|_| generators::random_log(&mut rng, None, Some(2))).collect(),
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        block.header.logs_bloom = logs_bloom(receipts.iter().flat_map(|receipt| &receipt.logs));
         Chain::new(
-            [block.try_recover().unwrap()],
+            [block.seal_slow().try_recover().unwrap()],
             ExecutionOutcome {
                 receipts: vec![receipts],
                 first_block: number,
@@ -1005,6 +1008,40 @@ mod tests {
         };
         assert_eq!(err.code(), ErrorCode::InvalidParams.code());
         assert_eq!(err.message(), "transactionReceipts filter exceeds max transaction hashes 1000");
+    }
+
+    #[reth_concurrency::test]
+    async fn log_subscription_preserves_indices_across_reorg() {
+        let (provider, mut writer) = test_provider();
+        let module = test_pubsub(provider, testing_pool()).into_rpc().remove_context();
+        let old = Arc::new(chain_with_logs(1));
+        let new = Arc::new(chain_with_logs(1));
+        // Match both logs of the last transaction in each block.
+        let addresses = [&old, &new]
+            .into_iter()
+            .flat_map(|chain| &chain.receipts_iter().last().unwrap().logs)
+            .map(|log| log.address)
+            .collect::<Vec<_>>();
+        let params = serde_json::json!(["logs", { "address": addresses }]).to_string();
+        let (id, mut logs) = subscribe(&module, &params).await;
+        writer.notify_canon_state(CanonStateNotification::Reorg {
+            old: old.clone(),
+            new: new.clone(),
+        });
+
+        for (chain, removed) in [(old, true), (new, false)] {
+            let hash = chain.transaction_hashes().last().unwrap();
+            for index in ["0x4", "0x5"] {
+                let notification: Value =
+                    serde_json::from_str(&next_notification(&mut logs).await).unwrap();
+                let log = &notification["params"]["result"];
+                assert_eq!(log["removed"], removed);
+                assert_eq!(log["transactionHash"], serde_json::json!(hash));
+                assert_eq!(log["transactionIndex"], "0x2");
+                assert_eq!(log["logIndex"], index);
+            }
+        }
+        unsubscribe(&module, &id).await;
     }
 
     #[reth_concurrency::test]
