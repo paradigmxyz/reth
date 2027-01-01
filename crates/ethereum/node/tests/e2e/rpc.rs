@@ -150,8 +150,11 @@ async fn test_bal_prewarming_for_transaction_replay() -> eyre::Result<()> {
             .build_single()
             .await?;
         let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+        // Reads slot 0 and stores 2 in slot 1: `PUSH0 SLOAD POP PUSH1 2 PUSH1 1 SSTORE`.
         let first = provider
-            .send_transaction(TransactionRequest::default().to(Address::ZERO).value(U256::ONE))
+            .send_transaction(
+                TransactionRequest::default().with_deploy_code(bytes!("5f54506002600155")),
+            )
             .await?;
         let second = provider
             .send_transaction(TransactionRequest::default().to(Address::ZERO).value(U256::from(2)))
@@ -187,8 +190,20 @@ async fn test_bal_prewarming_for_transaction_replay() -> eyre::Result<()> {
                 );
             }
         }
-        let bal: BlockAccessList = client.request("eth_getBlockAccessList", (block_hash,)).await?;
-        assert!(!bal.is_empty());
+        let json: serde_json::Value =
+            client.request("eth_getBlockAccessList", (block_hash,)).await?;
+        let bal: BlockAccessList = serde_json::from_value(json.clone())?;
+        // Compare the raw JSON, since decoding also accepts slots and values without padding.
+        let contract = wallet.signer(0).address().create(0);
+        let index = bal.iter().position(|account| account.address == contract).unwrap();
+        assert_eq!(json[index]["storageReads"], serde_json::json!([B256::ZERO]));
+        assert_eq!(
+            json[index]["storageChanges"],
+            serde_json::json!([{
+                "key": B256::with_last_byte(1),
+                "changes": [{ "index": "0x1", "value": B256::with_last_byte(2) }],
+            }])
+        );
         let raw: Bytes = client.request("debug_getRawBlockAccessList", (block_hash,)).await?;
         assert_eq!(raw.as_ref(), alloy_rlp::encode(&bal));
         let (_, cached_bal) = cache.get_recovered_block_and_maybe_bal(block_hash).await?.unwrap();
