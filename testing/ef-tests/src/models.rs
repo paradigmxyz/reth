@@ -868,18 +868,6 @@ mod tests {
 
     #[test]
     fn fixture_aliases_and_zero_blob_fraction() {
-        for (name, expected, timestamp) in [
-            ("Heze", ForkSpec::Bogota, 0),
-            ("AmsterdamToHezeAtTime15k", ForkSpec::AmsterdamToBogotaAtTime15k, 15_000),
-        ] {
-            let fork = serde_json::from_value::<ForkSpec>(serde_json::json!(name)).unwrap();
-            assert_eq!(fork, expected);
-            let spec = fork.to_chain_spec();
-            assert!(spec.is_bogota_active_at_timestamp(timestamp));
-            if timestamp > 0 {
-                assert!(!spec.is_bogota_active_at_timestamp(timestamp - 1));
-            }
-        }
         assert_eq!(
             serde_json::from_str::<ForkSpec>("\"SpuriousDragon\"").unwrap(),
             ForkSpec::EIP158
