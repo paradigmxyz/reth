@@ -11,13 +11,14 @@ pub(crate) fn run_tui<T>(
     run: impl FnOnce(&mut DefaultTerminal) -> eyre::Result<T>,
 ) -> eyre::Result<T> {
     enable_raw_mode()?;
+    // Restore input before dropping the terminal. Cursor cleanup can panic on broken pipes.
+    let mut terminal = None;
     let result = (|| {
         execute!(stdout(), EnterAlternateScreen)?;
-        let mut terminal = DefaultTerminal::new(CrosstermBackend::new(stdout()))?;
-        run(&mut terminal)
+        run(terminal.insert(DefaultTerminal::new(CrosstermBackend::new(stdout()))?))
     })();
 
-    // A broken output pipe must not prevent restoring input or mask the original error.
+    // Try both cleanup steps and prefer the original error if both return errors.
     let restore = disable_raw_mode().and(execute!(stdout(), LeaveAlternateScreen, Show));
     let value = result?;
     restore?;

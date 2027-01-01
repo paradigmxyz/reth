@@ -299,17 +299,29 @@ fn db_list_restores_terminal_on_broken_pipe() {
     let datadir = dir.path().to_str().unwrap();
     reth_ok(&["init", "--chain", "dev", "--datadir", datadir]);
 
-    // Run inside a fresh PTY with no reader for the alternate screen escape sequence.
+    // Break the pipe during setup, then after the first frame hides the cursor.
     let probe = r#"
-        stty echo icanon isig || exit 2
+        stty echo icanon isig rows 24 cols 80 || exit 2
+        restored() {
+            test "$(stty -a | tr ' ;' '\n' | grep -Ecx 'echo|icanon|isig')" = 3
+        }
         "$RETH" db --chain dev --datadir "$DB" list HeaderNumbers | true
-        test "$(stty -a | tr ' ;' '\n' | grep -Ecx 'echo|icanon|isig')" = 3
+        restored || exit 2
+
+        # Close both output streams as soon as the terminal sends ESC[?25l.
+        "$RETH" db --chain dev --datadir "$DB" list HeaderNumbers 2>&1 | (
+            while IFS= read -r -t 10 -d l seq; do
+                case "$seq" in *'[?25') exit 0 ;; esac
+            done
+            exit 1
+        ) || exit 3
+        restored
     "#;
     let mut script = Command::new("script");
     #[cfg(target_os = "linux")]
-    script.env("SHELL", "/bin/sh").args(["-qec", probe, "/dev/null"]);
+    script.env("SHELL", "/bin/bash").args(["-qec", probe, "/dev/null"]);
     #[cfg(target_os = "macos")]
-    script.args(["-q", "/dev/null", "sh", "-c", probe]);
+    script.args(["-q", "/dev/null", "bash", "-c", probe]);
     let output = script
         .env("RUST_BACKTRACE", "0")
         .env("RETH", RETH)
