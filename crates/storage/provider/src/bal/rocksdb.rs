@@ -156,6 +156,10 @@ impl std::fmt::Debug for RocksDBBalStore {
 }
 
 impl BalStore for RocksDBBalStore {
+    fn persisted_retention_distance(&self) -> Option<u64> {
+        Some(self.retention_distance)
+    }
+
     fn insert(&self, block: NumHash, bal: RawBal) -> ProviderResult<()> {
         self.buffer.write().insert(block, bal);
         Ok(())
@@ -521,6 +525,7 @@ mod tests {
     fn prune_caps_retention_at_bodies_distance() {
         let (_dir, store) = test_store();
         let store = store.with_bodies_prune_mode(Some(PruneMode::Distance(10)), 100);
+        assert_eq!(store.persisted_retention_distance(), Some(10));
         let old = NumHash::new(1, B256::with_last_byte(1));
         let retained = NumHash::new(2, B256::with_last_byte(2));
         let retained_bal = Bytes::from_static(&[0xc1, 0x02]);
@@ -535,11 +540,11 @@ mod tests {
 
         let (_dir, store) = test_store();
         let store = store.with_bodies_prune_mode(Some(PruneMode::Full), 100);
-        assert_eq!(store.retention_distance, 100);
+        assert_eq!(store.persisted_retention_distance(), Some(100));
 
         let (_dir, store) = test_store();
         let store = store.with_bodies_prune_mode(Some(PruneMode::Distance(u64::MAX)), 100);
-        assert_eq!(store.retention_distance, BAL_RETENTION_PERIOD_SLOTS);
+        assert_eq!(store.persisted_retention_distance(), Some(BAL_RETENTION_PERIOD_SLOTS));
     }
 
     #[reth_concurrency::test]

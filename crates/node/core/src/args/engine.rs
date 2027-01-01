@@ -14,7 +14,11 @@ use reth_engine_primitives::{
     DEFAULT_MULTIPROOF_TASK_CHUNK_SIZE, DEFAULT_NUM_STATE_MASKING_BLOCKS,
     MIN_PERSISTENCE_BACKPRESSURE_THRESHOLD,
 };
-use std::{num::NonZeroUsize, sync::OnceLock, time::Duration};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    sync::OnceLock,
+    time::Duration,
+};
 
 use crate::node_config::{
     DEFAULT_CROSS_BLOCK_CACHE_SIZE_MB, DEFAULT_MEMORY_BLOCK_BUFFER_TARGET,
@@ -556,6 +560,10 @@ pub struct EngineArgs {
     )]
     pub suppress_persistence_during_build: bool,
 
+    /// Backfill missing BALs within this distance of the canonical head, capped by BAL retention.
+    #[arg(long = "engine.bal-backfill-distance", value_name = "BLOCKS")]
+    pub bal_backfill_distance: Option<NonZeroU64>,
+
     /// Disable BAL (Block Access List, EIP-7928) based parallel execution.
     #[arg(long = "engine.disable-bal-parallel-execution", default_value_t = DefaultEngineValues::get_global().bal_parallel_execution_disabled)]
     pub bal_parallel_execution_disabled: bool,
@@ -664,6 +672,7 @@ impl Default for EngineArgs {
             bal_parallel_execution_disabled,
             bal_parallel_state_root_disabled,
             disable_bal_batch_io: false,
+            bal_backfill_distance: None,
             prewarm_reuse: false,
             #[cfg(feature = "trie-debug")]
             proof_jitter: None,
@@ -840,6 +849,21 @@ mod tests {
     }
 
     #[test]
+    fn bal_backfill_distance_is_opt_in_and_rejects_zero() {
+        let args = CommandParser::<EngineArgs>::parse_from(["reth"]).args;
+        assert_eq!(args.bal_backfill_distance, None);
+
+        let err = CommandParser::<EngineArgs>::try_parse_from([
+            "reth",
+            "--engine.bal-backfill-distance",
+            "0",
+        ])
+        .err()
+        .expect("zero distance must be rejected");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
     fn txpool_prewarming_is_disabled_by_default_and_can_be_enabled() {
         let args = CommandParser::<EngineArgs>::parse_from(["reth"]).args;
         assert!(!args.txpool_prewarming_enabled);
@@ -982,6 +1006,7 @@ mod tests {
             share_execution_cache_with_payload_builder: false,
             share_sparse_trie_with_payload_builder: false,
             suppress_persistence_during_build: false,
+            bal_backfill_distance: NonZeroU64::new(128),
             bal_parallel_execution_disabled: true,
             bal_parallel_state_root_disabled: true,
             disable_bal_batch_io: true,
@@ -994,6 +1019,8 @@ mod tests {
             "reth",
             "--engine.persistence-threshold",
             "100",
+            "--engine.bal-backfill-distance",
+            "128",
             "--engine.persistence-backpressure-threshold",
             "101",
             "--engine.memory-block-buffer-target",

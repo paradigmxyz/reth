@@ -12,9 +12,10 @@ use crate::{
 };
 use alloy_consensus::BlockHeader;
 use futures::{stream::FusedStream, stream_select, FutureExt, StreamExt};
-use reth_chain_state::{CanonicalInMemoryStateWriter, InMemoryState};
+use reth_chain_state::{CanonStateSubscriptions, CanonicalInMemoryStateWriter, InMemoryState};
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_db::{database_metrics::DatabaseMetrics, Database};
+use reth_downloaders::bal::BalBackfill;
 use reth_engine_tree::{
     chain::{ChainEvent, FromOrchestrator},
     engine::{EngineApiKind, EngineApiRequest, EngineRequestHandler},
@@ -38,7 +39,7 @@ use reth_node_events::node;
 use reth_node_metrics::recorder::install_prometheus_recorder;
 use reth_provider::{
     providers::{BlockchainProvider, NodeTypesForProvider},
-    BlockNumReader, StorageSettingsCache,
+    BalProvider, BlockNumReader, StorageSettingsCache,
 };
 use reth_rpc_layer::JwtSecret;
 use reth_storage_overlay::OverlayManager;
@@ -217,6 +218,20 @@ impl<B> EngineNodeLauncher<B> {
 
         // The new engine writes directly to static files. This ensures that they're up to the tip.
         pipeline.move_to_static_files()?;
+
+        let bal_store = ctx.provider_factory().bal_store();
+        if let Some(distance) = node_config.engine.bal_backfill_distance &&
+            let Some(retention) = bal_store.persisted_retention_distance()
+        {
+            let heads = ctx.blockchain_db().subscribe_to_canonical_state();
+            let backfill = BalBackfill::new(
+                ctx.blockchain_db().clone(),
+                bal_store.clone(),
+                network_client.clone(),
+                distance.get().min(retention),
+            );
+            ctx.task_executor().spawn_blocking_task(backfill.run(heads));
+        }
 
         let pipeline_events = pipeline.events();
 
