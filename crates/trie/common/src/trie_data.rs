@@ -3,15 +3,15 @@
 //! Provides a no-std compatible [`LazyTrieData`] type for lazily initialized
 //! trie-related data containing sorted hashed state and trie updates.
 
-use crate::{
-    updates::{TrieUpdates, TrieUpdatesSorted},
-    HashedPostState, HashedPostStateSorted,
-};
+use crate::{updates::TrieUpdatesSorted, HashedPostStateSorted};
 use alloc::sync::Arc;
 use core::fmt;
 use reth_concurrency::sync::OnceLock;
 
-#[cfg(feature = "rayon")]
+#[cfg(feature = "std")]
+use crate::{updates::TrieUpdates, HashedPostState};
+
+#[cfg(all(feature = "std", feature = "rayon"))]
 use reth_concurrency::sync::rayon;
 
 /// Container for sorted trie data: hashed state and trie updates.
@@ -102,6 +102,20 @@ impl LazyTrieData {
     /// The caller must arrange for `LazyTrieDataProducer::compute_and_publish` to run before or
     /// concurrently with access to the handle. Access blocks until publication; dropping the
     /// producer without publishing leaves access blocked indefinitely.
+    ///
+    /// ```
+    /// use reth_trie_common::{
+    ///     updates::TrieUpdates, HashedPostState, LazyTrieData, LazyTrieDataProducer,
+    /// };
+    /// use std::sync::Arc;
+    ///
+    /// let (trie_data, producer): (LazyTrieData, LazyTrieDataProducer) = LazyTrieData::pending(
+    ///     Arc::new(HashedPostState::default()),
+    ///     Arc::new(TrieUpdates::default()),
+    /// );
+    /// let published = producer.compute_and_publish();
+    /// assert_eq!(trie_data.get(), &published);
+    /// ```
     #[cfg(feature = "std")]
     pub fn pending(
         hashed_state: Arc<HashedPostState>,
@@ -197,6 +211,7 @@ impl fmt::Debug for LazyTrieDataMode {
 ///
 /// The caller is responsible for running [`Self::compute_and_publish`]. Dropping the producer
 /// without publishing leaves pending accessors blocked indefinitely.
+#[cfg(feature = "std")]
 #[must_use = "LazyTrieDataProducer must be consumed with compute_and_publish to wake trie data waiters"]
 pub struct LazyTrieDataProducer {
     /// Shared result initialized exactly once by this producer.
@@ -205,12 +220,14 @@ pub struct LazyTrieDataProducer {
     inputs: PendingInputs,
 }
 
+#[cfg(feature = "std")]
 impl fmt::Debug for LazyTrieDataProducer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LazyTrieDataProducer").field("inputs", &self.inputs).finish_non_exhaustive()
     }
 }
 
+#[cfg(feature = "std")]
 impl LazyTrieDataProducer {
     /// Computes sorted trie data, publishes it to waiters, and returns it to the task owner.
     pub fn compute_and_publish(self) -> SortedTrieData {
@@ -254,6 +271,7 @@ impl LazyTrieDataProducer {
 }
 
 /// Inputs kept while a deferred trie computation is pending.
+#[cfg(feature = "std")]
 #[derive(Clone, Debug)]
 struct PendingInputs {
     /// Unsorted hashed post-state from execution.
