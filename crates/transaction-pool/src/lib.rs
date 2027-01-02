@@ -507,6 +507,28 @@ where
         results.pop().expect("result length is the same as the input")
     }
 
+    async fn add_transaction_without_replacement(
+        &self,
+        origin: TransactionOrigin,
+        transaction: Self::Transaction,
+    ) -> PoolResult<AddedTransactionOutcome> {
+        if self
+            .get_transaction_by_sender_and_nonce(
+                transaction.sender(),
+                alloy_consensus::Transaction::nonce(&transaction),
+            )
+            .is_some()
+        {
+            return Err(crate::error::PoolError::other(
+                *transaction.hash(),
+                "specify the nonce to replace the sender's pending transaction",
+            ))
+        }
+        // Insertion checks active and withdrawn slots again after validation.
+        let tx = self.pool.validator().validate_transaction(origin, transaction).await;
+        self.pool.add_transaction_without_replacement(origin, tx)
+    }
+
     async fn add_transactions(
         &self,
         origin: TransactionOrigin,

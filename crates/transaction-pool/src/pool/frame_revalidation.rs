@@ -53,17 +53,16 @@ impl<T: PoolTransaction> FrameRevalidationQueue<T> {
         self.transactions.remove(&hash)
     }
 
-    #[cfg(test)]
     pub(super) fn contains_sender(&self, sender: Address) -> bool {
         self.senders.contains_key(&sender)
     }
 
-    /// Only a same-nonce replacement can supersede a candidate being revalidated.
-    pub(super) fn contains_other_nonce(&self, sender: Address, nonce: u64) -> bool {
-        self.senders
-            .get(&sender)
-            .and_then(|hash| self.transactions.get(hash))
-            .is_some_and(|transaction| transaction.nonce() != nonce)
+    pub(super) fn get_by_sender_and_nonce(
+        &self,
+        sender: Address,
+        nonce: u64,
+    ) -> Option<&Arc<ValidPoolTransaction<T>>> {
+        self.transactions.get(self.senders.get(&sender)?).filter(|tx| tx.nonce() == nonce)
     }
 
     pub(super) fn cancel_replaced(

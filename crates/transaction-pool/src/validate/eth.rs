@@ -126,7 +126,7 @@ pub struct EthTransactionValidator<Client, T, Evm> {
     eip2718: bool,
     /// Fork indicator whether we are using EIP-1559 type transactions.
     eip1559: bool,
-    /// Fork indicator whether we are using EIP-4844 blob transactions.
+    /// Whether blob transactions are enabled, including frames carrying blobs.
     eip4844: bool,
     /// Fork indicator whether we are using EIP-7702 type transactions.
     eip7702: bool,
@@ -276,7 +276,7 @@ impl<Client, Tx, Evm> EthTransactionValidator<Client, Tx, Evm> {
         self.eip1559
     }
 
-    /// Returns if there are EIP-4844 blob transactions
+    /// Returns whether blob transactions are enabled, including frames carrying blobs.
     pub const fn eip4844(&self) -> bool {
         self.eip4844
     }
@@ -545,8 +545,8 @@ where
             EIP1559_TX_TYPE_ID if !self.eip1559 => {
                 return Err(InvalidTransactionError::Eip1559Disabled.into())
             }
-            // Reject blob transactions.
-            EIP4844_TX_TYPE_ID if !self.eip4844 => {
+            // Blob support also controls frames carrying blobs.
+            _ if !self.eip4844 && transaction.is_blob_transaction() => {
                 return Err(InvalidTransactionError::Eip4844Disabled.into())
             }
             // Reject EIP-7702 transactions.
@@ -1294,7 +1294,7 @@ pub struct EthTransactionValidatorBuilder<Client, Evm> {
     eip2718: bool,
     /// Whether using EIP-1559 type transactions is allowed
     eip1559: bool,
-    /// Whether using EIP-4844 type transactions is allowed
+    /// Whether blob transactions are enabled, including frames carrying blobs.
     eip4844: bool,
     /// Whether using EIP-7702 type transactions is allowed
     eip7702: bool,
@@ -1497,12 +1497,13 @@ impl<Client, Evm> EthTransactionValidatorBuilder<Client, Evm> {
         self
     }
 
-    /// Disables the support for EIP-4844 transactions.
+    /// Disables pool admission of blob transactions, including frames carrying blobs.
+    /// This does not disable network fetching or cell verification.
     pub const fn no_eip4844(self) -> Self {
         self.set_eip4844(false)
     }
 
-    /// Set the support for EIP-4844 transactions.
+    /// Sets support for blob transactions, including frames carrying blobs.
     pub const fn set_eip4844(mut self, eip4844: bool) -> Self {
         self.eip4844 = eip4844;
         self
@@ -2303,16 +2304,29 @@ mod tests {
 
     #[reth_concurrency::test]
     fn blob_count_obeys_active_limit() {
-        let provider = mock_provider();
-        let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
-            .set_bogota(true)
-            .set_cancun(true)
-            .build(InMemoryBlobStore::default());
+        let builder = || {
+            EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
+                .set_bogota(true)
+                .set_cancun(true)
+        };
+        let validator = builder().build(InMemoryBlobStore::default());
+        let disabled = builder().no_eip4844().build(InMemoryBlobStore::default());
         validator.fork_tracker.max_blob_count.store(1, std::sync::atomic::Ordering::Relaxed);
         let sender = Address::repeat_byte(0x41);
         for count in [0, 1] {
             let transaction = eip8141_tx_with_blobs(validator.chain_id(), sender, count);
             validator.validate_stateless(TransactionOrigin::Local, &transaction).unwrap();
+            let result = disabled.validate_stateless(TransactionOrigin::Local, &transaction);
+            if count == 0 {
+                result.unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(InvalidPoolTransactionError::Consensus(
+                        InvalidTransactionError::Eip4844Disabled
+                    ))
+                ));
+            }
         }
         let transaction = eip8141_tx_with_blobs(validator.chain_id(), sender, 2);
         assert!(matches!(
@@ -2342,6 +2356,12 @@ mod tests {
             );
             let error =
                 validator.validate_stateless(TransactionOrigin::External, &pooled).unwrap_err();
+            assert!(matches!(
+                disabled.validate_stateless(TransactionOrigin::External, &pooled),
+                Err(InvalidPoolTransactionError::Consensus(
+                    InvalidTransactionError::Eip4844Disabled
+                ))
+            ));
             assert_eq!(
                 PoolError::new(*pooled.hash(), error).is_bad_transaction(),
                 count != 1,
