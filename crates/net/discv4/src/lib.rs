@@ -1538,9 +1538,7 @@ impl Discv4Service {
         echo_hash
     }
 
-    /// Sends an enr request message to the node's UDP address.
-    ///
-    /// Returns the echo hash of the ping message.
+    /// Sends an ENR request to the node's UDP address.
     pub(crate) fn send_enr_request(&mut self, node: NodeRecord) {
         if !self.config.enable_eip868 {
             return
@@ -1550,9 +1548,10 @@ impl Discv4Service {
 
         trace!(target: "discv4", ?enr_request, "sending enr request");
         let echo_hash = self.send_packet(Message::EnrRequest(enr_request), remote_addr);
+        let destination = remote_addr.ip().to_canonical();
 
         self.pending_enr_requests
-            .insert(node.id, EnrRequestState { sent_at: Instant::now(), echo_hash });
+            .insert(node.id, EnrRequestState { sent_at: Instant::now(), echo_hash, destination });
     }
 
     /// Message handler for an incoming `Pong`.
@@ -1649,13 +1648,15 @@ impl Discv4Service {
         trace!(target: "discv4", ?remote_addr, ?msg, "received ENR response");
         let Some(request) = self.pending_enr_requests.get(&id) else { return };
 
-        // A delayed response to an earlier request must not consume its replacement.
-        // Also ensure the ENR's public key matches the expected node id.
-        if request.echo_hash != msg.request_hash || id != pk2id(&msg.enr.public_key()) {
+        // The request hash does not bind the destination, and the UDP source can be spoofed.
+        let ip = request.destination;
+        if remote_addr.ip().to_canonical() != ip ||
+            request.echo_hash != msg.request_hash ||
+            id != pk2id(&msg.enr.public_key())
+        {
             return
         }
 
-        let ip = remote_addr.ip().to_canonical();
         let bonded = self.has_bond(id, ip);
         let key = kad_key(id);
         let mut entry = self.kbuckets.entry(&key);
@@ -2810,8 +2811,10 @@ impl CachedFindNode {
 struct EnrRequestState {
     // Timestamp when the request was sent.
     sent_at: Instant,
-    // Hash sent in the Ping request
+    // Hash of the ENR request.
     echo_hash: B256,
+    // Canonical IP address the request was sent to.
+    destination: IpAddr,
 }
 
 /// Stored node info.
@@ -4690,15 +4693,22 @@ mod tests {
 
         // Even with the same hash, only the new IP can answer after its pong.
         let pong = Pong { to, echo: service.pending_pings[&id].echo_hash, expire, enr_sq };
-        service.on_pong(pong, "[::ffff:127.0.0.2]:30303".parse().unwrap(), id);
+        let mapped = "[::ffff:127.0.0.2]:30303".parse().unwrap();
+        service.on_pong(pong, mapped, id);
         assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Added(r)) if r == new));
         assert_eq!(reply(&mut service, old.udp_addr()), empty);
-        assert_eq!(reply(&mut service, new.udp_addr()), Ok((new, fork)));
+        assert_eq!(reply(&mut service, mapped), Ok((new, fork)));
 
-        // A fresh IPv4 entry can reuse the mapped pong.
+        // Even a bonded source cannot answer a request sent to another IP.
         assert!(service.remove_node(id));
         assert!(service.add_node(new));
-        service.send_enr_request(new);
+        service.send_enr_request(old);
+        assert_eq!(reply(&mut service, new.udp_addr()), empty);
+        assert!(service.pending_enr_requests.contains_key(&id));
+        assert_eq!(service.on_entry(id, |node| node.fork_id), Some(None));
+
+        // A fresh IPv4 entry can reuse the mapped pong.
+        service.send_enr_request(NodeRecord::new(mapped, id));
         assert_eq!(reply(&mut service, new.udp_addr()), Ok((new, fork)));
     }
 
