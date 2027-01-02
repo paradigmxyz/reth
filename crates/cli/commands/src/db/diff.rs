@@ -1,4 +1,5 @@
 use clap::Parser;
+use itertools::{EitherOrBoth, Itertools};
 use reth_db::{open_db_read_only, tables_to_generic, DatabaseEnv};
 use reth_db_api::{
     cursor::DbCursorRO,
@@ -186,7 +187,7 @@ where
     let mut secondary_zip_cursor =
         secondary_tx.cursor_read::<T>().expect("Was not able to obtain a cursor.");
     let secondary_walker = secondary_zip_cursor.walk(None)?;
-    let zipped_cursor = primary_walker.zip(secondary_walker);
+    let zipped_cursor = primary_walker.zip_longest(secondary_walker);
 
     // initialize the cursors for seeking when we are cross checking elements
     let mut primary_cursor =
@@ -197,13 +198,24 @@ where
 
     let mut result = TableDiffResult::default();
 
-    // this loop will walk both tables, cross-checking for the element in the other table.
-    // it basically just loops through both tables at the same time. if the keys are different, it
-    // will check each key in the other table. if the keys are the same, it will compare the
-    // values
-    for (primary_entry, secondary_entry) in zipped_cursor {
-        let (primary_key, primary_value) = primary_entry?;
-        let (secondary_key, secondary_value) = secondary_entry?;
+    // Continue checking both walkers after one is exhausted. An entry in the remaining walker
+    // can still match an earlier key from the other table.
+    for entries in zipped_cursor {
+        let ((primary_key, primary_value), (secondary_key, secondary_value)) = match entries {
+            EitherOrBoth::Both(primary, secondary) => (primary?, secondary?),
+            EitherOrBoth::Left(primary) => {
+                let (key, value) = primary?;
+                let other = secondary_cursor.seek_exact(key.clone())?.map(|(_, value)| value);
+                result.try_push_discrepancy::<T>(key, Some(value), other);
+                continue
+            }
+            EitherOrBoth::Right(secondary) => {
+                let (key, value) = secondary?;
+                let other = primary_cursor.seek_exact(key.clone())?.map(|(_, value)| value);
+                result.try_push_discrepancy::<T>(key, other, Some(value));
+                continue
+            }
+        };
 
         if primary_key != secondary_key {
             // if the keys are different, we need to check if the key is in the other table
@@ -252,8 +264,7 @@ struct TableDiffElement<T: Table> {
     second: T::Value,
 }
 
-/// The diff result for an entire table, with elements already formatted for the report. If the
-/// tables had the same number of elements, there will be no extra elements.
+/// The diff result for an entire table, with elements already formatted for the report.
 ///
 /// Both maps are keyed by the encoded table key, which sorts in database order.
 #[derive(Default)]
@@ -326,4 +337,39 @@ enum ExtraTableElement<T: Table> {
     /// The extra element that is in the second table
     #[expect(dead_code)]
     Second { key: T::Key, value: T::Value },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::B256;
+    use reth_db::{tables::CanonicalHeaders, test_utils::create_test_rw_db};
+    use reth_db_api::transaction::DbTxMut;
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn diff_reports_extra_rows_at_the_end_of_either_table() {
+        let short = create_test_rw_db();
+        let long = create_test_rw_db();
+        short.update(|tx| tx.put::<CanonicalHeaders>(0, B256::ZERO)).unwrap().unwrap();
+        long.update(|tx| {
+            for number in 0..=2 {
+                tx.put::<CanonicalHeaders>(number, B256::ZERO)?;
+            }
+            Ok::<_, reth_db::DatabaseError>(())
+        })
+        .unwrap()
+        .unwrap();
+
+        let short = short.tx().unwrap();
+        let long = long.tx().unwrap();
+        for (primary, secondary) in [(&short, &long), (&long, &short)] {
+            let result = find_diffs_advanced::<CanonicalHeaders>(primary, secondary).unwrap();
+            assert!(result.discrepancies.is_empty());
+            assert_eq!(
+                result.extra_elements.keys().collect::<Vec<_>>(),
+                [&1u64.encode().into_vec(), &2u64.encode().into_vec()]
+            );
+        }
+    }
 }
