@@ -31,6 +31,7 @@ reth-prune.workspace = true
 reth-stages-api.workspace = true
 reth-storage-overlay = { workspace = true, features = ["rayon"] }
 reth-concurrency = { workspace = true, features = ["std"] }
+reth-db-api.workspace = true
 reth-tasks = { workspace = true, features = ["rayon"] }
 reth-trie-parallel.workspace = true
 reth-trie-sparse = { workspace = true, features = ["std", "metrics"] }
