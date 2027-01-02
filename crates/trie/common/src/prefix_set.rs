@@ -284,23 +284,8 @@ impl PrefixSet {
         }
 
         let keys = self.keys.as_deref().map(Vec::as_slice).unwrap_or_default();
-        while self.index > 0 && &keys[self.index] > prefix {
-            self.index -= 1;
-        }
-
-        for (idx, key) in keys[self.index..].iter().enumerate() {
-            if key.starts_with(prefix) {
-                self.index += idx;
-                return true
-            }
-
-            if key > prefix {
-                self.index += idx;
-                return false
-            }
-        }
-
-        false
+        let idx = Self::seek(&mut self.index, keys, prefix);
+        keys.get(idx).is_some_and(|key| key.starts_with(prefix))
     }
 
     /// Returns `true` if any key in the set falls within the given half-open range
@@ -313,25 +298,13 @@ impl PrefixSet {
         if self.all {
             return true
         }
+        if range.start >= range.end {
+            return false
+        }
 
         let keys = self.keys.as_deref().map(Vec::as_slice).unwrap_or_default();
-        while self.index > 0 && &keys[self.index] >= range.end {
-            self.index -= 1;
-        }
-
-        for (idx, key) in keys[self.index..].iter().enumerate() {
-            if key >= range.start && key < range.end {
-                self.index += idx;
-                return true
-            }
-
-            if key >= range.end {
-                self.index += idx;
-                return false
-            }
-        }
-
-        false
+        let idx = Self::seek(&mut self.index, keys, range.start);
+        keys.get(idx).is_some_and(|key| key < range.end)
     }
 
     /// Returns `true` if any key in the set is at or after `start`.
@@ -342,18 +315,43 @@ impl PrefixSet {
         }
 
         let keys = self.keys.as_deref().map(Vec::as_slice).unwrap_or_default();
-        while self.index > 0 && &keys[self.index] > start {
-            self.index -= 1;
-        }
+        let idx = Self::seek(&mut self.index, keys, start);
+        idx < keys.len()
+    }
 
-        for (idx, key) in keys[self.index..].iter().enumerate() {
-            if key >= start {
-                self.index += idx;
-                return true
+    /// Advances or rewinds `self.index` to the smallest index `i` such that `keys[i] >= target`,
+    /// or `keys.len()` if all keys are `< target`.
+    ///
+    /// Uses exponential (galloping) search starting from `self.index`, giving O(1) cost for
+    /// sequential/nearby lookups and O(log N) for large forward or backward jumps.
+    #[inline]
+    fn seek(index: &mut usize, keys: &[Nibbles], target: &Nibbles) -> usize {
+        let len = keys.len();
+        if len == 0 {
+            return 0;
+        }
+        let mut idx = (*index).min(len - 1);
+        let mut step = 1usize;
+        if &keys[idx] < target {
+            let mut lo = idx + 1;
+            while lo < len && &keys[lo] < target {
+                idx = lo;
+                lo = lo.saturating_add(step);
+                step <<= 1;
             }
+            let hi = lo.min(len);
+            idx = idx + 1 + keys[idx + 1..hi].partition_point(|k| k < target);
+        } else {
+            let mut hi = idx;
+            while idx > 0 && &keys[idx - 1] >= target {
+                hi = idx;
+                idx = idx.saturating_sub(step);
+                step <<= 1;
+            }
+            idx += keys[idx..hi].partition_point(|k| k < target);
         }
-
-        false
+        *index = idx;
+        idx
     }
 
     /// Returns an iterator over reference to _all_ nibbles regardless of cursor position.
@@ -516,5 +514,59 @@ mod tests {
         assert_eq!(frozen.storage_prefix_sets[&storage_account].slice(), &[storage_path]);
         assert!(frozen.destroyed_accounts.contains(&destroyed_account));
         assert_eq!(other.account_prefix_set.len(), 1);
+    }
+
+    #[test]
+    fn test_prefix_set_galloping_matches_reference() {
+        let mut ps_mut = PrefixSetMut::default();
+        let keys: Vec<Nibbles> = (0u8..128)
+            .step_by(3)
+            .map(|b| Nibbles::from_nibbles_unchecked([b >> 4, b & 0x0f, (b.wrapping_mul(7)) & 0x0f]))
+            .collect();
+        for k in &keys {
+            ps_mut.insert(*k);
+        }
+        // Also include a shorter key that is a strict prefix of a query.
+        let short_key = Nibbles::from_nibbles_unchecked([0x2]);
+        ps_mut.insert(short_key);
+
+        let mut ps = ps_mut.freeze();
+        let sorted = ps.slice().to_vec();
+
+        // Build a mixed sequence of queries: empty, past-the-end, backward jumps, forward jumps,
+        // exact hits, and misses.
+        let queries: Vec<Nibbles> = vec![
+            Nibbles::default(),
+            Nibbles::from_nibbles_unchecked([0xf, 0xf]),
+            Nibbles::from_nibbles_unchecked([0xf, 0xe]),
+            Nibbles::from_nibbles_unchecked([0x0, 0x0]),
+            Nibbles::from_nibbles_unchecked([0x2, 0x1]),
+            Nibbles::from_nibbles_unchecked([0x2]),
+            Nibbles::from_nibbles_unchecked([0x7, 0xd]),
+            Nibbles::from_nibbles_unchecked([0x0, 0x3]),
+            Nibbles::from_nibbles_unchecked([0x4, 0x2]),
+            Nibbles::from_nibbles_unchecked([0x8, 0x0]),
+            Nibbles::from_nibbles_unchecked([0x0, 0x1]),
+            Nibbles::from_nibbles_unchecked([0x3, 0x9]),
+        ];
+
+        for q in &queries {
+            let expected_contains = sorted.iter().any(|k| k.starts_with(q));
+            assert_eq!(ps.contains(q), expected_contains, "contains mismatch for {q:?}");
+
+            let expected_from = sorted.iter().any(|k| k >= q);
+            assert_eq!(ps.contains_from(q), expected_from, "contains_from mismatch for {q:?}");
+        }
+
+        for a in &queries {
+            for b in &queries {
+                let expected_range = sorted.iter().any(|k| k >= a && k < b);
+                assert_eq!(
+                    ps.contains_range(a..b),
+                    expected_range,
+                    "contains_range mismatch for {a:?}..{b:?}"
+                );
+            }
+        }
     }
 }
