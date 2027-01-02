@@ -4,7 +4,7 @@ use clap::{builder::RangedU64ValueParser, Parser};
 use eyre::WrapErr;
 use reth_chainspec::EthereumHardforks;
 use reth_db::{transaction::DbTx, DatabaseEnv};
-use reth_db_api::{database::Database, table::Table, RawValue, TableViewer, Tables};
+use reth_db_api::{database::Database, table::Table, RawTable, TableViewer, Tables};
 use reth_db_common::{DbTool, ListFilter};
 use reth_node_builder::{NodeTypes, NodeTypesWithDBAdapter};
 use tracing::error;
@@ -157,31 +157,42 @@ impl<N: NodeTypes> TableViewer<()> for ListTableViewer<'_, N> {
     type Error = eyre::Report;
 
     fn view<T: Table>(&self) -> Result<(), Self::Error> {
+        if self.args.raw {
+            return self.list(
+                &|filter| {
+                    let (rows, count) = self.tool.list::<RawTable<T>>(filter)?;
+                    let rows = rows
+                        .into_iter()
+                        .map(|(key, value)| Ok((key.key()?, value.into_value())))
+                        .collect::<eyre::Result<Vec<_>>>()?;
+                    Ok((serde_json::to_string_pretty(&rows)?, count))
+                },
+                &|filter, tx, skip_matches| {
+                    let (rows, matched) = filter.list_page::<RawTable<T>>(tx, skip_matches)?;
+                    let entries = rows
+                        .into_iter()
+                        .map(|(key, value)| {
+                            Ok((
+                                format!("{:?}", key.key()?),
+                                serde_json::to_string(value.raw_value())?,
+                            ))
+                        })
+                        .collect::<eyre::Result<_>>()?;
+                    Ok(Page { entries, matched })
+                },
+            )
+        }
         self.list(
             &|filter| {
-                let (list, count) = self.tool.list::<T>(filter)?;
-
-                let list = if self.args.raw {
-                    let list = list
-                        .into_iter()
-                        .map(|row| (row.0, RawValue::new(row.1).into_value()))
-                        .collect::<Vec<_>>();
-                    serde_json::to_string_pretty(&list)?
-                } else {
-                    serde_json::to_string_pretty(&list)?
-                };
-                Ok((list, count))
+                let (rows, count) = self.tool.list::<T>(filter)?;
+                Ok((serde_json::to_string_pretty(&rows)?, count))
             },
             &|filter, tx, skip_matches| {
                 let (rows, matched) = filter.list_page::<T>(tx, skip_matches)?;
                 let entries = rows
                     .into_iter()
                     .map(|(key, value)| {
-                        let value = if self.args.raw {
-                            serde_json::to_string(RawValue::<T::Value>::from(value).raw_value())
-                        } else {
-                            serde_json::to_string_pretty(&value)
-                        };
+                        let value = serde_json::to_string_pretty(&value);
                         (
                             format!("{key:?}"),
                             value.unwrap_or_else(|error| {

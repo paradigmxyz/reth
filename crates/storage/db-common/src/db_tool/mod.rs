@@ -192,7 +192,7 @@ impl ListFilter {
             }
             hits += 1;
             if index >= self.skip && hits > skip_matches && !self.only_count {
-                rows.push((T::Key::decode(&key)?, T::Value::decompress(&value)?));
+                rows.push((T::Key::decode_owned(key)?, T::Value::decompress_owned(value)?));
                 if rows.len() == self.len {
                     break
                 }
