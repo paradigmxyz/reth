@@ -1647,30 +1647,36 @@ impl Discv4Service {
     /// Handler for incoming `EnrResponse` message
     fn on_enr_response(&mut self, msg: EnrResponse, remote_addr: SocketAddr, id: PeerId) {
         trace!(target: "discv4", ?remote_addr, ?msg, "received ENR response");
-        let Entry::Occupied(request) = self.pending_enr_requests.entry(id) else { return };
+        let Some(request) = self.pending_enr_requests.get(&id) else { return };
 
         // A delayed response to an earlier request must not consume its replacement.
         // Also ensure the ENR's public key matches the expected node id.
-        if request.get().echo_hash != msg.request_hash || id != pk2id(&msg.enr.public_key()) {
+        if request.echo_hash != msg.request_hash || id != pk2id(&msg.enr.public_key()) {
             return
         }
-        request.remove();
 
+        let ip = remote_addr.ip().to_canonical();
+        let bonded = self.has_bond(id, ip);
         let key = kad_key(id);
-        let fork_id = msg.eth_fork_id();
-        let (record, old_fork_id, proven_record) = match self.kbuckets.entry(&key) {
-            BucketEntry::Present(mut entry, _) => {
-                let proven = entry.value_mut().update_tcp_port_from_enr(&msg.enr, remote_addr);
-                let id = entry.value_mut().update_with_fork_id(fork_id);
-                (entry.value().record, id, proven)
-            }
-            BucketEntry::Pending(mut entry, _) => {
-                let proven = entry.value_mut().update_tcp_port_from_enr(&msg.enr, remote_addr);
-                let id = entry.value_mut().update_with_fork_id(fork_id);
-                (entry.value().record, id, proven)
-            }
+        let mut entry = self.kbuckets.entry(&key);
+        let node = match &mut entry {
+            BucketEntry::Present(entry, _) => entry.value_mut(),
+            BucketEntry::Pending(entry, _) => entry.value_mut(),
             _ => return,
         };
+
+        // A fork ID alone can admit the stored address. Check it before caching the fork ID
+        // so a later response from the proven address is still announced.
+        if node.record.address.to_canonical() != ip || !(node.has_endpoint_proof || bonded) {
+            return
+        }
+        self.pending_enr_requests.remove(&id);
+
+        let fork_id = msg.eth_fork_id();
+        let proven_record = node.update_tcp_port_from_enr(&msg.enr, remote_addr);
+        let old_fork_id = node.update_with_fork_id(fork_id);
+        let record = node.record;
+
         // Announce the TCP port from the node's signed ENR, which may replace a referred one.
         if let Some(record) = proven_record {
             self.notify_updated(record, fork_id);
@@ -4647,6 +4653,65 @@ mod tests {
                 Ok(DiscoveryUpdate::EnrForkId(r, fork)) if r == record && fork == fork_id
             ));
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn test_enr_from_old_ip_does_not_announce_unproven_address() {
+        let (_, mut service) = create_discv4().await;
+        let (egress, _packets) = mpsc::channel(8);
+        service.egress = egress;
+        let key = SecretKey::new(&mut rand::rng());
+        let old = NodeRecord::from_secret_key("127.0.0.1:30303".parse().unwrap(), &key);
+        let id = old.id;
+        let new = NodeRecord::new("127.0.0.2:30303".parse().unwrap(), id);
+        let fork = ForkId { hash: ForkHash([1, 2, 3, 4]), next: 0 };
+        let enr = Enr::builder().add_value("eth", &EnrForkIdEntry::from(fork)).build(&key).unwrap();
+        let reply = |service: &Discv4Service| EnrResponse {
+            request_hash: service.pending_enr_requests[&id].echo_hash,
+            enr: enr.clone(),
+        };
+
+        // The old IP is still bonded when a referral inserts the same ID at a new IP.
+        service.received_pongs.on_pong(id, old.address);
+        assert!(service.add_node(new));
+        let mut updates = service.update_stream().into_inner();
+        let ping = Ping {
+            from: old.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: Some(enr.seq()),
+        };
+        service.on_ping(ping, old.udp_addr(), id, B256::random());
+        let response = reply(&service);
+        service.on_enr_response(response.clone(), old.udp_addr(), id);
+        service.on_enr_response(response, new.udp_addr(), id);
+        assert_matches::assert_matches!(updates.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        // The same fork must still be announced once the new IP answers its own ping.
+        let mut pong = make_pong(&service, service.pending_pings[&id].echo_hash);
+        pong.enr_sq = Some(enr.seq());
+        service.on_pong(pong, new.udp_addr(), id);
+        assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Added(r)) if r == new));
+
+        // An old-IP response with the same hash must not consume the new request.
+        service.on_enr_response(reply(&service), old.udp_addr(), id);
+        assert_matches::assert_matches!(updates.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        service.on_enr_response(reply(&service), new.udp_addr(), id);
+        assert!(matches!(
+            updates.try_recv(),
+            Ok(DiscoveryUpdate::EnrForkId(r, f)) if r == new && f == fork
+        ));
+
+        // A fresh entry at the same IP can still use its recent bond.
+        assert!(service.remove_node(id));
+        assert!(service.add_node(new));
+        service.send_enr_request(new);
+        let mut updates = service.update_stream().into_inner();
+        service.on_enr_response(reply(&service), new.udp_addr(), id);
+        assert!(matches!(
+            updates.try_recv(),
+            Ok(DiscoveryUpdate::EnrForkId(r, f)) if r == new && f == fork
+        ));
     }
 
     #[reth_concurrency::test]
