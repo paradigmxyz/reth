@@ -164,6 +164,126 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
     Ok(())
 }
 
+/// Scenario coverage:
+/// 1. A first sync ends at the first Cancun block, whose state root is wrong. The pipeline unwinds
+///    to genesis instead of failing, and syncs the valid block afterwards.
+/// 2. While the preimage DB exists, a pre-Cancun block above genesis can be unwound to and
+///    re-executed.
+#[reth_concurrency::test(flavor = "multi_thread")]
+async fn test_pipeline_v2_unwinds_across_cancun_with_preimages() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let scenario = setup_selfdestruct_scenario()?;
+    let (pipeline_provider_factory, pipeline_genesis) =
+        init_v2_pipeline_provider_factory(scenario.chain_spec.clone())?;
+
+    let mut bad_blocks = scenario.blocks.clone();
+    let (mut header, body) = bad_blocks.pop().expect("block 3 should exist").split_header_body();
+    header.state_root = B256::repeat_byte(0x66);
+    bad_blocks.push(SealedBlock::seal_parts(header, body));
+
+    run_pipeline_range(
+        pipeline_provider_factory.clone(),
+        create_file_client_from_blocks(bad_blocks),
+        pipeline_genesis.clone(),
+        1..=3,
+        3,
+    )
+    .await?;
+    assert_eq!(pipeline_provider_factory.provider()?.last_block_number()?, 0);
+
+    let mut pipeline = run_pipeline_range(
+        pipeline_provider_factory.clone(),
+        create_file_client_from_blocks(scenario.blocks.clone()),
+        pipeline_genesis,
+        1..=3,
+        3,
+    )
+    .await?;
+    let provider = pipeline_provider_factory.provider()?;
+    assert_eq!(provider.last_block_number()?, 3);
+    assert_preimage_rows_for_provider(&provider, &scenario.expected_slots)?;
+    assert_destroyed_changeset_entries(&provider, scenario.selfdestruct_contract)?;
+    drop(provider);
+
+    pipeline.unwind(1, None)?;
+    drop(pipeline);
+    let local_head =
+        pipeline_provider_factory.sealed_header(1)?.expect("block 1 header should exist");
+    run_pipeline_range(
+        pipeline_provider_factory.clone(),
+        create_file_client_from_blocks(scenario.blocks),
+        local_head,
+        2..=3,
+        3,
+    )
+    .await?;
+    let provider = pipeline_provider_factory.provider()?;
+    assert_eq!(provider.last_block_number()?, 3);
+    assert_destroyed_changeset_entries(&provider, scenario.selfdestruct_contract)?;
+
+    Ok(())
+}
+
+/// Scenario coverage:
+/// 1. After a batch starting in Cancun removed the preimage DB, an unwind to a pre-Cancun block
+///    above genesis is rejected.
+/// 2. An unwind to genesis succeeds, and re-execution rebuilds the preimages, including the slot
+///    that only the genesis allocation contains.
+#[reth_concurrency::test(flavor = "multi_thread")]
+async fn test_pipeline_v2_unwinds_across_cancun_to_genesis_without_preimages() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let scenario = setup_selfdestruct_scenario()?;
+    let (pipeline_provider_factory, pipeline_genesis) =
+        init_v2_pipeline_provider_factory(scenario.chain_spec.clone())?;
+
+    run_pipeline_range(
+        pipeline_provider_factory.clone(),
+        create_file_client_from_blocks(scenario.blocks[..2].to_vec()),
+        pipeline_genesis.clone(),
+        1..=2,
+        2,
+    )
+    .await?;
+    let local_head =
+        pipeline_provider_factory.sealed_header(2)?.expect("block 2 header should exist");
+    let mut pipeline = run_pipeline_range(
+        pipeline_provider_factory.clone(),
+        create_file_client_from_blocks(scenario.blocks.clone()),
+        local_head,
+        3..=3,
+        3,
+    )
+    .await?;
+    let preimage_path = pipeline_provider_factory.provider()?.storage_path().join("preimage");
+    assert!(!preimage_path.exists(), "preimage dir should be removed after post-Cancun execution");
+
+    assert_eq!(
+        pipeline.unwind(1, None).unwrap_err().to_string(),
+        "execution unwind across Cancun activation boundary is not allowed: checkpoint block #3 \
+         (ts=36) is Cancun-active but unwind target #1 (ts=12) is pre-Cancun"
+    );
+    assert_eq!(pipeline_provider_factory.provider()?.last_block_number()?, 3);
+
+    pipeline.unwind(0, None)?;
+    drop(pipeline);
+    run_pipeline_range(
+        pipeline_provider_factory.clone(),
+        create_file_client_from_blocks(scenario.blocks),
+        pipeline_genesis,
+        1..=3,
+        3,
+    )
+    .await?;
+    let provider = pipeline_provider_factory.provider()?;
+    assert_eq!(provider.last_block_number()?, 3);
+    assert_preimage_rows_for_provider(&provider, &scenario.expected_slots)?;
+    assert_destroyed_changeset_entries(&provider, scenario.selfdestruct_contract)?;
+
+    Ok(())
+}
+
 /// Prefunding ensures the CREATE2 target has original account state, while its init code performs
 /// no `SSTORE`. This verifies that destruction alone does not create an otherwise-empty
 /// [`reth_trie::HashedStorage`] update.
