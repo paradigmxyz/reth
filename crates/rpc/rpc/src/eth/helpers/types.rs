@@ -14,6 +14,7 @@ pub type EthRpcConverter<ChainSpec> =
 mod tests {
     use super::*;
     use alloy_consensus::{Header, Transaction, TxLegacy, TxType};
+    use alloy_eips::eip7702::Authorization;
     use alloy_network::TransactionBuilder;
     use alloy_primitives::{Address, Log, Signature, B256, U256};
     use alloy_rpc_types_eth::{BlockTransactionsKind, TransactionRequest};
@@ -23,6 +24,7 @@ mod tests {
         BaseEvmTypes, Inspector, TxResult,
     };
     use evm2_inspectors::transfer::TransferInspector;
+    use jsonrpsee_types::error::INVALID_PARAMS_CODE;
     use reth_chainspec::MAINNET;
     use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
     use reth_evm::{execute::BlockBuilder, ConfigureEvm, NextBlockEnvAttributes};
@@ -153,6 +155,26 @@ mod tests {
         let result = resolve_transaction(tx, 21000, 0, 1, true, &mut db, &rpc_converter).unwrap();
 
         assert_eq!(result.nonce(), 0);
+    }
+
+    #[test]
+    fn test_resolve_transaction_rejects_conflicting_lists() {
+        let converter = EthRpcConverter::new(EthReceiptConverter::new(MAINNET.clone()));
+        let mut db = EmptyDB::default();
+        let authorization =
+            Authorization { chain_id: U256::ZERO, address: Address::ZERO, nonce: 0 }
+                .into_signed(Signature::test_signature());
+        let mut request = TransactionRequest::default().to(Address::ZERO);
+        let lists = [(vec![], vec![]), (vec![authorization], vec![B256::repeat_byte(1)])];
+        let message = "authorizationList conflicts with blobVersionedHashes";
+        for (authorizations, hashes) in lists {
+            request.authorization_list = Some(authorizations);
+            request.blob_versioned_hashes = Some(hashes);
+            let result =
+                resolve_transaction(request.clone(), 21_000, 0, 1, false, &mut db, &converter);
+            let error = result.unwrap_err().into_rpc_err();
+            assert_eq!((error.code(), error.message()), (INVALID_PARAMS_CODE, message));
+        }
     }
 
     #[test]
