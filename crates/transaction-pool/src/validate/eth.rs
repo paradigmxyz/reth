@@ -1497,7 +1497,8 @@ impl<Client, Evm> EthTransactionValidatorBuilder<Client, Evm> {
         self
     }
 
-    /// Disables blob transactions, including frames carrying blobs.
+    /// Disables pool admission of blob transactions, including frames carrying blobs.
+    /// This does not disable network fetching or cell verification.
     pub const fn no_eip4844(self) -> Self {
         self.set_eip4844(false)
     }

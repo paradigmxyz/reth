@@ -541,9 +541,11 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 _ => None,
             };
 
+            let automatic_frame_nonce = request.as_ref().preferred_type().is_eip8141() &&
+                request.as_ref().nonce().is_none();
             if request.as_ref().preferred_type().is_eip8141() {
-                // Immediate submission requires the current nonce. Only an explicit nonce
-                // may replace an existing transaction or be covered by a supplied proof.
+                // Immediate submission requires the current nonce. Insertion below also checks
+                // for transactions admitted or withdrawn while the request is being signed.
                 if request.as_ref().nonce().is_none() &&
                     let Some(frames) = &request.as_ref().frames &&
                     !has_signed_frame_proofs(frames)
@@ -609,10 +611,17 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
 
             // submit the transaction to the pool with a `Local` origin
             let hash = *pool_transaction.rpc_hash();
-            self.pool()
-                .add_transaction(TransactionOrigin::Local, pool_transaction)
-                .await
-                .map_err(Self::Error::from_eth_err)?;
+            if automatic_frame_nonce {
+                self.pool()
+                    .add_transaction_without_replacement(TransactionOrigin::Local, pool_transaction)
+                    .await
+                    .map_err(Self::Error::from_eth_err)?;
+            } else {
+                self.pool()
+                    .add_transaction(TransactionOrigin::Local, pool_transaction)
+                    .await
+                    .map_err(Self::Error::from_eth_err)?;
+            }
 
             Ok(hash)
         }

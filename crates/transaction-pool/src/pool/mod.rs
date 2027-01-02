@@ -863,7 +863,7 @@ where
         let (sender, receiver) = mpsc::unbounded_channel();
         let mut sender = Some(sender);
         // Install the listener under the pool lock, before insertion notifications can run.
-        let mut results = self.add_transactions_with_origins_inner([(origin, tx)], |added| {
+        let mut results = self.add_transactions_with_origins_inner([(origin, tx)], true, |added| {
             if let Some(sender) = sender.take() {
                 let mut listener = self.event_listener.write();
                 listener.subscribe_with_sender(added.hash, sender);
@@ -894,7 +894,18 @@ where
             Item = (TransactionOrigin, TransactionValidationOutcome<T::Transaction>),
         >,
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
-        self.add_transactions_with_origins_inner(transactions, |_| {})
+        self.add_transactions_with_origins_inner(transactions, true, |_| {})
+    }
+
+    /// Rejects replacement under the same lock used for insertion and revalidation.
+    pub(crate) fn add_transaction_without_replacement(
+        &self,
+        origin: TransactionOrigin,
+        tx: TransactionValidationOutcome<T::Transaction>,
+    ) -> PoolResult<AddedTransactionOutcome> {
+        self.add_transactions_with_origins_inner([(origin, tx)], false, |_| {})
+            .pop()
+            .expect("one result for one transaction")
     }
 
     /// Runs `on_inserted` for each admitted transaction before releasing the pool lock.
@@ -903,6 +914,7 @@ where
         transactions: impl IntoIterator<
             Item = (TransactionOrigin, TransactionValidationOutcome<T::Transaction>),
         >,
+        allow_replacement: bool,
         mut on_inserted: impl FnMut(&AddedTransactionOutcome),
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
         let transactions = transactions.into_iter();
@@ -915,6 +927,25 @@ where
 
             let results = transactions
                 .map(|(origin, tx)| {
+                    if !allow_replacement && let Some(valid) = tx.as_valid_transaction() {
+                        let transaction = valid.transaction();
+                        let sender = transaction.sender();
+                        let nonce = transaction.nonce();
+                        let occupied =
+                            self.identifiers.read().sender_id(&sender).is_some_and(|id| {
+                                pool.all().get(&TransactionId::new(id, nonce)).is_some()
+                            }) || self
+                                .frame_revalidation
+                                .lock()
+                                .get_by_sender_and_nonce(sender, nonce)
+                                .is_some();
+                        if occupied {
+                            return Err(PoolError::other(
+                                *transaction.hash(),
+                                "specify the nonce to replace the sender's pending transaction",
+                            ))
+                        }
+                    }
                     let (result, meta) = self.add_transaction(&mut pool, origin, tx, timestamp);
 
                     // Only collect metadata for successful insertions
@@ -3119,6 +3150,18 @@ mod tests {
             0,
         );
         let replacement_hash = *replacement.hash();
+        let head = pool.block_info().last_seen_block_hash;
+        let error = pool
+            .add_transaction_without_replacement(
+                TransactionOrigin::Local,
+                frame_revalidation_outcome(replacement.clone(), head),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.kind.to_string(),
+            "specify the nonce to replace the sender's pending transaction"
+        );
+        assert!(pool.blob_store.get(*transaction.hash()).unwrap().is_some());
         pool.add_transactions(
             TransactionOrigin::External,
             [frame_revalidation_outcome(replacement, pool.block_info().last_seen_block_hash)],
@@ -3129,6 +3172,17 @@ mod tests {
         release.send(()).unwrap();
         revalidation.await;
         assert!(pool.get(transaction.hash()).is_none());
+        assert!(pool.get(&replacement_hash).is_some());
+        let error = pool
+            .add_transaction_without_replacement(
+                TransactionOrigin::Local,
+                frame_revalidation_outcome(transaction.clone(), head),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.kind.to_string(),
+            "specify the nonce to replace the sender's pending transaction"
+        );
         assert!(pool.get(&replacement_hash).is_some());
         assert!(pool.frame_revalidation.lock().snapshot().is_empty());
         assert!(pool.blob_store.get(*transaction.hash()).unwrap().is_none());

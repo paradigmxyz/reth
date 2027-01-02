@@ -507,6 +507,15 @@ where
         results.pop().expect("result length is the same as the input")
     }
 
+    async fn add_transaction_without_replacement(
+        &self,
+        origin: TransactionOrigin,
+        transaction: Self::Transaction,
+    ) -> PoolResult<AddedTransactionOutcome> {
+        let tx = self.validate(origin, transaction).await;
+        self.pool.add_transaction_without_replacement(origin, tx)
+    }
+
     async fn add_transactions(
         &self,
         origin: TransactionOrigin,

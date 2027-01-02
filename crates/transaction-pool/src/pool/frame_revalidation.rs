@@ -57,6 +57,14 @@ impl<T: PoolTransaction> FrameRevalidationQueue<T> {
         self.senders.contains_key(&sender)
     }
 
+    pub(super) fn get_by_sender_and_nonce(
+        &self,
+        sender: Address,
+        nonce: u64,
+    ) -> Option<&Arc<ValidPoolTransaction<T>>> {
+        self.transactions.get(self.senders.get(&sender)?).filter(|tx| tx.nonce() == nonce)
+    }
+
     pub(super) fn cancel_replaced(
         &mut self,
         sender: Address,

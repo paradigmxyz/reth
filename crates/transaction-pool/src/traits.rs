@@ -180,6 +180,23 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
         transaction: Self::Transaction,
     ) -> impl Future<Output = PoolResult<AddedTransactionOutcome>> + Send;
 
+    /// Admits a transaction only if its sender and nonce are unoccupied at insertion.
+    ///
+    /// Implementations must check active and withdrawn transactions atomically with insertion.
+    /// The default rejects the request because a separate lookup cannot prevent replacement.
+    fn add_transaction_without_replacement(
+        &self,
+        _origin: TransactionOrigin,
+        transaction: Self::Transaction,
+    ) -> impl Future<Output = PoolResult<AddedTransactionOutcome>> + Send {
+        async move {
+            Err(PoolError::other(
+                *transaction.hash(),
+                "transaction pool does not support admission without replacement",
+            ))
+        }
+    }
+
     /// Adds the given _unvalidated_ transactions into the pool.
     ///
     /// All transactions will use the same `origin`.
