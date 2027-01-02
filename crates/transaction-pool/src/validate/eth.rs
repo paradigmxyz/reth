@@ -568,7 +568,11 @@ where
         if let Some(chain_id) = transaction.chain_id() &&
             chain_id != self.chain_id()
         {
-            return Err(InvalidTransactionError::ChainIdMismatch.into())
+            return Err(if transaction.is_eip8141() {
+                Eip8141PoolTransactionError::ChainIdMismatch.into()
+            } else {
+                InvalidTransactionError::ChainIdMismatch.into()
+            })
         }
 
         if transaction.is_eip8141() {
@@ -2193,7 +2197,7 @@ mod tests {
             validator.validate_stateless(TransactionOrigin::External, &wrong_chain).unwrap_err();
         assert!(matches!(
             error,
-            InvalidPoolTransactionError::Consensus(InvalidTransactionError::ChainIdMismatch)
+            InvalidPoolTransactionError::Eip8141(Eip8141PoolTransactionError::ChainIdMismatch)
         ));
         assert!(PoolError::new(*wrong_chain.hash(), error).is_bad_transaction());
 

@@ -1,6 +1,10 @@
 //! Transactions management for the p2p network.
 
-use alloy_consensus::{constants::EIP4844_TX_TYPE_ID, transaction::TxHashRef, Transaction as _};
+use alloy_consensus::{
+    constants::{EIP4844_TX_TYPE_ID, EIP8141_TX_TYPE_ID},
+    transaction::TxHashRef,
+    Transaction as _,
+};
 use reth_concurrency::sync::rayon::iter::{IntoParallelIterator, ParallelIterator};
 use smallvec::SmallVec;
 
@@ -60,6 +64,7 @@ use alloy_rlp::Encodable;
 use constants::SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE;
 use futures::{stream::FuturesUnordered, Future, StreamExt};
 use parking_lot::RwLock;
+use reth_concurrency::_async::time;
 use reth_eth_wire::{
     BroadcastPoolTransactions, Cells, DisconnectReason, EthNetworkPrimitives, EthVersion, GetCells,
     GetPooledTransactions, LazyEncoded, LazyEncodedTransaction, NetworkPrimitives,
@@ -105,6 +110,11 @@ use tracing::{debug, trace};
 
 /// Peers the propagation policy allows, shared with the eth request handler to serve cells.
 pub(crate) type PropagatingPeers = Arc<RwLock<HashSet<PeerId>>>;
+
+/// Delay added for a frame rejected after public validation.
+const FRAME_VALIDATION_BACKOFF: Duration = Duration::from_millis(40);
+/// Maximum delay accumulated by failures already being validated.
+const MAX_FRAME_VALIDATION_BACKOFF: Duration = Duration::from_secs(2);
 
 /// The future for importing transactions into the pool.
 ///
@@ -402,6 +412,8 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     pending_pool_imports_info: PendingPoolImportsInfo,
     /// Rejected payload hashes. True marks a proven frame violation on repeat delivery.
     bad_imports: LruMap<TxHash, bool, FbBuildHasher<32>>,
+    /// Bounded peer deadlines survive reconnects without treating a policy failure as misconduct.
+    frame_validation_backoff: LruMap<PeerId, time::Instant, FbBuildHasher<64>>,
     /// Blob transactions whose sender's previous nonce wasn't pooled, kept while their import runs
     /// so a nonce gap can be retried. Boxed because pool transactions needn't be `Unpin`.
     importing_blob_txs: B256Map<Box<Pool::Transaction>>,
@@ -523,6 +535,10 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             pool_imports: Default::default(),
             pending_pool_imports_info,
             bad_imports: LruMap::with_hasher(DEFAULT_MAX_COUNT_BAD_IMPORTS, Default::default()),
+            frame_validation_backoff: LruMap::with_hasher(
+                DEFAULT_MAX_COUNT_BAD_IMPORTS,
+                Default::default(),
+            ),
             importing_blob_txs: Default::default(),
             nonce_gapped_blob_txs: LruMap::new(MAX_NONCE_GAPPED_BLOB_TXS),
             peers: Default::default(),
@@ -610,6 +626,18 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         self.metrics.reported_bad_transactions.increment(1);
     }
 
+    fn report_session_bad_transactions(&self, sender: &PeerRequestSender<PeerRequest<N>>) {
+        self.network.send_message(NetworkHandleMessage::SessionReputationChange(
+            sender.clone(),
+            ReputationChangeKind::BadTransactions,
+        ));
+        self.metrics.reported_bad_transactions.increment(1);
+    }
+
+    fn frame_import_throttled(&self, peer: &PeerId) -> bool {
+        self.frame_validation_backoff.peek(peer).is_some_and(|until| *until > time::Instant::now())
+    }
+
     fn report_peer(&self, peer_id: PeerId, kind: ReputationChangeKind) {
         trace!(target: "net::tx", ?peer_id, ?kind, "reporting reputation change");
         self.network.reputation_change(peer_id, kind);
@@ -646,6 +674,22 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
     fn on_bad_import(&mut self, err: PoolError) {
         let peers = self.transactions_by_peers.remove(&err.hash);
         self.importing_samples.remove(&err.hash);
+        if !self.network.is_syncing() &&
+            matches!(
+                &err.kind,
+                PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip8141(
+                    Eip8141PoolTransactionError::PublicMempoolPolicy(_)
+                ))
+            ) &&
+            let Some(sender) = peers.as_ref().and_then(|peers| peers.first())
+        {
+            let now = time::Instant::now();
+            let until = self.frame_validation_backoff.peek(&sender.peer_id).copied().unwrap_or(now);
+            self.frame_validation_backoff.insert(
+                sender.peer_id,
+                (until.max(now) + FRAME_VALIDATION_BACKOFF).min(now + MAX_FRAME_VALIDATION_BACKOFF),
+            );
+        }
         let bad_sidecar = err.is_bad_blob_sidecar();
         self.transaction_fetcher.on_sidecar_result(err.hash, bad_sidecar);
 
@@ -657,7 +701,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
                 blob::is_peer_fault(Err(error)) &&
                 let Some(sender) = peers.as_ref().and_then(|peers| peers.first())
             {
-                self.report_peer_bad_transactions(sender.peer_id);
+                self.report_session_bad_transactions(sender);
             }
             return
         }
@@ -670,6 +714,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             err.kind,
             PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip8141(
                 Eip8141PoolTransactionError::InvalidTransaction(_) |
+                    Eip8141PoolTransactionError::ChainIdMismatch |
                     Eip8141PoolTransactionError::ProofFailed
             ))
         );
@@ -678,7 +723,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
                 if invalid_frame {
                     self.network.send_message(NetworkHandleMessage::InvalidFrame(sender));
                 } else {
-                    self.report_peer_bad_transactions(sender.peer_id);
+                    self.report_session_bad_transactions(&sender);
                 }
             }
         }
@@ -811,10 +856,18 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         let mut should_report_peer = false;
         let mut tx_types_counter = TxTypesCounter::default();
         let has_eth68_metadata = announcement.version().has_eth68_metadata();
+        let throttle_frames = self.frame_import_throttled(&peer_id);
 
         announcement.retain(|tx| {
-            if self.transactions_by_peers.contains_key(&tx.hash) ||
-                self.bad_imports.contains(&tx.hash)
+            if throttle_frames &&
+                tx.metadata.is_some_and(|metadata| metadata.tx_type == EIP8141_TX_TYPE_ID)
+            {
+                self.metrics.throttled_frame_transactions.increment(1);
+                return false
+            }
+            if self.bad_imports.contains(&tx.hash) ||
+                (self.transactions_by_peers.contains_key(&tx.hash) &&
+                    !self.transaction_fetcher.is_awaiting_sidecar(&tx.hash))
             {
                 return false
             }
@@ -1484,6 +1537,14 @@ where
             }
         }
 
+        if self.frame_import_throttled(&peer_id) {
+            let before = transactions.len();
+            transactions.retain(|tx| tx.ty() != EIP8141_TX_TYPE_ID);
+            self.metrics
+                .throttled_frame_transactions
+                .increment((before - transactions.len()) as u64);
+        }
+
         if transactions.is_empty() {
             return
         }
@@ -1619,9 +1680,9 @@ where
             trace!(target: "net::tx", num_txs=%num_already_seen_by_peer, ?peer_id, client=%client_version, "Peer sent already seen transactions");
         }
 
-        if has_bad_transactions {
+        if has_bad_transactions && let Some(sender) = sender {
             // peer sent us invalid transactions
-            self.report_peer_bad_transactions(peer_id)
+            self.report_session_bad_transactions(sender)
         }
 
         if num_already_seen_by_peer > 0 {
@@ -1741,6 +1802,10 @@ where
     ) {
         let mut txs = Vec::with_capacity(verified.len());
         for (peer_id, tx) in verified {
+            if tx.is_eip8141() && peer_id.is_some_and(|peer| self.frame_import_throttled(&peer)) {
+                self.metrics.throttled_frame_transactions.increment(1);
+                continue
+            }
             // Another import may have failed while the cells were being checked.
             if self.bad_imports.contains(tx.hash()) {
                 continue
@@ -1792,8 +1857,11 @@ where
                         self.transaction_fetcher.on_sidecar_result(hash, false);
                     }
                 }
-                if report_peer {
-                    self.report_peer(peer_id, ReputationChangeKind::BadTransactions);
+                if report_peer &&
+                    current_session &&
+                    let Some(peer) = self.peers.get(&peer_id)
+                {
+                    self.report_session_bad_transactions(&peer.request_tx);
                 }
             }
             FetchEvent::FetchError { peer_id, error } => {
@@ -3831,7 +3899,9 @@ mod tests {
         let sessions = [sender, alternate].map(|id| {
             let (peer, rx) = new_mock_session(id, EthVersion::Eth68);
             manager.peers.insert(id, peer);
-            buffer_hash_to_tx_fetcher(&mut manager.transaction_fetcher, hash, id, None);
+            if id == sender {
+                buffer_hash_to_tx_fetcher(&mut manager.transaction_fetcher, hash, id, None);
+            }
             rx
         });
         let good = BlobTransactionSidecarEip7594::try_from_blobs(vec![Blob::default()]).unwrap();
@@ -3846,10 +3916,25 @@ mod tests {
             assert_eq!(request.0, [hash]);
             let body =
                 tx.clone().try_into_pooled_eip4844(Arc::new(sidecar.into())).unwrap().into_inner();
+            let encoded_length = body.encode_2718_len();
             response.send(Ok(PooledTransactions(vec![body]))).unwrap();
             let event = manager.transaction_fetcher.next().now_or_never().unwrap().unwrap();
             manager.on_fetch_event(event);
             assert_eq!(manager.transaction_fetcher.num_fetching_hashes(), 1);
+            if index == 0 {
+                // Announcements arriving while the first copy is checked must remain candidates.
+                manager.on_new_pooled_transaction_hashes(
+                    alternate,
+                    NewPooledTransactionHashes68 {
+                        hashes: vec![hash],
+                        types: vec![tx.ty()],
+                        sizes: vec![encoded_length],
+                    }
+                    .into(),
+                );
+                assert_eq!(manager.transaction_fetcher.candidate_peers(&hash), [sender, alternate]);
+                assert_eq!(manager.transaction_fetcher.dispatch(&manager.peers, usize::MAX), 0);
+            }
             let results = manager.pool_imports.next().await.unwrap();
             manager.on_batch_import_result(results);
             assert!(!manager.bad_imports.contains(&hash));
@@ -3862,8 +3947,8 @@ mod tests {
         assert_eq!(manager.transaction_fetcher.num_hashes(), 0);
         assert!(matches!(
             network.try_recv_handle_message(),
-            Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
-                if peer == sender
+            Ok(NetworkHandleMessage::SessionReputationChange(peer, ReputationChangeKind::BadTransactions))
+                if peer.peer_id == sender
         ));
         assert!(matches!(network.try_recv_handle_message(), Err(mpsc::error::TryRecvError::Empty)));
     }
@@ -3918,12 +4003,83 @@ mod tests {
         let current = manager.peers[&id].request_tx.clone();
         manager.on_network_tx_event(NetworkTransactionEvent::IncomingTransactions {
             session: current.clone(),
-            msg: Transactions(vec![tx]),
+            msg: Transactions(vec![tx.clone()]),
         });
         assert!(matches!(network.try_recv_handle_message(),
             Ok(NetworkHandleMessage::InvalidFrame(sender))
                 if sender.to_session_tx.same_channel(&current.to_session_tx)));
+        manager.transactions_by_peers.insert(hash, smallvec::smallvec![current.clone()]);
+        manager.on_bad_import(PoolError::new(
+            hash,
+            InvalidPoolTransactionError::Eip8141(Eip8141PoolTransactionError::ChainIdMismatch),
+        ));
+        assert!(matches!(network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::InvalidFrame(sender))
+                if sender.to_session_tx.same_channel(&current.to_session_tx)));
         assert!(matches!(network.try_recv_handle_message(), Err(TryRecvError::Empty)));
+        manager.bad_imports.remove(&hash);
+        manager.transactions_by_peers.insert(hash, smallvec::smallvec![current.clone()]);
+        manager.on_bad_import(PoolError::new(
+            hash,
+            InvalidPoolTransactionError::Eip8141(Eip8141PoolTransactionError::PublicMempoolPolicy(
+                "sender approval failed",
+            )),
+        ));
+        for _ in 0..100 {
+            manager.transactions_by_peers.insert(hash, smallvec::smallvec![current.clone()]);
+            manager.on_bad_import(PoolError::new(
+                hash,
+                InvalidPoolTransactionError::Eip8141(
+                    Eip8141PoolTransactionError::PublicMempoolPolicy("sender approval failed"),
+                ),
+            ));
+        }
+        assert!(manager.frame_import_throttled(&id));
+        assert!(
+            *manager.frame_validation_backoff.peek(&id).unwrap() <=
+                time::Instant::now() + MAX_FRAME_VALIDATION_BACKOFF
+        );
+        assert!(matches!(network.try_recv_handle_message(), Err(TryRecvError::Empty)));
+        manager.on_peer_session_closed(&id);
+        let (reconnected, _rx) = new_mock_session(id, EthVersion::Eth68);
+        let session = reconnected.request_tx.clone();
+        manager.peers.insert(id, reconnected);
+        let pending = manager.pool_imports.len();
+        manager.on_new_pooled_transaction_hashes(
+            id,
+            NewPooledTransactionHashes68 {
+                hashes: vec![hash],
+                types: vec![EIP8141_TX_TYPE_ID],
+                sizes: vec![tx.encode_2718_len()],
+            }
+            .into(),
+        );
+        assert_eq!(manager.transaction_fetcher.num_hashes(), 0);
+        let blob = frame_transaction(true);
+        let blob_sender = blob.frame_transaction().unwrap().sender;
+        manager.import_verified_blob_transactions(vec![(
+            Some(id),
+            EthPooledTransaction::new(Recovered::new_unchecked(blob, blob_sender), 0),
+        )]);
+        assert_eq!(manager.pool_imports.len(), pending);
+        let ordinary = TransactionGenerator::new(rand::rng())
+            .gen_eip1559_pooled()
+            .clone_into_consensus()
+            .into_inner();
+        let ordinary_hash = *ordinary.tx_hash();
+        manager.on_network_tx_event(NetworkTransactionEvent::IncomingTransactions {
+            session: session.clone(),
+            msg: Transactions(vec![tx.clone(), ordinary]),
+        });
+        assert_eq!(manager.pool_imports.len(), pending + 1);
+        assert!(manager.transactions_by_peers.contains_key(&ordinary_hash));
+        assert!(!manager.transactions_by_peers.contains_key(&hash));
+        manager.frame_validation_backoff.insert(id, time::Instant::now() - Duration::from_secs(1));
+        manager.on_network_tx_event(NetworkTransactionEvent::IncomingTransactions {
+            session,
+            msg: Transactions(vec![tx]),
+        });
+        assert_eq!(manager.pool_imports.len(), pending + 2);
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
@@ -3950,9 +4106,9 @@ mod tests {
             if bad {
                 assert!(matches!(
                     network.try_recv_handle_message(),
-                    Ok(NetworkHandleMessage::ReputationChange(
+                    Ok(NetworkHandleMessage::SessionReputationChange(
                         penalized, ReputationChangeKind::BadTransactions
-                    )) if penalized == peer
+                    )) if penalized.peer_id == peer
                 ));
             }
             assert!(matches!(network.try_recv_handle_message(), Err(TryRecvError::Empty)));

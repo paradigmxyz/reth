@@ -458,6 +458,11 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         }
     }
 
+    /// Returns whether a delivered full sidecar is still awaiting pool validation.
+    pub(super) fn is_awaiting_sidecar(&self, hash: &TxHash) -> bool {
+        self.hashes.get(hash).is_some_and(|entry| entry.awaiting_sidecar)
+    }
+
     /// Settle a full sidecar delivery using the original candidates and attempt count.
     pub(super) fn on_sidecar_result(&mut self, hash: TxHash, retry: bool) {
         let Some(entry) = self.hashes.get(&hash).filter(|entry| entry.awaiting_sidecar) else {

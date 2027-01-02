@@ -257,6 +257,9 @@ pub enum Eip8141PoolTransactionError {
     /// The transaction violates a structural EIP-8141 constraint.
     #[error("invalid EIP-8141 transaction: {0}")]
     InvalidTransaction(#[source] TxEip8141ValidationError),
+    /// The frame belongs to another chain.
+    #[error("EIP-8141 chain ID mismatch")]
+    ChainIdMismatch,
     /// Public admission requires EIP-8141 validation-frame simulation.
     #[error("public EIP-8141 mempool validation is unavailable")]
     PublicMempoolValidationUnavailable,
@@ -482,6 +485,7 @@ impl InvalidPoolTransactionError {
             },
             Self::Eip8141(eip8141_err) => match eip8141_err {
                 Eip8141PoolTransactionError::InvalidTransaction(_) |
+                Eip8141PoolTransactionError::ChainIdMismatch |
                 Eip8141PoolTransactionError::ProofFailed => true,
                 Eip8141PoolTransactionError::PublicMempoolValidationUnavailable |
                 Eip8141PoolTransactionError::PublicMempoolPolicy(_) |

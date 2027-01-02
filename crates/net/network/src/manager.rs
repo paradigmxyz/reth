@@ -796,14 +796,21 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                     active.to_session_tx.same_channel(&requests.to_session_tx) &&
                     let Some(peer) = sessions.active_sessions().get(&peer_id)
                 {
-                    // A compatible session can span a fork. Keep the usual reputation change
-                    // but only disconnect for a breach under matching fork rules.
-                    if peer.status.forkid.hash == sessions.fork_id().hash {
-                        sessions.disconnect(peer_id, Some(DisconnectReason::ProtocolBreach));
+                    // Reputation penalties can also disconnect a peer after fork disagreement.
+                    if peer.status.forkid.hash != sessions.fork_id().hash {
+                        return
                     }
+                    sessions.disconnect(peer_id, Some(DisconnectReason::ProtocolBreach));
                     self.swarm
                         .peers_mut()
                         .apply_reputation_change(&peer_id, ReputationChangeKind::BadTransactions);
+                }
+            }
+            NetworkHandleMessage::SessionReputationChange(requests, kind) => {
+                if self.swarm.state().session_requests(&requests.peer_id).is_some_and(|active| {
+                    active.to_session_tx.same_channel(&requests.to_session_tx)
+                }) {
+                    self.swarm.peers_mut().apply_reputation_change(&requests.peer_id, kind);
                 }
             }
             NetworkHandleMessage::BanPeer(peer_id) => {
@@ -1515,6 +1522,10 @@ mod tests {
         let (command, old) = queued_disconnect.unwrap();
         local.on_handle_message(command);
         let reputation = local.swarm.peers().get_reputation(&remote_peer).unwrap();
+        local.on_handle_message(NetworkHandleMessage::SessionReputationChange(
+            old.clone(),
+            ReputationChangeKind::BadTransactions,
+        ));
         local.on_handle_message(NetworkHandleMessage::InvalidFrame(old));
         assert_eq!(local.swarm.peers().get_reputation(&remote_peer), Some(reputation));
 
@@ -1526,13 +1537,20 @@ mod tests {
             ..Default::default()
         });
         assert_ne!(local.swarm.sessions().fork_id().hash, fork.hash);
-        local.on_handle_message(NetworkHandleMessage::InvalidFrame(requests.clone()));
+        for _ in 0..8 {
+            local.on_handle_message(NetworkHandleMessage::InvalidFrame(requests.clone()));
+        }
+        assert_eq!(local.swarm.peers().get_reputation(&remote_peer), Some(reputation));
+
+        local.swarm.sessions_mut().on_status_update(Default::default());
+        local.on_handle_message(NetworkHandleMessage::SessionReputationChange(
+            requests.clone(),
+            ReputationChangeKind::BadTransactions,
+        ));
         assert_eq!(
             local.swarm.peers().get_reputation(&remote_peer),
             Some(reputation + PeersConfig::test().reputation_weights.bad_transactions)
         );
-
-        local.swarm.sessions_mut().on_status_update(Default::default());
         local.handle().send_message(NetworkHandleMessage::InvalidFrame(requests));
 
         let closed = reth_concurrency::_async::time::timeout(
