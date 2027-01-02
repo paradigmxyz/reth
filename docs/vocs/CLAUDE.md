@@ -43,7 +43,7 @@ bun run preview
 1. **MDX Files**: All content is written in MDX (Markdown + React components)
 2. **Navigation**: Update `sidebar.ts` when adding new pages
 3. **Code Examples**: Place reusable code snippets in `docs/snippets/`
-4. **Assets**: Place images and static assets in `docs/public/`
+4. **Assets**: Place images and static assets in `public/`
 
 ### Adding New Documentation
 
