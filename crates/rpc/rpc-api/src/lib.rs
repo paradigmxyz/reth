@@ -22,6 +22,7 @@ mod hardhat;
 mod mev;
 mod mev_bundle;
 mod miner;
+mod mip16;
 mod net;
 mod otterscan;
 mod reth;
@@ -55,6 +56,7 @@ pub mod servers {
         hardhat::HardhatApiServer,
         mev::{MevFullApiServer, MevSimApiServer},
         miner::MinerApiServer,
+        mip16::Mip16ApiServer,
         net::NetApiServer,
         otterscan::OtterscanServer,
         reth::RethApiServer,

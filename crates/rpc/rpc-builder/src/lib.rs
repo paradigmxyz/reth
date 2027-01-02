@@ -41,7 +41,7 @@ use reth_network_api::{noop::NoopNetwork, NetworkInfo, Peers};
 use reth_payload_primitives::PayloadTypes;
 use reth_primitives_traits::{NodePrimitives, TxTy};
 use reth_rpc::{
-    AdminApi, DebugApi, EngineEthApi, EthApi, EthApiBuilder, EthBundle, MinerApi, NetApi,
+    AdminApi, DebugApi, EngineEthApi, EthApi, EthApiBuilder, EthBundle, MinerApi, Mip16Api, NetApi,
     OtterscanApi, RPCApi, RethApi, TraceApi, TxPoolApi, Web3Api,
 };
 use reth_rpc_api::servers::*;
@@ -1001,6 +1001,9 @@ where
                                     )
                                     .into_rpc(),
                                 )
+                                .expect("No conflicts");
+                            module
+                                .merge(Mip16Api::new(eth_api.clone()).into_rpc())
                                 .expect("No conflicts");
 
                             module.into()
