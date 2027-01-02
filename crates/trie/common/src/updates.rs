@@ -1,5 +1,5 @@
 use crate::{
-    utils::{extend_sorted_vec, kway_merge_disjoint_sorted, kway_merge_sorted},
+    utils::{extend_sorted_vec, kway_merge_disjoint_sorted, kway_merge_sorted, SortedSlices},
     BranchNodeCompact, HashBuilder, Nibbles,
 };
 use alloc::{
@@ -37,9 +37,9 @@ impl TrieUpdates {
 
     /// Returns `true` if the updates are empty.
     pub fn is_empty(&self) -> bool {
-        self.account_nodes.is_empty() &&
-            self.removed_nodes.is_empty() &&
-            self.storage_tries.is_empty()
+        self.account_nodes.is_empty()
+            && self.removed_nodes.is_empty()
+            && self.storage_tries.is_empty()
     }
 
     /// Returns reference to updated account nodes.
@@ -561,8 +561,8 @@ impl TrieUpdatesSorted {
 
     /// Returns the total number of updates including account nodes and all storage updates.
     pub fn total_len(&self) -> usize {
-        self.account_nodes.len() +
-            self.storage_tries.values().map(|storage| storage.len()).sum::<usize>()
+        self.account_nodes.len()
+            + self.storage_tries.values().map(|storage| storage.len()).sum::<usize>()
     }
 
     /// Extends the trie updates with another set of sorted updates.
@@ -643,23 +643,23 @@ impl TrieUpdatesSorted {
         let account_nodes =
             kway_merge_sorted(items.clone().map(|item| item.account_nodes.as_slice()));
 
-        struct StorageAcc<'a> {
-            slices: Vec<&'a [(Nibbles, Option<BranchNodeCompact>)]>,
-        }
-
-        let mut acc: B256Map<StorageAcc<'_>> = B256Map::default();
+        let storage_cap: usize = items.clone().map(|item| item.storage_tries.len()).sum();
+        let mut acc: B256Map<SortedSlices<'_, (Nibbles, Option<BranchNodeCompact>)>> =
+            B256Map::with_capacity_and_hasher(storage_cap, Default::default());
 
         for item in items {
             for (addr, storage) in &item.storage_tries {
-                let entry = acc.entry(*addr).or_insert_with(|| StorageAcc { slices: Vec::new() });
-                entry.slices.push(storage.storage_nodes.as_slice());
+                let slice = storage.storage_nodes.as_slice();
+                acc.entry(*addr)
+                    .and_modify(|entry| entry.push(slice))
+                    .or_insert_with(|| SortedSlices::new(slice));
             }
         }
 
         let storage_tries = acc
             .into_iter()
             .map(|(addr, entry)| {
-                let storage_nodes = kway_merge_sorted(entry.slices);
+                let storage_nodes = entry.into_merged();
                 (addr, StorageTrieUpdatesSorted { storage_nodes })
             })
             .collect();
@@ -684,37 +684,42 @@ impl TrieUpdatesSorted {
 
         struct StorageAcc<'a> {
             node_count: usize,
-            slices: Vec<&'a [(Nibbles, Option<BranchNodeCompact>)]>,
+            slices: SortedSlices<'a, (Nibbles, Option<BranchNodeCompact>)>,
         }
 
-        #[derive(Default)]
-        struct StorageMaskAcc<'a> {
-            slices: Vec<&'a [(Nibbles, Option<BranchNodeCompact>)]>,
-        }
-
-        let mut storage_tries = B256Map::with_capacity_and_hasher(
+        let mut storage_tries: B256Map<StorageAcc<'a>> = B256Map::with_capacity_and_hasher(
             batch.iter().map(|item| item.storage_tries.len()).sum(),
             Default::default(),
         );
 
         for item in batch.iter().rev() {
             for (hashed_address, storage_trie) in &item.storage_tries {
-                let entry = storage_tries
+                let slice = storage_trie.storage_nodes.as_slice();
+                storage_tries
                     .entry(*hashed_address)
-                    .or_insert_with(|| StorageAcc { node_count: 0, slices: Vec::new() });
-                entry.slices.push(storage_trie.storage_nodes.as_slice());
-                entry.node_count += storage_trie.storage_nodes.len();
+                    .and_modify(|entry| {
+                        entry.slices.push(slice);
+                        entry.node_count += slice.len();
+                    })
+                    .or_insert_with(|| StorageAcc {
+                        node_count: slice.len(),
+                        slices: SortedSlices::new(slice),
+                    });
             }
         }
 
-        let mut storage_masks: B256Map<StorageMaskAcc<'a>> = B256Map::with_capacity_and_hasher(
-            mask.iter().map(|item| item.storage_tries.len()).sum(),
-            Default::default(),
-        );
+        let mut storage_masks: B256Map<SortedSlices<'a, (Nibbles, Option<BranchNodeCompact>)>> =
+            B256Map::with_capacity_and_hasher(
+                mask.iter().map(|item| item.storage_tries.len()).sum(),
+                Default::default(),
+            );
         for item in mask {
             for (hashed_address, storage_trie) in &item.storage_tries {
-                let entry = storage_masks.entry(*hashed_address).or_default();
-                entry.slices.push(storage_trie.storage_nodes.as_slice());
+                let slice = storage_trie.storage_nodes.as_slice();
+                storage_masks
+                    .entry(*hashed_address)
+                    .and_modify(|entry| entry.push(slice))
+                    .or_insert_with(|| SortedSlices::new(slice));
             }
         }
 
@@ -726,12 +731,12 @@ impl TrieUpdatesSorted {
                     Some(mask_entry) => {
                         let mut storage_nodes = Vec::with_capacity(node_count);
                         storage_nodes.extend(kway_merge_disjoint_sorted(
-                            entry.slices,
-                            mask_entry.slices.iter().copied(),
+                            entry.slices.as_slice().iter().copied(),
+                            mask_entry.as_slice().iter().copied(),
                         ));
                         storage_nodes
                     }
-                    None => kway_merge_sorted(entry.slices),
+                    None => entry.slices.into_merged(),
                 };
 
                 (!storage_nodes.is_empty() || mask.is_empty())
