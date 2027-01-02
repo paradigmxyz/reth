@@ -15,7 +15,7 @@ pub mod result;
 mod module;
 pub use module::{
     DefaultRpcModuleValidator, LenientRpcModuleValidator, RethRpcModule, RpcModuleSelection,
-    RpcModuleValidator,
+    RpcModuleSelectionIter, RpcModuleValidator,
 };
 
 pub use result::ToRpcResult;

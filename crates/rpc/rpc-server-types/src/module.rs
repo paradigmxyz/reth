@@ -1,4 +1,10 @@
-use std::{collections::HashSet, fmt, str::FromStr};
+use std::{
+    collections::{hash_set, HashSet},
+    fmt,
+    iter::FusedIterator,
+    slice,
+    str::FromStr,
+};
 
 use serde::{Deserialize, Serialize, Serializer};
 use strum::{ParseError, VariantNames};
@@ -31,9 +37,25 @@ impl RpcModuleSelection {
     pub const STANDARD_MODULES: [RethRpcModule; 3] =
         [RethRpcModule::Eth, RethRpcModule::Net, RethRpcModule::Web3];
 
+    /// All modules that do not require an explicit selection (every standard variant except
+    /// [`RethRpcModule::Testing`]).
+    const ALL_MODULES: &'static [RethRpcModule] = {
+        assert!(RethRpcModule::all_variant_names().len() == RethRpcModule::variant_count() + 1);
+        let Some((last, prefix)) = RethRpcModule::all_variants().split_last() else {
+            panic!("RethRpcModule::STANDARD_VARIANTS must not be empty")
+        };
+        assert!(matches!(last, RethRpcModule::Testing));
+        let mut i = 0;
+        while i < prefix.len() {
+            assert!(!matches!(prefix[i], RethRpcModule::Testing | RethRpcModule::Other(_)));
+            i += 1;
+        }
+        prefix
+    };
+
     /// Returns all modules that do not require an explicit selection.
     pub fn all_modules() -> HashSet<RethRpcModule> {
-        Self::all_modules_iter().collect()
+        Self::ALL_MODULES.iter().cloned().collect()
     }
 
     /// Returns the [`RpcModuleSelection::STANDARD_MODULES`] as a selection.
@@ -82,7 +104,7 @@ impl RpcModuleSelection {
     /// Returns the number of modules in the selection
     pub fn len(&self) -> usize {
         match self {
-            Self::All => Self::all_modules_iter().count(),
+            Self::All => Self::ALL_MODULES.len(),
             Self::Standard => Self::STANDARD_MODULES.len(),
             Self::Selection(s) => s.len(),
         }
@@ -101,12 +123,18 @@ impl RpcModuleSelection {
         matches!(self, Self::All)
     }
 
-    /// Returns an iterator over all configured [`RethRpcModule`]
-    pub fn iter_selection(&self) -> Box<dyn Iterator<Item = RethRpcModule> + '_> {
+    /// Returns an iterator over all configured [`RethRpcModule`]s.
+    #[inline]
+    pub fn iter_selection(&self) -> RpcModuleSelectionIter<'_> {
+        RpcModuleSelectionIter(self.iter_refs())
+    }
+
+    #[inline]
+    fn iter_refs(&self) -> RpcModuleSelectionRefs<'_> {
         match self {
-            Self::All => Box::new(Self::all_modules_iter()),
-            Self::Standard => Box::new(Self::STANDARD_MODULES.iter().cloned()),
-            Self::Selection(s) => Box::new(s.iter().cloned()),
+            Self::All => RpcModuleSelectionRefs::Slice(Self::ALL_MODULES.iter()),
+            Self::Standard => RpcModuleSelectionRefs::Slice(Self::STANDARD_MODULES.iter()),
+            Self::Selection(s) => RpcModuleSelectionRefs::Selection(s.iter()),
         }
     }
 
@@ -205,11 +233,129 @@ impl RpcModuleSelection {
             Self::Selection(modules)
         }
     }
+}
 
-    fn all_modules_iter() -> impl Iterator<Item = RethRpcModule> {
-        RethRpcModule::modules().into_iter().filter(|module| *module != RethRpcModule::Testing)
+/// An iterator over the [`RethRpcModule`]s selected by an [`RpcModuleSelection`].
+///
+/// Returned by [`RpcModuleSelection::iter_selection`].
+#[derive(Debug, Clone)]
+pub struct RpcModuleSelectionIter<'a>(RpcModuleSelectionRefs<'a>);
+
+#[derive(Debug, Clone)]
+enum RpcModuleSelectionRefs<'a> {
+    Slice(slice::Iter<'static, RethRpcModule>),
+    Selection(hash_set::Iter<'a, RethRpcModule>),
+}
+
+impl<'a> Iterator for RpcModuleSelectionRefs<'a> {
+    type Item = &'a RethRpcModule;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Slice(iter) => iter.next(),
+            Self::Selection(iter) => iter.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        match self {
+            Self::Slice(iter) => iter.nth(n),
+            Self::Selection(iter) => iter.nth(n),
+        }
+    }
+
+    #[inline]
+    fn last(self) -> Option<Self::Item> {
+        match self {
+            Self::Slice(iter) => iter.last(),
+            Self::Selection(iter) => iter.last(),
+        }
+    }
+
+    #[inline]
+    fn fold<B, F>(self, init: B, f: F) -> B
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> B,
+    {
+        match self {
+            Self::Slice(iter) => iter.fold(init, f),
+            Self::Selection(iter) => iter.fold(init, f),
+        }
     }
 }
+
+impl ExactSizeIterator for RpcModuleSelectionRefs<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Slice(iter) => iter.len(),
+            Self::Selection(iter) => iter.len(),
+        }
+    }
+}
+
+impl FusedIterator for RpcModuleSelectionRefs<'_> {}
+
+impl Iterator for RpcModuleSelectionIter<'_> {
+    type Item = RethRpcModule;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().cloned()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+
+    #[inline]
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        self.0.nth(n).cloned()
+    }
+
+    #[inline]
+    fn last(self) -> Option<Self::Item> {
+        self.0.last().cloned()
+    }
+
+    #[inline]
+    fn fold<B, F>(self, init: B, f: F) -> B
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> B,
+    {
+        self.0.cloned().fold(init, f)
+    }
+}
+
+impl ExactSizeIterator for RpcModuleSelectionIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl FusedIterator for RpcModuleSelectionIter<'_> {}
 
 impl From<&HashSet<RethRpcModule>> for RpcModuleSelection {
     fn from(s: &HashSet<RethRpcModule>) -> Self {
@@ -290,11 +436,16 @@ impl FromStr for RpcModuleSelection {
 
 impl fmt::Display for RpcModuleSelection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "[{}]",
-            self.iter_selection().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")
-        )
+        f.write_str("[")?;
+        let mut modules = self.iter_refs();
+        if let Some(module) = modules.next() {
+            f.write_str(module.as_str())?;
+        }
+        for module in modules {
+            f.write_str(", ")?;
+            f.write_str(module.as_str())?;
+        }
+        f.write_str("]")
     }
 }
 
@@ -616,12 +767,136 @@ mod test {
     fn test_rpc_module_selection_iter_selection() {
         let all_modules = RpcModuleSelection::All;
         let standard = RpcModuleSelection::Standard;
+        let empty = RpcModuleSelection::Selection(HashSet::new());
         let selection = RpcModuleSelection::from([RethRpcModule::Eth, RethRpcModule::Admin]);
+        let custom = RpcModuleSelection::from([
+            RethRpcModule::Eth,
+            RethRpcModule::Testing,
+            RethRpcModule::Other("custom_ext".to_string()),
+        ]);
 
         assert_eq!(all_modules.iter_selection().count(), RethRpcModule::variant_count() - 1);
         assert!(!all_modules.iter_selection().any(|module| module == RethRpcModule::Testing));
-        assert_eq!(standard.iter_selection().count(), 3);
+        assert_eq!(
+            all_modules.iter_selection().collect::<HashSet<_>>(),
+            RpcModuleSelection::all_modules()
+        );
+        assert_eq!(
+            standard.iter_selection().collect::<Vec<_>>(),
+            RpcModuleSelection::STANDARD_MODULES
+        );
+        assert_eq!(empty.iter_selection().count(), 0);
         assert_eq!(selection.iter_selection().count(), 2);
+        assert_eq!(
+            custom.iter_selection().collect::<HashSet<_>>(),
+            HashSet::from([
+                RethRpcModule::Eth,
+                RethRpcModule::Testing,
+                RethRpcModule::Other("custom_ext".to_string()),
+            ])
+        );
+
+        // Verify exact step-by-step `len`, `size_hint`, `FusedIterator` exhaustion, `Clone`,
+        // `fold`, `count`, `last`, and `nth` parity across every variant.
+        for sel in [&all_modules, &standard, &empty, &selection, &custom] {
+            let mut iter = sel.iter_selection();
+            let cloned = iter.clone();
+            let mut stepped = Vec::new();
+            let total = sel.len();
+
+            while let Some(item) = {
+                let remaining = total - stepped.len();
+                assert_eq!(iter.len(), remaining);
+                assert_eq!(iter.size_hint(), (remaining, Some(remaining)));
+                assert_eq!(iter.clone().count(), remaining);
+                assert_eq!(iter.clone().last(), {
+                    let tail: Vec<_> = iter.clone().collect();
+                    tail.last().cloned()
+                });
+                iter.next()
+            } {
+                stepped.push(item);
+            }
+
+            assert_eq!(stepped.len(), total);
+            assert_eq!(iter.len(), 0);
+            assert_eq!(iter.size_hint(), (0, Some(0)));
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.len(), 0);
+            assert_eq!(iter.size_hint(), (0, Some(0)));
+            assert_eq!(iter.clone().count(), 0);
+            assert_eq!(iter.clone().last(), None);
+            assert_eq!(iter.nth(1), None);
+            assert_eq!(iter.nth(usize::MAX), None);
+
+            let folded = cloned.fold(Vec::new(), |mut acc, item| {
+                acc.push(item);
+                acc
+            });
+            assert_eq!(stepped, folded);
+
+            for n in (0..=total + 1).chain(std::iter::once(usize::MAX)) {
+                let mut nth_iter = sel.iter_selection();
+                assert_eq!(nth_iter.nth(n), stepped.get(n).cloned());
+                let expected_tail = if n < total { &stepped[n + 1..] } else { &[] };
+                assert_eq!(nth_iter.len(), expected_tail.len());
+                assert_eq!(nth_iter.collect::<Vec<_>>(), expected_tail);
+            }
+        }
+
+        // Verify `All` matches `RethRpcModule::all_variants()` filtering `Testing` in exact order
+        // with no duplicates and exact `size_hint` / `ExactSizeIterator::len`.
+        let expected_all: Vec<_> = RethRpcModule::all_variants()
+            .iter()
+            .filter(|m| **m != RethRpcModule::Testing)
+            .cloned()
+            .collect();
+        let mut all_iter = all_modules.iter_selection();
+        assert_eq!(all_iter.len(), expected_all.len());
+        assert_eq!(all_iter.size_hint(), (expected_all.len(), Some(expected_all.len())));
+        let all_vec: Vec<_> = all_iter.by_ref().collect();
+        assert_eq!(all_vec, expected_all);
+        assert_eq!(all_vec.iter().collect::<HashSet<_>>().len(), expected_all.len());
+        assert_eq!(all_iter.len(), 0);
+        assert_eq!(all_iter.size_hint(), (0, Some(0)));
+
+        // Verify owned `Other(String)` yielded items do not alias the source selection.
+        let mut yielded: Vec<_> = custom.iter_selection().collect();
+        for module in &mut yielded {
+            if let RethRpcModule::Other(name) = module {
+                name.push_str("_mutated");
+            }
+        }
+        assert!(custom.contains(&RethRpcModule::Other("custom_ext".to_string())));
+        assert!(!custom.contains(&RethRpcModule::Other("custom_ext_mutated".to_string())));
+    }
+
+    #[test]
+    fn test_rpc_module_selection_display() {
+        let cases = [
+            RpcModuleSelection::All,
+            RpcModuleSelection::Standard,
+            RpcModuleSelection::Selection(HashSet::new()),
+            RpcModuleSelection::from([RethRpcModule::Eth]),
+            RpcModuleSelection::from([
+                RethRpcModule::Eth,
+                RethRpcModule::Testing,
+                RethRpcModule::Other("custom_ext".to_string()),
+                RethRpcModule::Other(String::new()),
+                RethRpcModule::Other("a, b".to_string()),
+                RethRpcModule::Other("αβγ".to_string()),
+            ]),
+        ];
+
+        for sel in &cases {
+            let expected = format!(
+                "[{}]",
+                sel.iter_selection().map(|m| m.to_string()).collect::<Vec<_>>().join(", ")
+            );
+            assert_eq!(sel.to_string(), expected);
+        }
+        assert_eq!(RpcModuleSelection::Standard.to_string(), "[eth, net, web3]");
+        assert_eq!(RpcModuleSelection::Selection(HashSet::new()).to_string(), "[]");
     }
 
     #[test]
