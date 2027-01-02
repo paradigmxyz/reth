@@ -128,28 +128,32 @@ mod tests {
 
     use super::*;
     use crate::eth::helpers::{signer::DevSigner, types::EthRpcConverter};
-    use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction};
+    use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction, TxType};
     use alloy_eips::{
         eip2718::{Decodable2718, Encodable2718},
         eip4844::{Blob, Bytes48},
+        eip7702::{Authorization, SignedAuthorization},
     };
-    use alloy_primitives::{bytes, map::AddressMap, Address, Bytes, Signature, U256};
+    use alloy_primitives::{bytes, map::AddressMap, Address, Bytes, Signature, TxKind, U256};
     use alloy_rpc_types_eth::request::TransactionRequest;
+    use jsonrpsee_types::error::INVALID_PARAMS_CODE;
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, DEV};
     use reth_ethereum_primitives::TransactionSigned;
     use reth_evm::SenderRecoveryCache;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
-    use reth_primitives_traits::SignedTransaction;
+    use reth_primitives_traits::{SignedTransaction, SignerRecoverable};
     use reth_provider::{
         test_utils::{ExtendedAccount, MockEthProvider},
         ChainSpecProvider,
     };
     use reth_rpc_eth_api::{helpers::SpawnBlocking, node::RpcNodeCoreAdapter, RpcTxReq};
+    use reth_rpc_eth_types::{RpcInvalidTransactionError, SignError};
     use reth_transaction_pool::{
         test_utils::{testing_pool, TestPool, TransactionGenerator},
         PoolPooledTx, TransactionOrigin, TransactionPool,
     };
+    use serde_json::json;
 
     /// A sidecar with one zero blob. Its commitment and proof are the point at infinity, so it is
     /// valid without loading the KZG trusted setup.
@@ -873,5 +877,457 @@ mod tests {
             assert!(matches!(err, EthApiError::InvalidParams(message)
                 if message == format!("chainId does not match node's (have=1, want={chain_id})")));
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn send_transaction_creates_contract() {
+        let signers = DevSigner::random_signers(1);
+        let address = signers[0].accounts()[0];
+        let accounts = AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(0, U256::from(10_000_000_000_000_000_000u64)),
+        )]);
+        let eth_api = mock_eth_api(accounts);
+        eth_api.signers().write().extend(signers);
+
+        let initcode = bytes!("60006000f3");
+        let cases = [
+            (
+                json!({
+                    "from": address,
+                    "input": initcode,
+                    "gas": "0x186a0",
+                }),
+                TxType::Eip1559,
+                U256::ZERO,
+                Some(100_000),
+            ),
+            (
+                json!({
+                    "from": address,
+                    "to": null,
+                    "data": initcode,
+                    "value": "0x3e8",
+                }),
+                TxType::Eip1559,
+                U256::from(1000),
+                None,
+            ),
+            (
+                json!({
+                    "from": address,
+                    "data": initcode,
+                    "gas": "0x186a0",
+                    "gasPrice": "0x3b9aca00",
+                }),
+                TxType::Legacy,
+                U256::ZERO,
+                Some(100_000),
+            ),
+            (
+                json!({
+                    "from": address,
+                    "to": null,
+                    "input": initcode,
+                    "data": initcode,
+                    "gas": "0x186a0",
+                    "gasPrice": "0x3b9aca00",
+                    "accessList": [],
+                }),
+                TxType::Eip2930,
+                U256::ZERO,
+                Some(100_000),
+            ),
+        ];
+
+        for (expected_nonce, (fields, expected_type, expected_value, expected_gas)) in
+            cases.into_iter().enumerate()
+        {
+            let hash = eth_api
+                .send_transaction_request(serde_json::from_value(fields).unwrap())
+                .await
+                .expect("send_transaction should create a contract");
+            let pooled = eth_api.pool().get(&hash).expect("transaction should be in the pool");
+            assert!(pooled.transaction.is_create());
+            assert_eq!(pooled.transaction.input(), &initcode);
+            assert_eq!(pooled.transaction.tx_type(), expected_type);
+            assert_eq!(pooled.transaction.value(), expected_value);
+            assert_eq!(pooled.transaction.nonce(), expected_nonce as u64);
+            match expected_gas {
+                Some(gas) => assert_eq!(pooled.transaction.gas_limit(), gas),
+                None => {
+                    assert!(pooled.transaction.gas_limit() >= 53_000);
+                    assert!(pooled.transaction.max_fee_per_gas() > 0);
+                }
+            }
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn sign_transaction_creates_contract() {
+        let chain_id = DEV.chain().id();
+        let eth_api = EthApi::builder(
+            MockEthProvider::default().with_chain_spec(DEV.as_ref().clone()),
+            testing_pool(),
+            NoopNetwork::default().with_chain_id(chain_id),
+            EthEvmConfig::new(DEV.clone()),
+        )
+        .build();
+        let signers = DevSigner::random_signers(1);
+        let address = signers[0].accounts()[0];
+        eth_api.signers().write().extend(signers);
+
+        let initcode = bytes!("60006000f3");
+        let cases = [
+            (
+                json!({
+                    "from": address,
+                    "input": initcode,
+                    "gas": "0x186a0",
+                    "gasPrice": "0x3b9aca00",
+                    "nonce": "0x0",
+                }),
+                TxType::Legacy,
+            ),
+            (
+                json!({
+                    "from": address,
+                    "to": null,
+                    "data": initcode,
+                    "gas": "0x186a0",
+                    "maxFeePerGas": "0x3b9aca00",
+                    "maxPriorityFeePerGas": "0x1",
+                    "nonce": "0x1",
+                }),
+                TxType::Eip1559,
+            ),
+            (
+                json!({
+                    "from": address,
+                    "to": null,
+                    "input": initcode,
+                    "gas": "0x186a0",
+                    "gasPrice": "0x3b9aca00",
+                    "accessList": [],
+                    "nonce": "0x2",
+                }),
+                TxType::Eip2930,
+            ),
+        ];
+
+        for (fields, expected_type) in cases {
+            let raw = EthTransactions::sign_transaction(
+                &eth_api,
+                serde_json::from_value(fields).unwrap(),
+            )
+            .await
+            .expect("sign_transaction should create contract");
+            let tx = TransactionSigned::decode_2718_exact(&raw).unwrap();
+            assert!(tx.is_create());
+            assert_eq!(tx.input(), &initcode);
+            assert_eq!(tx.tx_type(), expected_type);
+            assert_eq!(tx.chain_id(), Some(chain_id));
+            assert_eq!(tx.recover_signer().unwrap(), address);
+        }
+
+        // Direct `sign_request` callers also get contract creation normalization and validation.
+        let direct_tx = eth_api
+            .sign_request(
+                &address,
+                serde_json::from_value(json!({
+                    "from": address,
+                    "input": initcode,
+                    "gas": "0x186a0",
+                    "gasPrice": "0x3b9aca00",
+                    "nonce": "0x3",
+                    "chainId": format!("{chain_id:#x}"),
+                }))
+                .unwrap(),
+            )
+            .await
+            .expect("sign_request should create contract");
+        assert!(direct_tx.is_create());
+        assert_eq!(direct_tx.input(), &initcode);
+        assert_eq!(direct_tx.recover_signer().unwrap(), address);
+
+        let direct_err = eth_api
+            .sign_request(
+                &address,
+                serde_json::from_value(json!({
+                    "from": address,
+                    "to": null,
+                    "input": "0x",
+                    "gas": "0x186a0",
+                    "gasPrice": "0x3b9aca00",
+                    "nonce": "0x4",
+                    "chainId": format!("{chain_id:#x}"),
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap_err()
+            .into_rpc_err();
+        assert_eq!(direct_err.code(), INVALID_PARAMS_CODE);
+        assert_eq!(direct_err.message(), "contract creation without any data provided");
+    }
+
+    #[reth_concurrency::test]
+    async fn send_and_sign_transaction_reject_invalid_contract_creation() {
+        let signers = DevSigner::random_signers(1);
+        let address = signers[0].accounts()[0];
+        let nonce_lock = signers[0].nonce_lock().unwrap();
+        let accounts = AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(0, U256::from(10_000_000_000_000_000_000u64)),
+        )]);
+        let eth_api = mock_eth_api(accounts);
+        eth_api.signers().write().extend(signers);
+
+        let invalid_cases = [
+            (
+                serde_json::from_value::<TransactionRequest>(json!({
+                    "from": address,
+                    "gas": "0x186a0",
+                    "gasPrice": "0x3b9aca00",
+                    "nonce": "0x0",
+                }))
+                .unwrap(),
+                "contract creation without any data provided",
+            ),
+            (
+                serde_json::from_value(json!({
+                    "from": address,
+                    "to": null,
+                    "input": "0x",
+                    "gas": "0x186a0",
+                    "gasPrice": "0x3b9aca00",
+                    "nonce": "0x0",
+                }))
+                .unwrap(),
+                "contract creation without any data provided",
+            ),
+            (
+                serde_json::from_value(json!({
+                    "from": address,
+                    "to": null,
+                    "data": "0x",
+                    "gas": "0x186a0",
+                    "gasPrice": "0x3b9aca00",
+                    "nonce": "0x0",
+                }))
+                .unwrap(),
+                "contract creation without any data provided",
+            ),
+            (
+                TransactionRequest {
+                    from: Some(address),
+                    to: Some(TxKind::Create),
+                    gas: Some(100_000),
+                    gas_price: Some(1_000_000_000),
+                    nonce: Some(0),
+                    ..Default::default()
+                },
+                "contract creation without any data provided",
+            ),
+            (
+                serde_json::from_value(json!({
+                    "from": address,
+                    "to": null,
+                    "input": "0x6000",
+                    "data": "0x6001",
+                    "gas": "0x186a0",
+                    "gasPrice": "0x3b9aca00",
+                    "nonce": "0x0",
+                }))
+                .unwrap(),
+                r#"both "data" and "input" are set and not equal. Please use "input" to pass transaction call data"#,
+            ),
+        ];
+
+        for (tx_req, expected_message) in invalid_cases {
+            let send_err =
+                eth_api.send_transaction_request(tx_req.clone()).await.unwrap_err().into_rpc_err();
+            assert_eq!(send_err.code(), INVALID_PARAMS_CODE);
+            assert_eq!(send_err.message(), expected_message);
+
+            let sign_err = eth_api.sign_transaction(tx_req).await.unwrap_err().into_rpc_err();
+            assert_eq!(sign_err.code(), INVALID_PARAMS_CODE);
+            assert_eq!(sign_err.message(), expected_message);
+        }
+
+        // Empty contract creations must fail before waiting on the signer's nonce lock or
+        // running gas estimation.
+        let nonce_guard = nonce_lock.lock().await;
+        let mut early_rejected = std::pin::pin!(eth_api.send_transaction_request(
+            serde_json::from_value(json!({
+                "from": address,
+                "to": null,
+                "input": "0x",
+                "value": U256::MAX,
+            }))
+            .unwrap()
+        ));
+        let std::task::Poll::Ready(Err(err)) = futures::poll!(&mut early_rejected) else {
+            panic!("empty contract creation should fail before waiting on nonce lock");
+        };
+        let err = err.into_rpc_err();
+        assert_eq!(err.code(), INVALID_PARAMS_CODE);
+        assert_eq!(err.message(), "contract creation without any data provided");
+        drop(nonce_guard);
+
+        // Missing or unknown `from` must still fail with NoAccount rather than creation checks.
+        for req in [
+            serde_json::from_value::<TransactionRequest>(json!({
+                "gas": "0x186a0",
+                "gasPrice": "0x3b9aca00",
+                "nonce": "0x0",
+            }))
+            .unwrap(),
+            serde_json::from_value::<TransactionRequest>(json!({
+                "from": Address::random(),
+                "gas": "0x186a0",
+                "gasPrice": "0x3b9aca00",
+                "nonce": "0x0",
+            }))
+            .unwrap(),
+        ] {
+            assert!(matches!(
+                eth_api.send_transaction_request(req.clone()).await,
+                Err(EthApiError::Signing(SignError::NoAccount))
+            ));
+            assert!(matches!(
+                eth_api.sign_transaction(req).await,
+                Err(EthApiError::Signing(SignError::NoAccount))
+            ));
+        }
+
+        // EIP-4844 blob transactions (with sidecar or versioned hashes) cannot create contracts;
+        // missing `to` must fail downstream validation regardless of initcode.
+        let sidecar = zero_blob_sidecar();
+        let versioned_hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
+        for input in [Bytes::new(), bytes!("60006000f3")] {
+            for (blob_req, expect_missing_hashes) in [
+                // Complete EIP-4844 fields except `to: None`, isolating missing recipient.
+                (
+                    TransactionRequest {
+                        from: Some(address),
+                        to: None,
+                        nonce: Some(0),
+                        gas: Some(100_000),
+                        max_fee_per_gas: Some(1_000_000_000),
+                        max_priority_fee_per_gas: Some(1),
+                        max_fee_per_blob_gas: Some(1),
+                        blob_versioned_hashes: Some(versioned_hashes.clone()),
+                        sidecar: Some(sidecar.clone().into()),
+                        input: input.clone().into(),
+                        ..Default::default()
+                    },
+                    false,
+                ),
+                // Versioned hashes only (second branch of `has_eip4844_blob_data`).
+                (
+                    TransactionRequest {
+                        from: Some(address),
+                        to: None,
+                        nonce: Some(0),
+                        gas: Some(100_000),
+                        max_fee_per_gas: Some(1_000_000_000),
+                        max_priority_fee_per_gas: Some(1),
+                        max_fee_per_blob_gas: Some(1),
+                        blob_versioned_hashes: Some(versioned_hashes.clone()),
+                        input: input.clone().into(),
+                        ..Default::default()
+                    },
+                    false,
+                ),
+                // Sidecar only without hashes (fails fee validation before create check on gas
+                // estimation).
+                (
+                    TransactionRequest {
+                        from: Some(address),
+                        to: None,
+                        nonce: Some(0),
+                        gas: Some(100_000),
+                        max_fee_per_gas: Some(1_000_000_000),
+                        max_priority_fee_per_gas: Some(1),
+                        max_fee_per_blob_gas: Some(1),
+                        sidecar: Some(sidecar.clone().into()),
+                        input: input.into(),
+                        ..Default::default()
+                    },
+                    true,
+                ),
+            ] {
+                assert!(matches!(
+                    eth_api.send_transaction_request(blob_req.clone()).await,
+                    Err(EthApiError::Signing(SignError::InvalidTransactionRequest))
+                ));
+                assert!(matches!(
+                    eth_api.sign_transaction(blob_req.clone()).await,
+                    Err(EthApiError::Signing(SignError::InvalidTransactionRequest))
+                ));
+
+                // Without `gas`, gas estimation rejects the blob transaction rather than treating
+                // it as creation.
+                let mut blob_no_gas = blob_req;
+                blob_no_gas.gas = None;
+                let err = eth_api.send_transaction_request(blob_no_gas).await.unwrap_err();
+                if expect_missing_hashes {
+                    assert!(matches!(
+                        err,
+                        EthApiError::InvalidTransaction(
+                            RpcInvalidTransactionError::BlobTransactionMissingBlobHashes
+                        )
+                    ));
+                } else {
+                    assert!(matches!(
+                        err,
+                        EthApiError::InvalidTransaction(
+                            RpcInvalidTransactionError::BlobTransactionIsCreate
+                        )
+                    ));
+                }
+            }
+        }
+
+        // EIP-7702 set-code transactions cannot create contracts either.
+        let auth = SignedAuthorization::new_unchecked(
+            Authorization { chain_id: U256::from(1), address: Address::random(), nonce: 0 },
+            0,
+            U256::from(1),
+            U256::from(1),
+        );
+        for input in [Bytes::new(), bytes!("60006000f3")] {
+            let eip7702_req = TransactionRequest {
+                from: Some(address),
+                to: None,
+                nonce: Some(0),
+                gas: Some(100_000),
+                max_fee_per_gas: Some(1_000_000_000),
+                max_priority_fee_per_gas: Some(1),
+                authorization_list: Some(vec![auth.clone()]),
+                input: input.into(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                eth_api.send_transaction_request(eip7702_req.clone()).await,
+                Err(EthApiError::Signing(SignError::InvalidTransactionRequest))
+            ));
+            assert!(matches!(
+                eth_api.sign_transaction(eip7702_req.clone()).await,
+                Err(EthApiError::Signing(SignError::InvalidTransactionRequest))
+            ));
+
+            let mut eip7702_no_gas = eip7702_req;
+            eip7702_no_gas.gas = None;
+            assert!(matches!(
+                eth_api.send_transaction_request(eip7702_no_gas).await,
+                Err(EthApiError::InvalidTransaction(
+                    RpcInvalidTransactionError::AuthorizationListInvalidFields
+                ))
+            ));
+        }
+
+        assert!(eth_api.pool().is_empty(), "no invalid transaction should enter the pool");
     }
 }
