@@ -987,6 +987,127 @@ mod tests {
     }
 
     #[test]
+    fn test_commit_offsets_keep_strictly_monotonic_across_batches() {
+        // Regression for paradigmxyz/reth#29031. `commit_offsets_inner` used to
+        // read the last on-disk offset back and skip the buffered boundary only
+        // when the read-back matched it. A wrong read-back (the ZFS + mmap zero
+        // read pattern from openzfs/zfs#14548) made the boundary get written a
+        // second time, duplicating an offset and shifting every later row by one
+        // entry. Repeated commit batches must keep the chain strictly monotonic
+        // with the exact size invariant and every row readable.
+        let (col1, col2) = test_data(Some(29031));
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        let nippy = NippyJar::new_without_header(num_columns, file_path.path());
+        nippy.freeze_config().unwrap();
+        let mut writer = NippyJarWriter::new(nippy).unwrap();
+
+        let mut committed_rows = 0usize;
+        for batch in 0..5u32 {
+            for row in (batch * 10)..(batch * 10 + 10) {
+                append_row(&mut writer, &col1, &col2, row as usize);
+            }
+            writer.commit().unwrap();
+            committed_rows += 10;
+
+            let bytes = std::fs::read(writer.offsets_path()).unwrap();
+            assert_eq!(bytes[0], 8, "first offsets byte is the offset size");
+            let (offset_chunks, remainder) = bytes[1..].as_chunks::<8>();
+            assert!(remainder.is_empty(), "offsets payload is not whole u64 entries");
+            let entries: Vec<u64> =
+                offset_chunks.iter().map(|chunk| u64::from_le_bytes(*chunk)).collect();
+            // One offset per column of every row plus the trailing data-file length.
+            assert_eq!(entries.len(), committed_rows * num_columns + 1);
+            assert_eq!(
+                bytes.len() as u64,
+                1 + 8 * (committed_rows as u64 * num_columns as u64 + 1)
+            );
+            for pair in entries.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "offset chain not strictly increasing at batch {batch}: {entries:?}"
+                );
+            }
+        }
+
+        assert_jar_rows(file_path.path(), &col1, &col2, 50);
+    }
+
+    #[test]
+    fn test_commit_fails_loud_on_offsets_size_mismatch() {
+        // The commit path must verify the offsets file length against the same
+        // layout invariant the checker uses at open, so a corrupt/duplicated
+        // offset chain fails the commit instead of silently misaligning rows.
+        use std::io::Write as _;
+
+        let (col1, col2) = test_data(Some(29032));
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        let nippy = NippyJar::new_without_header(num_columns, file_path.path());
+        nippy.freeze_config().unwrap();
+        let mut writer = NippyJarWriter::new(nippy).unwrap();
+        append_row(&mut writer, &col1, &col2, 0);
+        append_row(&mut writer, &col1, &col2, 1);
+        writer.commit().unwrap();
+
+        // Append 8 stray bytes after the committed layout, simulating an
+        // offsets file whose length no longer matches the row/column invariant.
+        let mut offsets =
+            OpenOptions::new().read(true).write(true).open(writer.offsets_path()).unwrap();
+        offsets.seek(SeekFrom::End(0)).unwrap();
+        offsets.write_all(&[0xAB; 8]).unwrap();
+        offsets.sync_all().unwrap();
+        drop(offsets);
+
+        append_row(&mut writer, &col1, &col2, 2);
+        let result = writer.commit();
+        assert!(
+            matches!(result, Err(NippyJarError::InconsistentState)),
+            "expected InconsistentState on offsets size mismatch, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_prune_rows_deferred_commit_before_apply_pending_truncation() {
+        // Interaction between the commit size check and the deferred prune state
+        // machine used by `reth-storage-provider`: `prune_rows_deferred` updates
+        // `jar.rows` and records `pending_truncation` (whose target length is the
+        // new layout) but leaves the offsets file at its old length until
+        // `apply_pending_truncation`. A `commit()` inside that window must not
+        // compare the new row count against the still-old file length and fail.
+        let (col1, col2) = test_data(Some(29033));
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+        append_two_rows(num_columns, file_path.path(), &col1, &col2);
+
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        let mut writer = NippyJarWriter::new(nippy).unwrap();
+
+        // Prune one committed row (two columns) via the deferred path, without
+        // applying the pending truncation yet.
+        writer.prune_rows_deferred(1).unwrap();
+        assert_eq!(writer.rows(), 1);
+
+        // The provider-style recursive commit in the deferred window must succeed.
+        writer.commit().unwrap();
+
+        // The provider applies the pending truncation after its commit; the
+        // resulting layout must match the one-row invariant and read back.
+        assert!(writer.apply_pending_truncation().unwrap());
+        assert_eq!(
+            File::open(writer.offsets_path()).unwrap().metadata().unwrap().len(),
+            1 + num_columns as u64 * 8 + 8
+        );
+        assert_eq!(
+            File::open(writer.data_path()).unwrap().metadata().unwrap().len() as usize,
+            col1[0].len() + col2[0].len()
+        );
+        assert_jar_rows(file_path.path(), &col1, &col2, 1);
+    }
+
+    #[test]
     fn test_create_over_leftover_offsets() {
         let (col1, col2) = test_data(None);
         let num_columns = 2;
