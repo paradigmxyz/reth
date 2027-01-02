@@ -1,5 +1,6 @@
 use crate::{
-    BackfillJobFactory, ExExEvent, ExExNotification, RevertReceipt, StreamBackfillJob, WalHandle,
+    event::RevertReceiptKind, BackfillJobFactory, ExExEvent, ExExNotification, RevertReceipt,
+    StreamBackfillJob, WalHandle,
 };
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
@@ -133,6 +134,7 @@ where
     pub(crate) fn with_revert_receipts(mut self, events: UnboundedSender<ExExEvent>) -> Self {
         if let ExExNotificationsInner::WithoutHead(notifications) = &mut self.inner {
             notifications.notifications.revert_receipts = Some(events);
+            notifications.notifications.unchecked_start = true;
         }
         self
     }
@@ -202,6 +204,13 @@ where
         self.inner = ExExNotificationsInner::WithHead(match current {
             ExExNotificationsInner::WithoutHead(notifications) => {
                 Box::new(notifications.with_head(exex_head))
+            }
+            // Setting the same unchecked head again keeps its check, and any report it holds.
+            ExExNotificationsInner::WithHead(notifications)
+                if notifications.pending_check_canonical &&
+                    notifications.exex_head == exex_head =>
+            {
+                notifications
             }
             ExExNotificationsInner::WithHead(mut notifications) => {
                 notifications.drop_pending_notifications();
@@ -297,7 +306,11 @@ where
             node_head,
             provider,
             evm_config,
-            notifications: ManagerNotifications { receiver: notifications, revert_receipts: None },
+            notifications: ManagerNotifications {
+                receiver: notifications,
+                revert_receipts: None,
+                unchecked_start: false,
+            },
             wal_handle,
         }
     }
@@ -323,6 +336,7 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let notifications = &mut self.get_mut().notifications;
+        notifications.release_start();
         let notification = ready!(notifications.poll_recv(cx));
         if let Some(notification) = &notification {
             notifications.acknowledge(notification);
@@ -376,14 +390,15 @@ where
     E: ConfigureEvm,
 {
     /// Creates a new [`ExExNotificationsWithHead`].
-    const fn new(
+    fn new(
         node_head: BlockNumHash,
         provider: P,
         evm_config: E,
-        notifications: ManagerNotifications<E::Primitives>,
+        mut notifications: ManagerNotifications<E::Primitives>,
         wal_handle: WalHandle<E::Primitives>,
         exex_head: ExExHead,
     ) -> Self {
+        notifications.start_head_check();
         Self {
             initial_local_head: node_head,
             provider,
@@ -412,10 +427,14 @@ where
         self
     }
 
-    /// Drops the notifications buffered during backfill, acknowledging them to the manager.
+    /// Drops the notifications buffered during backfill and an unfinished head check,
+    /// acknowledging them to the manager.
     ///
     /// Called when the stream is reconfigured, which discards its state.
     fn drop_pending_notifications(&mut self) {
+        if self.pending_check_canonical {
+            self.notifications.send_receipt(RevertReceiptKind::Received);
+        }
         for notification in self.pending_notifications.drain(..) {
             self.notifications.acknowledge(&notification);
         }
@@ -545,17 +564,17 @@ where
             return Ok(true)
         }
 
-        let is_canonical = |block: BlockNumHash| -> ProviderResult<bool> {
-            Ok(self.provider.block_hash(block.number)? == Some(block.hash))
-        };
         // The reverted blocks form one chain, so the ExEx has none of them if it can't have the
         // first: it is above the head, or the head is canonical and the first is not.
+        // If the head is no longer canonical, the ExEx may get a revert of blocks it never had and
+        // commits it already has, which is safer than missing a reorg it needs.
         let first_reverted = reverted.first().num_hash();
         let has_reverted_blocks = first_reverted.number <= head.number &&
-            !(is_canonical(head)? && !is_canonical(first_reverted)?);
+            !(self.provider.is_canonical(head)? &&
+                !self.provider.is_canonical(first_reverted)?);
         // A canonical tip at or below the head is on the head's chain whenever the head is
         // canonical. Otherwise the reverted blocks are above the head, which the ExEx can't have.
-        if !has_reverted_blocks && tip.number <= head.number && is_canonical(tip)? {
+        if !has_reverted_blocks && tip.number <= head.number && self.provider.is_canonical(tip)? {
             return Ok(false)
         }
 
@@ -572,6 +591,9 @@ struct ManagerNotifications<N: NodePrimitives> {
     receiver: Receiver<ExExNotification<N>>,
     /// The `ExEx`'s event channel to the manager, if the manager tracks revert receipts.
     revert_receipts: Option<UnboundedSender<ExExEvent>>,
+    /// Whether the manager still ignores finished heights until the stream learns if the `ExEx`
+    /// has a head to check, as it does from the start.
+    unchecked_start: bool,
 }
 
 impl<N: NodePrimitives> ManagerNotifications<N> {
@@ -584,9 +606,29 @@ impl<N: NodePrimitives> ManagerNotifications<N> {
     /// Must be called once for every received notification, when the stream yields it to the
     /// `ExEx`, skips it or drops it, so that the receipt precedes the `ExEx`'s next events.
     fn acknowledge(&self, notification: &ExExNotification<N>) {
+        if notification.reverted_chain().is_some() {
+            self.send_receipt(RevertReceiptKind::Received);
+        }
+    }
+
+    /// Starts a head check, reusing the one the manager counts from the start if still open.
+    fn start_head_check(&mut self) {
+        if !std::mem::take(&mut self.unchecked_start) {
+            self.send_receipt(RevertReceiptKind::HeadCheckStarted);
+        }
+    }
+
+    /// Ends the head check counted from the start once the stream is polled without a head.
+    fn release_start(&mut self) {
+        if std::mem::take(&mut self.unchecked_start) {
+            self.send_receipt(RevertReceiptKind::HeadChecked);
+        }
+    }
+
+    /// Sends a receipt if the manager tracks them.
+    fn send_receipt(&self, kind: RevertReceiptKind) {
         if let Some(events) = &self.revert_receipts &&
-            notification.reverted_chain().is_some() &&
-            events.send(ExExEvent::RevertReceived(RevertReceipt(()))).is_err()
+            events.send(ExExEvent::RevertReceived(RevertReceipt(kind))).is_err()
         {
             debug!(target: "exex::notifications", "ExEx manager is gone, revert receipt not sent");
         }
@@ -606,10 +648,15 @@ where
         // 1. Check once whether we need to retrieve a notification gap from the WAL.
         if this.pending_check_canonical {
             if let Some(canonical_notification) = this.check_canonical()? {
+                // The moved head is checked again on the next poll, and the revert is taken. The
+                // new check starts first so the count never reaches zero between the receipts.
+                this.notifications.send_receipt(RevertReceiptKind::HeadCheckStarted);
+                this.notifications.send_receipt(RevertReceiptKind::Received);
                 return Poll::Ready(Some(Ok(canonical_notification)))
             }
 
             // ExEx head is on the canonical chain, we no longer need to check it
+            this.notifications.send_receipt(RevertReceiptKind::HeadChecked);
             this.pending_check_canonical = false;
         }
 
@@ -702,7 +749,7 @@ mod tests {
     use eyre::OptionExt;
     use futures::{StreamExt, TryStreamExt};
     use rand::Rng;
-    use reth_chain_state::CanonicalInMemoryStateWriter;
+    use reth_chain_state::{CanonicalInMemoryStateWriter, ExecutedBlock, NewCanonicalChain};
     use reth_chainspec::MAINNET;
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::Block;
@@ -714,7 +761,7 @@ mod tests {
             create_test_provider_factory, create_test_provider_factory_with_in_memory_state_writer,
             MockNodeTypesWithDB,
         },
-        BlockWriter, Chain, DBProvider, DatabaseProviderFactory,
+        BlockWriter, Chain, DBProvider, DatabaseProviderFactory, ProviderFactory,
     };
     use reth_testing_utils::generators::{self, random_block, BlockParams};
     use std::collections::BTreeMap;
@@ -968,7 +1015,7 @@ mod tests {
 
         let mut notifications = ExExNotificationsWithoutHead::new(
             node_head,
-            provider,
+            BlockchainProvider::new(provider)?,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
@@ -1013,7 +1060,7 @@ mod tests {
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let mut notifications = ExExNotificationsWithoutHead::new(
             a2.num_hash(),
-            provider,
+            BlockchainProvider::new(provider)?,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
@@ -1028,10 +1075,22 @@ mod tests {
             panic!("expected the backfill of A2")
         };
         assert_eq!(new.tip().num_hash(), a2.num_hash());
+        // Only the finished head check is acknowledged so far.
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadCheckStarted))
+        );
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadChecked))
+        );
         assert!(events_rx.try_recv().is_err());
         // The revert is acknowledged once it is yielded from the buffer.
         assert_eq!(notifications.next().await.transpose()?, Some(revert));
-        assert_eq!(events_rx.try_recv()?, ExExEvent::RevertReceived(RevertReceipt(())));
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+        );
 
         notifications_tx.send(commit.clone()).await?;
         drop(notifications_tx);
@@ -1060,7 +1119,7 @@ mod tests {
             let (events_tx, mut events_rx) = mpsc::unbounded_channel();
             let mut notifications = ExExNotifications::new(
                 a2.num_hash(),
-                provider,
+                BlockchainProvider::new(provider)?,
                 EthEvmConfig::mainnet(),
                 notifications_rx,
                 wal.handle(),
@@ -1069,11 +1128,16 @@ mod tests {
             let head = ExExHead { block: a1.num_hash() };
             notifications.set_with_head(head);
 
-            // The backfill of A2 comes first, and the revert is buffered meanwhile.
+            // The backfill of A2 comes first, and the revert is buffered meanwhile. The first head
+            // check is the one the manager counts from the start.
             assert!(matches!(
                 notifications.next().await.transpose()?,
                 Some(ExExNotification::ChainCommitted { .. })
             ));
+            assert_eq!(
+                events_rx.try_recv()?,
+                ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadChecked))
+            );
             assert!(events_rx.try_recv().is_err());
 
             match reconfiguration {
@@ -1083,9 +1147,26 @@ mod tests {
             }
             assert_eq!(
                 events_rx.try_recv(),
-                Ok(ExExEvent::RevertReceived(RevertReceipt(()))),
+                Ok(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))),
                 "{reconfiguration}"
             );
+            // A new head starts a new head check.
+            if reconfiguration != "set_without_head" {
+                assert_eq!(
+                    events_rx.try_recv(),
+                    Ok(ExExEvent::RevertReceived(RevertReceipt(
+                        RevertReceiptKind::HeadCheckStarted
+                    ))),
+                    "{reconfiguration}"
+                );
+                // Discarding the new head before polling must also finish its check.
+                notifications.set_without_head();
+                assert_eq!(
+                    events_rx.try_recv()?,
+                    ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+                );
+            }
+            assert!(events_rx.try_recv().is_err(), "{reconfiguration}");
         }
 
         Ok(())
@@ -1094,14 +1175,13 @@ mod tests {
     /// Inserts a block at height 1 as the node and ExEx head, and returns the head block with a
     /// sibling block at the same height.
     fn same_head_setup() -> eyre::Result<(
-        BlockchainProvider<MockNodeTypesWithDB>,
+        ProviderFactory<MockNodeTypesWithDB>,
         RecoveredBlock<Block>,
         RecoveredBlock<Block>,
     )> {
         let mut rng = generators::rng();
-        let provider_factory = create_test_provider_factory();
-        let genesis_hash = init_genesis(&provider_factory)?;
-        let provider = BlockchainProvider::new(provider_factory)?;
+        let provider = create_test_provider_factory();
+        let genesis_hash = init_genesis(&provider)?;
 
         let mut block = || {
             let block_params =
@@ -1131,7 +1211,7 @@ mod tests {
 
     /// Writes `blocks` to the database of `provider`, which makes them canonical.
     fn insert(
-        provider: &BlockchainProvider<MockNodeTypesWithDB>,
+        provider: &ProviderFactory<MockNodeTypesWithDB>,
         blocks: &[&RecoveredBlock<Block>],
     ) -> eyre::Result<()> {
         let provider_rw = provider.database_provider_rw()?;
@@ -1145,7 +1225,7 @@ mod tests {
     /// Runs a stream with `exex_head` over `notifications` until they run out, and returns what
     /// it yields and the number of revert receipts it sends.
     async fn run_with_head(
-        provider: BlockchainProvider<MockNodeTypesWithDB>,
+        provider: ProviderFactory<MockNodeTypesWithDB>,
         node_head: BlockNumHash,
         exex_head: BlockNumHash,
         notifications: Vec<ExExNotification>,
@@ -1161,7 +1241,7 @@ mod tests {
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let mut stream = ExExNotificationsWithoutHead::new(
             node_head,
-            provider,
+            BlockchainProvider::new(provider)?,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
@@ -1169,8 +1249,21 @@ mod tests {
         stream.notifications.revert_receipts = Some(events_tx);
         let yielded = stream.with_head(ExExHead { block: exex_head }).try_collect().await?;
 
+        // The head check completes before the stream handles the queued notifications.
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadCheckStarted))
+        );
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadChecked))
+        );
         let mut receipts = 0;
-        while events_rx.try_recv().is_ok() {
+        while let Ok(event) = events_rx.try_recv() {
+            assert_eq!(
+                event,
+                ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+            );
             receipts += 1;
         }
         Ok((yielded, receipts))
@@ -1305,6 +1398,56 @@ mod tests {
         Ok(())
     }
 
+    /// After a reorg to a shorter chain, the old ExEx head is still on disk above the canonical
+    /// head. The ExEx has the reverted blocks, so the reorg must be delivered.
+    #[reth_concurrency::test]
+    async fn exex_notifications_deliver_reorg_to_shorter_chain() -> eyre::Result<()> {
+        let mut rng = generators::rng();
+        let (provider_factory, in_memory_state_writer) =
+            create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
+        let genesis_hash = init_genesis(&provider_factory)?;
+        let a1 = block(&mut rng, 1, genesis_hash)?;
+        let a2 = block(&mut rng, 2, a1.hash())?;
+        let b1 = block(&mut rng, 1, genesis_hash)?;
+        insert(&provider_factory, &[&a1, &a2])?;
+
+        let mut state = CanonicalInMemoryStateWriter::new(
+            provider_factory.chain_info_headers()?,
+            in_memory_state_writer,
+        );
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
+            provider_factory,
+            state.canonical_in_memory_state().clone(),
+        );
+        state.update_chain(NewCanonicalChain::Commit {
+            new: vec![ExecutedBlock {
+                recovered_block: Arc::new(b1.clone()),
+                ..Default::default()
+            }],
+        });
+
+        let head = a2.num_hash();
+        let reorg =
+            ExExNotification::ChainReorged { old: chain(vec![a1, a2]), new: chain(vec![b1]) };
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+        let (notifications_tx, notifications_rx) = mpsc::channel(1);
+        notifications_tx.send(reorg.clone()).await?;
+        drop(notifications_tx);
+
+        let mut notifications = ExExNotificationsWithoutHead::new(
+            head,
+            provider,
+            EthEvmConfig::mainnet(),
+            notifications_rx,
+            wal.handle(),
+        )
+        .with_head(ExExHead { block: head });
+        assert_eq!(notifications.next().await.transpose()?, Some(reorg));
+
+        Ok(())
+    }
+
     /// A reorg whose canonical new chain ends above the ExEx head must be delivered, even though
     /// the ExEx has none of the reverted blocks.
     #[reth_concurrency::test]
@@ -1391,7 +1534,7 @@ mod tests {
 
         let mut notifications = ExExNotificationsWithoutHead::new(
             head,
-            provider,
+            BlockchainProvider::new(provider)?,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
@@ -1425,7 +1568,7 @@ mod tests {
 
         let mut notifications = ExExNotificationsWithoutHead::new(
             head,
-            provider,
+            BlockchainProvider::new(provider)?,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
@@ -1505,14 +1648,16 @@ mod tests {
 
         notifications_tx.send(new_notification.clone()).await?;
 
-        let mut notifications = ExExNotificationsWithoutHead::new(
+        let mut stream = ExExNotificationsWithoutHead::new(
             node_head,
             provider,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
-        )
-        .with_head(exex_head);
+        );
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        stream.notifications.revert_receipts = Some(events_tx);
+        let mut notifications = stream.with_head(exex_head);
 
         // First notification is the revert of the ExEx head block to get back to the canonical
         // chain
@@ -1520,6 +1665,16 @@ mod tests {
             notifications.next().await.transpose()?,
             Some(exex_head_notification.into_inverted())
         );
+        // The check of the moved head starts before the revert is acknowledged, so the count
+        // never reaches zero in between.
+        for kind in [
+            RevertReceiptKind::HeadCheckStarted,
+            RevertReceiptKind::HeadCheckStarted,
+            RevertReceiptKind::Received,
+        ] {
+            assert_eq!(events_rx.try_recv()?, ExExEvent::RevertReceived(RevertReceipt(kind)));
+        }
+        assert!(events_rx.try_recv().is_err());
         // Second notification is the backfilled block from the canonical chain to get back to the
         // canonical tip
         assert_eq!(notifications.next().await.transpose()?, Some(node_head_notification));

@@ -892,11 +892,11 @@ where
     ChainSpec: EthereumHardforks + Send + Sync + 'static,
 {
     let mut status = match fork.payloads_version() {
-        1 => engine_api.new_payload_v1(payload).await,
-        2 => engine_api.new_payload_v2(payload).await,
-        3 => engine_api.new_payload_v3(payload).await,
-        4 => engine_api.new_payload_v4(payload).await,
-        5 => engine_api.new_payload_v5(payload).await,
+        1 => engine_api.new_payload_v1_metered(payload).await,
+        2 => engine_api.new_payload_v2_metered(payload).await,
+        3 => engine_api.new_payload_v3_metered(payload).await,
+        4 => engine_api.new_payload_v4_metered(payload).await,
+        5 => engine_api.new_payload_v5_metered(payload).await,
         _ => return Err(problem_response(STATUS_BAD_REQUEST, "unsupported-fork", None)),
     }
     .map_err(engine_error_response)?;

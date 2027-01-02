@@ -234,13 +234,13 @@ where
     pub async fn new_payload_v3_metered(
         &self,
         payload: PayloadT::ExecutionData,
-    ) -> RpcResult<PayloadStatus> {
+    ) -> EngineApiResult<PayloadStatus> {
         let start = Instant::now();
 
         let res = Self::new_payload_v3(self, payload).await;
         let elapsed = start.elapsed();
         self.inner.metrics.latency.new_payload_v3.record(elapsed);
-        Ok(res?)
+        res
     }
 
     /// See also <https://github.com/ethereum/execution-apis/blob/7907424db935b93c2fe6a3c0faab943adebe8557/src/engine/prague.md#engine_newpayloadv4>
@@ -264,13 +264,13 @@ where
     pub async fn new_payload_v4_metered(
         &self,
         payload: PayloadT::ExecutionData,
-    ) -> RpcResult<PayloadStatus> {
+    ) -> EngineApiResult<PayloadStatus> {
         let start = Instant::now();
         let res = Self::new_payload_v4(self, payload).await;
 
         let elapsed = start.elapsed();
         self.inner.metrics.latency.new_payload_v4.record(elapsed);
-        Ok(res?)
+        res
     }
 
     /// Handler for `engine_newPayloadV5`
@@ -297,12 +297,12 @@ where
     pub async fn new_payload_v5_metered(
         &self,
         payload: PayloadT::ExecutionData,
-    ) -> RpcResult<PayloadStatus> {
+    ) -> EngineApiResult<PayloadStatus> {
         let start = Instant::now();
         let res = Self::new_payload_v5(self, payload).await;
         let elapsed = start.elapsed();
         self.inner.metrics.latency.new_payload_v5.record(elapsed);
-        Ok(res?)
+        res
     }
 
     /// Handler for `engine_newPayloadV6`.
@@ -1429,7 +1429,7 @@ where
             }),
         };
 
-        self.new_payload_v3_metered(payload).await
+        Ok(self.new_payload_v3_metered(payload).await?)
     }
 
     /// Handler for `engine_newPayloadV4`
@@ -1456,7 +1456,7 @@ where
             ),
         };
 
-        self.new_payload_v4_metered(payload).await
+        Ok(self.new_payload_v4_metered(payload).await?)
     }
 
     /// Handler for `engine_newPayloadV5`
@@ -1485,7 +1485,7 @@ where
             ),
         };
 
-        self.new_payload_v5_metered(payload).await
+        Ok(self.new_payload_v5_metered(payload).await?)
     }
 
     async fn new_payload_with_witness_v4(

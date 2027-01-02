@@ -1,3 +1,28 @@
+// Copyright 2018 Parity Technologies (UK) Ltd.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+// This file is a modified version of the `kbucket` module of the discv5 crate by Sigma Prime,
+// licensed under Apache-2.0: https://github.com/sigp/discv5
+// The basis of that module has been taken from the rust-libp2p codebase, whose copyright and
+// permission notice is kept above: https://github.com/libp2p/rust-libp2p
+
 //! The routing table: [`KEY_BITS`] buckets indexed by log2 distance from the local key.
 
 use crate::{
@@ -51,6 +76,37 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
     ) -> UpdateResult {
         let Some(bucket) = self.bucket_mut(key) else { return UpdateResult::NotModified };
         bucket.update_status(key, state, direction)
+    }
+
+    /// Replaces the value of a node or pending node and, if given, its connection state.
+    ///
+    /// Returns [`UpdateResult::NotModified`] for the local key and
+    /// [`FailureReason::KeyNonExistent`] for a key that is not in the table.
+    pub fn update_node(
+        &mut self,
+        key: &Key<TNodeId>,
+        value: TVal,
+        state: Option<ConnectionState>,
+    ) -> UpdateResult
+    where
+        TVal: PartialEq,
+    {
+        let Some(bucket) = self.bucket_mut(key) else { return UpdateResult::NotModified };
+        let value_result = bucket.update_value(key, value);
+        if let UpdateResult::Failed(_) = value_result {
+            return value_result
+        }
+        let status_result =
+            state.map_or(UpdateResult::NotModified, |state| bucket.update_status(key, state, None));
+        match (value_result, status_result) {
+            (_, failed @ UpdateResult::Failed(_)) => failed,
+            (_, UpdateResult::UpdatedAndPromoted) => UpdateResult::UpdatedAndPromoted,
+            (UpdateResult::UpdatedPending, _) | (_, UpdateResult::UpdatedPending) => {
+                UpdateResult::UpdatedPending
+            }
+            (UpdateResult::NotModified, UpdateResult::NotModified) => UpdateResult::NotModified,
+            _ => UpdateResult::Updated,
+        }
     }
 
     /// Inserts a node or updates the status and value of an existing node.
@@ -111,9 +167,10 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
 
     /// Removes a member of the table and returns whether it was present.
     ///
-    /// A pending node is not a member, so this returns `false` for it and keeps it pending.
-    /// Removing a member frees a slot that the bucket's pending node takes at the next
-    /// [`Self::apply_pending`] after its timeout.
+    /// A pending node is not a member, so this returns `false` for it and keeps it pending; use
+    /// [`PendingEntry::remove`](crate::PendingEntry::remove) to drop it. Removing a member frees a
+    /// slot that the bucket's pending node takes at the next [`Self::apply_pending`] after its
+    /// timeout.
     pub fn remove(&mut self, key: &Key<TNodeId>) -> bool {
         if let Some(bucket) = self.bucket_mut(key) &&
             let Some(pos) = bucket.position(key)
@@ -122,6 +179,16 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
             return true
         }
         false
+    }
+
+    /// Keeps only the members and pending nodes for which `keep` returns `true`.
+    ///
+    /// Removing a member frees a slot that the bucket's pending node, if kept, takes at the next
+    /// [`Self::apply_pending`] after its timeout.
+    pub fn retain(&mut self, mut keep: impl FnMut(&Node<TNodeId, TVal>) -> bool) {
+        for bucket in &mut self.buckets {
+            bucket.retain(&mut keep);
+        }
     }
 
     /// Returns the entry for `key`, [`Entry::SelfEntry`] for the local key.
@@ -162,6 +229,38 @@ impl<TNodeId, TVal> KBucketsTable<TNodeId, TVal> {
     {
         self.closest_nodes(target)
             .map(|node| ClosestValue { key: node.key.clone(), value: node.value.clone() })
+    }
+
+    /// Returns up to `max_nodes` connected members at the given log2 distances from the local key,
+    /// used to answer a `FINDNODE` request.
+    ///
+    /// Distances are visited in the given order, skipping repeated ones and those outside
+    /// `1..=256`. Nodes of one distance are returned in bucket order.
+    pub fn nodes_by_distances(
+        &self,
+        log2_distances: &[u64],
+        max_nodes: usize,
+    ) -> Vec<EntryRefView<'_, TNodeId, TVal>> {
+        let mut seen = [false; KEY_BITS];
+        let mut indices = [0; KEY_BITS];
+        let mut num_indices = 0;
+        for &log2 in log2_distances {
+            if let Some(index) = log2.checked_sub(1).and_then(|index| usize::try_from(index).ok()) &&
+                index < KEY_BITS &&
+                !seen[index]
+            {
+                seen[index] = true;
+                indices[num_indices] = index;
+                num_indices += 1;
+            }
+        }
+        indices[..num_indices]
+            .iter()
+            .flat_map(|&index| self.buckets[index].iter())
+            .filter(|node| node.status.is_connected())
+            .take(max_nodes)
+            .map(EntryRefView::new)
+            .collect()
     }
 
     /// Applies every pending node whose timeout has elapsed at `now` and returns the applied
@@ -456,8 +555,17 @@ mod tests {
             table.insert_or_update(&key, 2, INCOMING, now),
             InsertResult::Updated { promoted_to_connected: false }
         );
+        assert_eq!(table.update_node(&key, 2, None), UpdateResult::NotModified);
+        assert_eq!(
+            table.update_node(&key, 3, Some(ConnectionState::Disconnected)),
+            UpdateResult::Updated
+        );
+        assert_eq!(
+            table.update_node(&key, 3, Some(ConnectionState::Connected)),
+            UpdateResult::UpdatedAndPromoted
+        );
         let Entry::Present(entry, status) = table.entry(&key) else { panic!("present") };
-        assert_eq!((*entry.value(), status), (2, INCOMING));
+        assert_eq!((*entry.value(), status), (3, INCOMING));
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -543,6 +651,8 @@ mod tests {
 
         // Reads cannot apply the node, and a mutation at a time it is due does not either.
         assert_eq!(table.closest_values(&key_100).count(), MAX_NODES_PER_BUCKET);
+        still_pending(&mut table);
+        assert_eq!(table.nodes_by_distances(&[256], MAX_NODES_PER_BUCKET).len(), 15);
         still_pending(&mut table);
         assert_eq!(
             table.insert_or_update(&key(256, 1), 1, CONNECTED, now + TIMEOUT),
@@ -648,7 +758,7 @@ mod tests {
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
-    fn pending_entry_update() {
+    fn pending_entry_remove_and_update() {
         let now = Instant::now();
         let mut table = table(MAX_NODES_PER_BUCKET);
         full_bucket(&mut table, now);
@@ -663,6 +773,63 @@ mod tests {
         let key_256_100 = key(256, 100);
         let Entry::Pending(entry, status) = table.entry(&key_256_100) else { panic!("pending") };
         assert_eq!((*entry.value(), status), (5, INCOMING));
+        entry.remove();
+
+        assert!(table.apply_pending(now + TIMEOUT).is_empty());
+        assert!(matches!(table.entry(&key(256, 100)), Entry::Absent(_)));
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn retain_drops_members_and_pending_nodes() {
+        // Disconnected members `0` and `1`, connected members `2..16` and the pending node `100`.
+        let full_bucket_with_pending = |now| {
+            let mut table = table(MAX_NODES_PER_BUCKET);
+            for n in 0..2 {
+                assert_eq!(
+                    table.insert_or_update(&key(256, n), 0, DISCONNECTED, now),
+                    InsertResult::Inserted
+                );
+            }
+            for n in 2..MAX_NODES_PER_BUCKET as u8 {
+                assert_eq!(
+                    table.insert_or_update(&key(256, n), 0, CONNECTED, now),
+                    InsertResult::Inserted
+                );
+            }
+            assert_eq!(
+                table.insert_or_update(&key(256, 100), 0, CONNECTED, now),
+                InsertResult::Pending { disconnected: key(256, 0) }
+            );
+            table
+        };
+        let now = Instant::now();
+        let key_100 = key(256, 100);
+
+        // Dropping a disconnected member, a connected member and the pending node leaves the
+        // other members in order, and nothing is left to apply.
+        let mut table = full_bucket_with_pending(now);
+        table.retain(|node| !matches!(node.key.preimage()[31], 0 | 5 | 100));
+        assert_eq!(bucket_keys(&table, &key_100), [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(table.get_bucket(&key_100).unwrap().num_connected(), 13);
+        assert!(matches!(table.entry(&key_100), Entry::Absent(_)));
+        assert!(table.apply_pending(now + TIMEOUT).is_empty());
+        assert_eq!(bucket_keys(&table, &key_100), [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+
+        // Keeping the pending node while a member goes frees the slot it takes.
+        let mut table = full_bucket_with_pending(now);
+        table.retain(|node| node.key.preimage()[31] != 0);
+        assert_eq!(table.get_bucket(&key_100).unwrap().num_entries(), MAX_NODES_PER_BUCKET - 1);
+        assert!(matches!(table.entry(&key_100), Entry::Pending(..)));
+        assert_eq!(
+            table.apply_pending(now + TIMEOUT),
+            [AppliedPending { inserted: key(256, 100), evicted: None }]
+        );
+        assert_eq!(
+            bucket_keys(&table, &key_100),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 100]
+        );
+        assert_eq!(table.get_bucket(&key_100).unwrap().num_connected(), 15);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -732,6 +899,40 @@ mod tests {
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn nodes_by_distances_returns_connected_nodes() {
+        let now = Instant::now();
+        let mut table = table(MAX_NODES_PER_BUCKET);
+        for n in 0..4 {
+            let _ = table.insert_or_update(&key(256, n), 0, CONNECTED, now);
+            let _ = table.insert_or_update(&key(255, n), 0, CONNECTED, now);
+            let _ = table.insert_or_update(&key(254, n), 0, DISCONNECTED, now);
+        }
+        let ids = |table: &Table, distances: &[u64], max| {
+            table
+                .nodes_by_distances(distances, max)
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.node.key.log2_distance(&Key::new_raw((), [0; 32])),
+                        entry.node.key.preimage()[31],
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&table, &[255, 0, 257, 254, 256, 255], 16),
+            [255, 255, 255, 255, 256, 256, 256, 256]
+                .into_iter()
+                .zip([0, 1, 2, 3, 0, 1, 2, 3])
+                .map(|(d, n)| (Some(d), n))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(ids(&table, &[256, 255], 3).len(), 3);
+        assert!(ids(&table, &[254, u64::MAX], 16).is_empty());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn table_and_iterators_are_send_sync() {
         const fn assert_send_sync<T: Send + Sync>(_: &T) {}
         let table = KBucketsTable::<[u8; 32], u32>::new(
@@ -751,9 +952,11 @@ mod tests {
         Insert { key: (usize, u8), value: u32, connected: bool, incoming: bool },
         EntryInsert { key: (usize, u8), connected: bool, incoming: bool },
         UpdateStatus { key: (usize, u8), connected: bool, incoming: Option<bool> },
+        UpdateValue { key: (usize, u8), value: u32 },
         Remove { key: (usize, u8) },
         Advance { secs: u64 },
         Closest { target: [u8; 32] },
+        ByDistances { distances: Vec<u64>, max: usize },
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -769,9 +972,12 @@ mod tests {
             4 => (key.clone(), any::<bool>(), any::<Option<bool>>()).prop_map(
                 |(key, connected, incoming)| Op::UpdateStatus { key, connected, incoming }
             ),
+            1 => (key.clone(), 0u32..3).prop_map(|(key, value)| Op::UpdateValue { key, value }),
             1 => key.prop_map(|key| Op::Remove { key }),
             2 => (0u64..=12).prop_map(|secs| Op::Advance { secs }),
             1 => any::<[u8; 32]>().prop_map(|target| Op::Closest { target }),
+            1 => (vec(250u64..=258, 0..6), 0usize..40)
+                .prop_map(|(distances, max)| Op::ByDistances { distances, max }),
         ]
     }
 
@@ -875,6 +1081,9 @@ mod tests {
                                 incoming.map(|_| status.direction),
                             );
                         }
+                        Op::UpdateValue { key: (log2, n), value } => {
+                            let _ = table.update_node(&key(log2, n), value, None);
+                        }
                         Op::Remove { key: (log2, n) } => {
                             let _ = table.remove(&key(log2, n));
                         }
@@ -903,6 +1112,16 @@ mod tests {
                                 "not strictly sorted"
                             );
                             prop_assert_eq!(distances.len(), table.iter_ref().count());
+                        }
+                        Op::ByDistances { distances, max } => {
+                            let local = table.local_key.clone();
+                            let nodes = table.nodes_by_distances(&distances, max);
+                            prop_assert!(nodes.len() <= max);
+                            for node in nodes {
+                                prop_assert!(node.status.is_connected());
+                                let log2 = node.node.key.log2_distance(&local).unwrap();
+                                prop_assert!(distances.contains(&log2));
+                            }
                         }
                     }
                     check_invariants(&table, MAX_INCOMING)?;

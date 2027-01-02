@@ -195,6 +195,14 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.all_transactions.txs.values().map(|tx| tx.transaction.sender()).collect()
     }
 
+    /// Returns the ids of all senders and pending EIP-7702 authorities the pool keeps state for.
+    ///
+    /// The size hint is exact. An id is returned twice if it is both a sender and an authority.
+    pub(crate) fn tracked_senders(&self) -> impl Iterator<Item = SenderId> + '_ {
+        // Every sender with a transaction has an entry in `sender_info`.
+        self.all_transactions.sender_info.keys().chain(self.all_transactions.auths.keys()).copied()
+    }
+
     /// Returns stats about the size of pool.
     pub fn size(&self) -> PoolSize {
         PoolSize {
@@ -546,6 +554,19 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.basefee_pool.len() + self.queued_pool.len() + self.blob_pool.len()
     }
 
+    /// Returns an iterator over all transactions that can be propagated: pending ones first, then
+    /// those waiting for a lower fee, then queued ones.
+    pub(crate) fn propagatable_transactions_iter(
+        &self,
+    ) -> impl Iterator<Item = Arc<ValidPoolTransaction<T::Transaction>>> + '_ {
+        self.pending_pool
+            .all()
+            .chain(self.basefee_pool.all())
+            .chain(self.blob_pool.all())
+            .chain(self.queued_pool.all())
+            .filter(|tx| tx.propagate)
+    }
+
     /// Returns queued and pending transactions for the specified sender
     pub fn queued_and_pending_txs_by_sender(
         &self,
@@ -756,7 +777,6 @@ impl<T: TransactionOrdering> TxPool<T> {
         // Update the rest of block info (without triggering fee updates again)
         self.all_transactions.set_block_info(block_info);
 
-        self.update_transaction_type_metrics();
         self.metrics.performed_state_updates.increment(1);
 
         OnNewCanonicalStateOutcome {
@@ -767,7 +787,7 @@ impl<T: TransactionOrdering> TxPool<T> {
         }
     }
 
-    /// Update sub-pools size metrics.
+    /// Updates pool size and transaction type metrics.
     pub(crate) fn update_size_metrics(&self) {
         self.all_transactions.update_size_metrics();
         let stats = self.size();
@@ -780,6 +800,7 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.metrics.blob_pool_transactions.set(stats.blob as f64);
         self.metrics.blob_pool_size_bytes.set(stats.blob_size as f64);
         self.metrics.total_transactions.set(stats.total as f64);
+        self.update_transaction_type_metrics();
     }
 
     /// Updates transaction type metrics for the entire pool.
@@ -833,11 +854,10 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.validate_auth(&tx, on_chain_nonce, on_chain_code_hash)?;
 
         // Update sender info with balance and nonce
-        self.all_transactions
-            .sender_info
-            .entry(tx.sender_id())
-            .or_default()
-            .update(on_chain_nonce, on_chain_balance);
+        let sender = tx.sender_id();
+        let info = self.all_transactions.sender_info.entry(sender);
+        let new_sender = matches!(info, hash_map::Entry::Vacant(_));
+        info.or_default().update(on_chain_nonce, on_chain_balance);
 
         match self.all_transactions.insert_tx(tx, on_chain_balance, on_chain_nonce) {
             Ok(InsertOk { transaction, move_to, replaced_tx, mut updates, state }) => {
@@ -885,6 +905,11 @@ impl<T: TransactionOrdering> TxPool<T> {
                 Ok(res)
             }
             Err(err) => {
+                // A rejected transaction from a sender without pooled transactions must not leave
+                // its info behind, nothing else would remove it.
+                if new_sender {
+                    self.all_transactions.sender_info.remove(&sender);
+                }
                 // Update invalid transactions metric
                 self.metrics.invalid_transactions.increment(1);
                 match err {
@@ -2329,11 +2354,18 @@ impl<T: PoolTransaction> AllTransactions<T> {
         self.txs.is_empty()
     }
 
-    /// Asserts that the bijection between `by_hash` and `txs` is valid.
+    /// Asserts that the bijection between `by_hash` and `txs` is valid and that `auths` holds
+    /// exactly the authorities of the pooled transactions.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn assert_invariants(&self) {
         assert_eq!(self.by_hash.len(), self.txs.len(), "by_hash.len() != txs.len()");
-        assert!(self.auths.len() <= self.txs.len(), "auths.len() > txs.len()");
+        let mut expected = FxHashMap::<SenderId, B256Set>::default();
+        for tx in self.txs.values() {
+            for auth in tx.transaction.authority_ids.iter().flatten() {
+                expected.entry(*auth).or_default().insert(*tx.transaction.hash());
+            }
+        }
+        assert_eq!(self.auths, expected, "auths does not match pooled authorities");
     }
 }
 
@@ -2523,12 +2555,16 @@ impl SenderInfo {
 mod tests {
     use super::*;
     use crate::{
-        test_utils::{MockOrdering, MockTransaction, MockTransactionFactory, MockTransactionSet},
+        test_utils::{
+            testing_pool, MockOrdering, MockTransaction, MockTransactionFactory, MockTransactionSet,
+        },
         traits::TransactionOrigin,
-        SubPoolLimit,
+        SubPoolLimit, TransactionPool,
     };
     use alloy_consensus::{Transaction, TxType};
     use alloy_primitives::address;
+    use metrics::atomics::AtomicU64;
+    use std::sync::atomic;
 
     #[reth_concurrency::test]
     fn test_insert_blob() {
@@ -4429,6 +4465,28 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    fn rejected_transaction_drops_info_of_new_sender() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+        let template = MockTransaction::eip1559();
+
+        // A zero fee cap is below the protocol minimum, so the insert fails.
+        let rejected = f.validated(template.clone().with_nonce(0).with_max_fee(0).rng_hash());
+        let sender = rejected.sender_id();
+        let err = pool.add_transaction(rejected, U256::from(1_000), 0, None).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(0)));
+        assert!(pool.all_transactions.sender_info.is_empty());
+
+        // A sender with pooled transactions keeps its info.
+        let pooled = f.validated(template.clone().with_nonce(0).rng_hash());
+        pool.add_transaction(pooled, U256::from(1_000), 0, None).unwrap();
+        let rejected = f.validated(template.with_nonce(1).with_max_fee(0).rng_hash());
+        let err = pool.add_transaction(rejected, U256::from(1_000), 0, None).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(0)));
+        assert!(pool.all_transactions.sender_info.contains_key(&sender));
+    }
+
+    #[reth_concurrency::test]
     fn canonical_update_drops_info_of_senders_without_transactions() {
         let mut f = MockTransactionFactory::default();
         let mut pool = TxPool::new(MockOrdering::default(), Default::default());
@@ -4935,6 +4993,20 @@ mod tests {
         assert!(pool.pending_transactions().is_empty());
         assert!(pool.contains(v1.hash()));
         assert!(pool.contains(v3.hash()));
+    }
+
+    #[reth_concurrency::test]
+    async fn transaction_type_gauge_tracks_pool_changes() {
+        let pool = testing_pool();
+        let gauge = Arc::new(AtomicU64::new(0));
+        pool.inner().pool.write().metrics.total_eip1559_transactions = gauge.clone().into();
+        let count = || f64::from_bits(gauge.load(atomic::Ordering::Relaxed));
+
+        let added = pool.add_external_transaction(MockTransaction::eip1559()).await.unwrap();
+        assert_eq!(count(), 1.0);
+
+        pool.remove_transaction(added.hash).unwrap();
+        assert_eq!(count(), 0.0);
     }
 
     #[reth_concurrency::test]
@@ -5670,5 +5742,26 @@ mod tests {
         assert_eq!(t1.id().nonce, 1, "expected nonce 1, got {}", t1.id().nonce);
         assert_eq!(t2.id().nonce, 2, "expected nonce 2, got {}", t2.id().nonce);
         assert_eq!(t3.id().nonce, 3, "expected nonce 3, got {}", t3.id().nonce);
+    }
+
+    #[reth_concurrency::test]
+    fn test_invariants_hold_with_multiple_authorities() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+
+        let mut tx = f.validated(MockTransaction::eip7702());
+        tx.authority_ids = Some(vec![
+            f.ids.sender_id_or_create(Address::with_last_byte(0xa1)),
+            f.ids.sender_id_or_create(Address::with_last_byte(0xa2)),
+        ]);
+        let hash = *tx.hash();
+        pool.add_transaction(tx, U256::MAX, 0, None).unwrap();
+
+        assert_eq!(pool.all_transactions.auths.len(), 2);
+        pool.assert_invariants();
+
+        assert_eq!(pool.remove_transactions(vec![hash]).len(), 1);
+        assert!(pool.all_transactions.auths.is_empty());
+        pool.assert_invariants();
     }
 }

@@ -20,7 +20,7 @@ use reth_cli_util::{get_secret_key, load_secret_key::SecretKeyError};
 use reth_config::Config;
 use reth_discv4::{NodeRecord, DEFAULT_DISCOVERY_ADDR, DEFAULT_DISCOVERY_PORT};
 use reth_discv5::{
-    discv5::ListenConfig, DEFAULT_COUNT_BOOTSTRAP_LOOKUPS, DEFAULT_DISCOVERY_V5_PORT,
+    ListenConfig, DEFAULT_COUNT_BOOTSTRAP_LOOKUPS, DEFAULT_DISCOVERY_V5_PORT,
     DEFAULT_SECONDS_BOOTSTRAP_LOOKUP_INTERVAL, DEFAULT_SECONDS_LOOKUP_INTERVAL,
 };
 use reth_net_banlist::IpFilter;
@@ -351,7 +351,7 @@ pub struct NetworkArgs {
 
     /// Max number of seen transactions to remember per peer.
     ///
-    /// Default is 320 transaction hashes.
+    /// Default is 4096 transaction hashes.
     #[arg(long = "max-seen-tx-history", value_name = "COUNT", default_value_t = DefaultNetworkArgs::get_global().max_seen_tx_history, verbatim_doc_comment)]
     pub max_seen_tx_history: u32,
 
@@ -612,13 +612,12 @@ impl NetworkArgs {
                 })
             })
             .unwrap_or_else(|| chain_spec.bootnodes().unwrap_or_else(mainnet_nodes));
-        let peers_file = self.peers_file.clone().unwrap_or(default_peers_file);
 
         // Configure peer connections
         let ip_filter = self.ip_filter();
         let peers_config = config
             .peers_config_with_basic_nodes_from_file(
-                self.persistent_peers_file(peers_file).as_deref(),
+                self.persistent_peers_file(default_peers_file).as_deref(),
             )
             .with_max_inbound_opt(self.resolved_max_inbound_peers())
             .with_max_outbound_opt(self.resolved_max_outbound_peers())
@@ -660,9 +659,9 @@ impl NetworkArgs {
             .network_id(self.network_id)
     }
 
-    /// If `no_persist_peers` is false then this returns the path to the persistent peers file path.
-    pub fn persistent_peers_file(&self, peers_file: PathBuf) -> Option<PathBuf> {
-        self.no_persist_peers.not().then_some(peers_file)
+    /// Returns the configured peers file or the default path, unless persistence is disabled.
+    pub fn persistent_peers_file(&self, default_peers_file: PathBuf) -> Option<PathBuf> {
+        self.no_persist_peers.not().then(|| self.peers_file.clone().unwrap_or(default_peers_file))
     }
 
     /// Configures the [`DiscoveryArgs`].
@@ -1096,22 +1095,19 @@ impl DiscoveryArgs {
             SocketAddr::V6(addr) => Some(*addr.ip()),
         });
 
-        let mut discv5_config_builder =
-            reth_discv5::discv5::ConfigBuilder::new(ListenConfig::from_two_sockets(
+        let mut builder = reth_discv5::Config::builder(rlpx_tcp_socket).listen_config(
+            ListenConfig::from_two_sockets(
                 discv5_addr_ipv4.map(|addr| SocketAddrV4::new(addr, discv5_port.unwrap_or(*port))),
                 discv5_addr_ipv6
                     .map(|addr| SocketAddrV6::new(addr, discv5_port_ipv6.unwrap_or(*port), 0, 0)),
-            ));
+            ),
+        );
 
         if has_discv5_addr_args || self.disable_nat {
             // disable native enr update if addresses manually set or nat disabled
-            discv5_config_builder.disable_enr_update();
+            builder = builder.disable_enr_update();
         }
-        // Caps the routing table at 10 nodes per IPv4 /24 and 2 per bucket, so one host cannot
-        // fill the buckets that seed lookups.
-        discv5_config_builder.ip_limit();
-        reth_discv5::Config::builder(rlpx_tcp_socket)
-            .discv5_config(discv5_config_builder.build())
+        builder
             .add_unsigned_boot_nodes(boot_nodes)
             .lookup_interval(*discv5_lookup_interval)
             .bootstrap_lookup_interval(*discv5_bootstrap_lookup_interval)
@@ -1716,6 +1712,7 @@ mod tests {
         let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
 
         let peers_file = std::env::temp_dir().join(format!("reth_peers_test_{}.json", unique));
+        let default_peers_file = peers_file.with_extension("default.json");
         fs::write(&peers_file, format!("[\"{}\"]", enode)).expect("write peers file");
 
         // Build NetworkArgs with peers_file set and no_persist_peers=false
@@ -1731,7 +1728,7 @@ mod tests {
             &Config::default(),
             MAINNET.clone(),
             secret_key,
-            peers_file.clone(),
+            default_peers_file.clone(),
             Runtime::test(),
         );
 
@@ -1743,6 +1740,8 @@ mod tests {
 
         // Cleanup
         let _ = fs::remove_file(&peers_file);
+
+        assert_eq!(args.persistent_peers_file(default_peers_file), Some(peers_file));
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
@@ -1801,13 +1800,5 @@ mod tests {
         config.peers.enforce_enr_fork_id = false;
         let args = NetworkArgs { enforce_enr_fork_id: true, ..args };
         assert!(enforced(&args, &config));
-    }
-
-    #[test]
-    fn discv5_enables_ip_limit() {
-        let rlpx = SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_DISCOVERY_PORT));
-        let mut config = DiscoveryArgs::default().discovery_v5_builder(rlpx, []).build();
-
-        assert!(config.discv5_config_mut().ip_limit);
     }
 }

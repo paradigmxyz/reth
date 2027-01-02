@@ -478,6 +478,23 @@ where
         let overlay = self.execution_overlay.get().expect("execution overlay was just initialized");
         Ok((&overlay.overlay, overlay.historical_fallback.as_ref()))
     }
+
+    /// Pins trie and hashed state reverts for the first read, or returns `false` if the trie ones
+    /// aren't cached and that read would rewind the trie, which takes up to seconds for an old
+    /// parent.
+    pub fn pin_cached_trie_reverts(&mut self) -> ProviderResult<bool>
+    where
+        Provider::Target: StageCheckpointReader
+            + PruneCheckpointReader
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + DBProvider
+            + BlockNumReader
+            + StorageSettingsCache,
+    {
+        let Some(overlay_builder) = &mut self.overlay_builder else { return Ok(true) };
+        overlay_builder.pin_cached_trie_reverts(&*self.provider.as_ref().get_ref().0)
+    }
 }
 
 impl<Provider, N: NodePrimitives> Drop for OverlayStateProvider<Provider, N>
@@ -686,18 +703,38 @@ where
         &self,
         mut input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        let overlay = self.state_trie_overlay(true)?;
+        // Exact trie reverts cost one root for each block above an old parent. The trie at the
+        // database tip gives the same root when the prefix sets cover every reverted key.
+        let overlay = self.state_trie_overlay(false)?;
         if overlay.skipped_for_reused_sparse_trie() {
             return Err(ProviderError::UnsupportedProvider)
         }
-        input.prefix_sets.extend_ref(&overlay.input().prefix_sets);
+        let overlay = overlay.input();
+        // The nodes of an earlier root already account for every key of the overlay.
+        if input.nodes.is_empty() {
+            input.prefix_sets.extend_ref(&overlay.prefix_sets);
+        }
         // Layer cursor factories to avoid copying the accumulated simulation overlay each block.
-        Ok(StateRoot::new(
-            InMemoryTrieCursorFactory::new(self, &input.nodes),
-            HashedPostStateCursorFactory::new(self, &input.state),
-        )
-        .with_prefix_sets(input.prefix_sets.freeze())
-        .root_with_updates()?)
+        reth_trie_db::with_adapter!(self.provider(), |A| {
+            Ok(StateRoot::new(
+                InMemoryTrieCursorFactory::new(
+                    InMemoryTrieCursorFactory::new(
+                        DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
+                        &overlay.nodes,
+                    ),
+                    &input.nodes,
+                ),
+                HashedPostStateCursorFactory::new(
+                    HashedPostStateCursorFactory::new(
+                        DatabaseHashedCursorFactory::new(self.provider().tx()),
+                        &overlay.state,
+                    ),
+                    &input.state,
+                ),
+            )
+            .with_prefix_sets(input.prefix_sets.freeze())
+            .root_with_updates()?)
+        })
     }
 }
 

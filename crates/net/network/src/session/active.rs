@@ -1,7 +1,6 @@
 //! Represents an established session.
 
 use core::sync::atomic::Ordering;
-use reth_concurrency::{_async::time, sync::time::Instant};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -27,9 +26,9 @@ use alloy_eips::merge::{EPOCH_DURATION, EPOCH_SLOTS};
 use alloy_primitives::Sealable;
 use futures::{stream::Fuse, SinkExt, StreamExt};
 use metrics::{Counter, Gauge};
-use reth_concurrency::_async::time::Interval;
+use reth_concurrency::_async::time::{self, Instant, Interval};
 use reth_eth_wire::{
-    errors::{EthHandshakeError, EthStreamError},
+    errors::{EthHandshakeError, EthStreamError, P2PStreamError},
     message::{EthBroadcastMessage, MessageError},
     Capabilities, DisconnectP2P, DisconnectReason, EthMessage, EthSnapMessage, NetworkPrimitives,
     NewBlockPayload,
@@ -43,7 +42,7 @@ use reth_network_api::{PeerRequest, RequestMessage};
 use reth_network_p2p::{error::RequestError, snap::client::SnapResponse};
 use reth_network_peers::PeerId;
 use reth_network_types::session::config::INITIAL_REQUEST_TIMEOUT;
-use reth_primitives_traits::Block;
+use reth_primitives_traits::{Block, SignedTransaction};
 use rustc_hash::FxHashMap;
 use tokio::sync::{
     mpsc::{self, error::TrySendError},
@@ -97,6 +96,14 @@ const SHRINK_CAPACITY_THRESHOLD: usize = 64;
 /// decode individually, so the budget is sized such that their per-poll fixed costs (draining
 /// command channels, advancing the sink, flushing the transport) amortize over a larger batch.
 const RECEIVE_MESSAGE_BUDGET: usize = 16;
+
+/// Limit for the in-memory size of the transactions that a session hashes per broadcast.
+///
+/// Hashing can take several times as long as decoding and is wasted if the broadcast is dropped
+/// because the channel to the transactions manager is full. With this limit, a flood of broadcasts
+/// can't cost a session more time per received byte than decoding thousands of tiny transactions
+/// per message.
+const MAX_HASHED_BROADCAST_SIZE: usize = 8 * 1024;
 
 /// Soft limit for the total number of buffered outgoing broadcast items (e.g. transaction hashes).
 ///
@@ -216,6 +223,11 @@ pub(crate) struct ActiveSession<N: NetworkPrimitives> {
     pub(crate) last_sent_latest_block: Option<u64>,
     /// Deadline for flushing the disconnect message, armed when the disconnect starts.
     pub(crate) disconnect_deadline: Option<Pin<Box<time::Sleep>>>,
+    /// The protocol breach this session is disconnecting for, reported once the disconnect ends.
+    pub(crate) breach: Option<EthStreamError>,
+    /// Whether to hash the transactions of incoming broadcasts, see
+    /// [`SessionManager`](super::SessionManager).
+    pub(crate) hash_broadcasts: bool,
 }
 
 impl<N: NetworkPrimitives> ActiveSession<N> {
@@ -294,13 +306,16 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
         }
 
         /// Processes a response received from the peer
+        ///
+        /// `$prepare` gets the message before it is sent on, if the request is still waiting.
         macro_rules! on_response {
-            ($resp:ident, $item:ident) => {{
+            ($resp:ident, $item:ident $(, $prepare:expr)?) => {{
                 let RequestPair { request_id, message } = $resp;
                 if let Some(req) = self.inflight_requests.remove(&request_id) {
                     match req.request {
                         RequestState::Waiting(PeerRequest::$item { response, .. }) => {
                             trace!(peer_id=?self.remote_peer_id, ?request_id, "received response from peer");
+                            $($prepare(&message);)?
                             let _ = response.send(Ok(message));
                             self.update_request_timeout(req.timestamp, Instant::now());
                         }
@@ -344,6 +359,9 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
                 self.try_emit_broadcast(PeerMessage::NewBlock(block)).into()
             }
             EthMessage::Transactions(msg) => {
+                if self.hash_broadcasts {
+                    hash_transactions(&msg, MAX_HASHED_BROADCAST_SIZE);
+                }
                 self.try_emit_broadcast(PeerMessage::ReceivedTransaction(msg)).into()
             }
             EthMessage::NewPooledTransactionHashes66(msg) => {
@@ -371,7 +389,8 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
                 on_request!(req, PooledTransactions, GetPooledTransactions)
             }
             EthMessage::PooledTransactions(resp) => {
-                on_response!(resp, GetPooledTransactions)
+                // The transactions manager needs every hash to verify the response.
+                on_response!(resp, GetPooledTransactions, |txs| hash_transactions(txs, usize::MAX))
             }
             EthMessage::GetNodeData(req) => {
                 on_request!(req, NodeData, GetNodeData)
@@ -697,8 +716,15 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
         let _ = sender.try_send(ActiveSessionMessage::BadMessage { peer_id: self.remote_peer_id });
     }
 
-    /// Report back that this session has been closed.
+    /// Reports protocol breaches and keepalive timeouts as errors after disconnecting.
     fn emit_disconnect(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(error) = self.breach.take() {
+            return self.close_on_error(error, cx)
+        }
+        if self.conn.inner().ping_timed_out() {
+            return self.close_on_error(P2PStreamError::PingTimeout.into(), cx)
+        }
+
         trace!(target: "net::session", remote_peer_id=?self.remote_peer_id, "emitting disconnect");
         let msg = ActiveSessionMessage::Disconnected {
             peer_id: self.remote_peer_id,
@@ -742,6 +768,13 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
         self.emit_disconnect(cx)
     }
 
+    /// Disconnects with [`DisconnectReason::ProtocolBreach`] and reports `error` once done.
+    fn disconnect_on_breach(&mut self, error: EthStreamError, cx: &mut Context<'_>) -> Poll<()> {
+        self.on_bad_message();
+        self.breach = Some(error);
+        self.try_disconnect(DisconnectReason::ProtocolBreach, cx)
+    }
+
     /// Attempts to disconnect by sending the given disconnect reason
     fn try_disconnect(&mut self, reason: DisconnectReason, cx: &mut Context<'_>) -> Poll<()> {
         match self.start_disconnect(reason) {
@@ -769,6 +802,10 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
         // Keep scanning after a breach: the session may stay open, and callers such as the
         // transaction fetcher rely on the session to resolve every expired request.
         let mut breach = false;
+        // A shorter RTT estimate can give new requests earlier deadlines than any already
+        // in flight. Keep the regular tick if it comes first.
+        let next_tick = now + self.internal_request_timeout_interval.period();
+        let mut next_deadline = next_tick;
         for (id, req) in &mut self.inflight_requests {
             if req.is_timed_out(now) {
                 if req.is_waiting() {
@@ -777,7 +814,13 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
                 } else if now - req.timestamp > self.protocol_breach_request_timeout {
                     breach = true;
                 }
+            } else {
+                next_deadline = next_deadline.min(req.deadline);
             }
+        }
+
+        if next_deadline < next_tick {
+            self.internal_request_timeout_interval.reset_at(next_deadline);
         }
 
         breach
@@ -789,6 +832,16 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
 
         let current = Duration::from_millis(self.internal_request_timeout.load(Ordering::Relaxed));
         let request_timeout = calculate_new_timeout(current, elapsed);
+
+        // A new interval ticks immediately, so recheck outstanding requests even when the
+        // period is unchanged. Drop the armed timer after the last reply to avoid an idle wakeup.
+        if !self.inflight_requests.is_empty() &&
+            request_timeout == self.internal_request_timeout_interval.period()
+        {
+            self.internal_request_timeout_interval.reset_at(received);
+            return
+        }
+
         self.internal_request_timeout.store(request_timeout.as_millis() as u64, Ordering::Relaxed);
         self.internal_request_timeout_interval = request_timeout_interval(request_timeout);
     }
@@ -887,10 +940,10 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
                 }
             }
 
-            let deadline = this.request_deadline();
-
+            let mut deadline = None;
             while let Poll::Ready(Some(req)) = this.internal_request_rx.poll_next_unpin(cx) {
                 progress = true;
+                let deadline = *deadline.get_or_insert_with(|| this.request_deadline());
                 this.on_internal_peer_request(req, deadline);
             }
 
@@ -999,9 +1052,7 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
                                     }
                                     OnIncomingMessageOutcome::BadMessage { error, message } => {
                                         debug!(target: "net::session", %error, msg=?message, remote_peer_id=?this.remote_peer_id, "received invalid protocol message");
-                                        this.on_bad_message();
-                                        return this
-                                            .try_disconnect(DisconnectReason::ProtocolBreach, cx)
+                                        return this.disconnect_on_breach(error, cx)
                                     }
                                     OnIncomingMessageOutcome::NoCapacity(msg) => {
                                         // failed to send due to lack of capacity
@@ -1012,8 +1063,7 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
                             Err(err) => {
                                 debug!(target: "net::session", %err, remote_peer_id=?this.remote_peer_id, "failed to receive message");
                                 if err.is_protocol_breach() {
-                                    this.on_bad_message();
-                                    return this.try_disconnect(DisconnectReason::ProtocolBreach, cx)
+                                    return this.disconnect_on_breach(err, cx)
                                 }
                                 return this.close_on_error(err, cx)
                             }
@@ -1122,7 +1172,7 @@ impl<N: NetworkPrimitives> InflightRequest<PeerRequest<N>> {
     /// Returns true if the request is timedout
     #[inline]
     fn is_timed_out(&self, now: Instant) -> bool {
-        now > self.deadline
+        now >= self.deadline
     }
 
     /// Returns true if we're still waiting for a response
@@ -1375,18 +1425,38 @@ impl<N: NetworkPrimitives> Drop for QueuedOutgoingMessages<N> {
     }
 }
 
+/// Computes the hashes of received transactions, which cache them on first use.
+///
+/// One transactions manager task handles the transactions of all sessions, so the hashes are
+/// computed on the session tasks. The manager computes those of the transactions beyond the first
+/// `max_size` bytes in memory.
+fn hash_transactions<T: SignedTransaction>(transactions: &[T], max_size: usize) {
+    let mut size = 0;
+    for tx in transactions {
+        size += tx.size();
+        if size > max_size {
+            break
+        }
+        let _ = tx.tx_hash();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{
-        conn::EthPeerConnection, handle::PendingSessionEvent, start_pending_incoming_session,
-        SessionMessageConfig,
+    use crate::{
+        error::SessionError,
+        session::{
+            conn::EthPeerConnection, handle::PendingSessionEvent, start_pending_incoming_session,
+            SessionMessageConfig,
+        },
     };
+    use alloy_consensus::{Signed, TxLegacy};
     use alloy_eips::{
         eip2124::ForkFilter,
         eip7594::{Cell, MAX_BLOBS_PER_TX_FUSAKA},
     };
-    use alloy_primitives::{B128, B256};
+    use alloy_primitives::{Signature, B128, B256};
     use futures::task::noop_waker;
     use reth_chainspec::MAINNET;
     use reth_ecies::stream::ECIESStream;
@@ -1401,13 +1471,14 @@ mod tests {
             AccountRangeMessage, BlockAccessListsMessage, GetAccountRangeMessage,
             GetBlockAccessListsMessage,
         },
-        BlockAccessLists, BlockHashNumber, CellMasks, Cells, EthMessageID, GetCells,
-        NewBlockHashes, NewPooledTransactionHashes72,
+        BlockAccessLists, BlockHashNumber, BlockRangeUpdate, CellMasks, Cells, EthMessageID,
+        GetCells, NewBlockHashes, NewPooledTransactionHashes72,
     };
     use reth_ethereum_forks::EthereumHardfork;
+    use reth_ethereum_primitives::TransactionSigned;
     use reth_network_p2p::error::RequestResult;
     use reth_network_peers::pk2id;
-    use reth_network_types::session::config::PROTOCOL_BREACH_REQUEST_TIMEOUT;
+    use reth_network_types::{session::config::PROTOCOL_BREACH_REQUEST_TIMEOUT, BackoffKind};
     use secp256k1::SecretKey;
     use std::future::poll_fn;
     use tokio::{
@@ -1551,6 +1622,8 @@ mod tests {
                         range_update_interval: None,
                         last_sent_latest_block: None,
                         disconnect_deadline: None,
+                        breach: None,
+                        hash_broadcasts: true,
                     }
                 }
                 ev => {
@@ -1689,6 +1762,64 @@ mod tests {
             let (incoming, _) = listener.accept().await.unwrap();
             let session = builder.connect_incoming(incoming).await;
             session.await;
+            // The breach is reported as an error, so the manager applies its peer policy.
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::BadMessage { .. })
+            ));
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::ClosedOnConnectionError {
+                    error: EthStreamError::InvalidMessage(_),
+                    ..
+                })
+            ));
+
+            tx.send(()).unwrap();
+        });
+
+        fut.await;
+        rx.await.unwrap();
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn test_unknown_subprotocol_message_closes_on_fatal_error() {
+        let mut builder = SessionBuilder::default();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+
+        let fut = builder.with_client_stream(local_addr, async move |mut client_stream| {
+            // No shared capability covers this id.
+            client_stream
+                .start_send_raw(RawCapabilityMessage { id: 0x7f, payload: vec![0xc0].into() })
+                .unwrap();
+            client_stream.flush().await.unwrap();
+
+            let msg = client_stream.next().await.unwrap().unwrap_err();
+            assert_eq!(msg.as_disconnected(), Some(DisconnectReason::ProtocolBreach));
+        });
+
+        let (tx, rx) = oneshot::channel();
+
+        reth_concurrency::_async::task::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            let session = builder.connect_incoming(incoming).await;
+            session.await;
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::BadMessage { .. })
+            ));
+            let Some(ActiveSessionMessage::ClosedOnConnectionError { error, .. }) =
+                builder.active_session_rx.next().await
+            else {
+                panic!("expected an error close")
+            };
+            assert!(matches!(
+                error,
+                EthStreamError::P2PStreamError(P2PStreamError::UnknownSubprotocolMessageId(_))
+            ));
+            assert!(error.is_fatal_protocol_error());
 
             tx.send(()).unwrap();
         });
@@ -1724,6 +1855,64 @@ mod tests {
             let (incoming, _) = listener.accept().await.unwrap();
             let session = builder.connect_incoming(incoming).await;
             session.await;
+            // The breach is reported as an error, so the manager applies its peer policy.
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::BadMessage { .. })
+            ));
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::ClosedOnConnectionError {
+                    error: EthStreamError::UnsolicitedResponse { .. },
+                    ..
+                })
+            ));
+
+            tx.send(()).unwrap();
+        });
+
+        fut.await;
+        rx.await.unwrap();
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn test_invalid_block_range_disconnects_with_protocol_breach() {
+        let mut builder = SessionBuilder::default();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+
+        let fut = builder.with_client_stream(local_addr, async move |mut client_stream| {
+            client_stream
+                .send(EthMessage::BlockRangeUpdate(BlockRangeUpdate {
+                    earliest: 10,
+                    latest: 5,
+                    latest_hash: B256::repeat_byte(1),
+                }))
+                .await
+                .unwrap();
+
+            let msg = client_stream.next().await.unwrap().unwrap_err();
+            assert_eq!(msg.as_disconnected(), Some(DisconnectReason::ProtocolBreach));
+        });
+
+        let (tx, rx) = oneshot::channel();
+
+        reth_concurrency::_async::task::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            let session = builder.connect_incoming(incoming).await;
+            session.await;
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::BadMessage { .. })
+            ));
+            assert!(matches!(
+                builder.active_session_rx.next().await,
+                Some(ActiveSessionMessage::ClosedOnConnectionError {
+                    error: EthStreamError::InvalidMessage(_),
+                    ..
+                })
+            ));
 
             tx.send(()).unwrap();
         });
@@ -1793,49 +1982,62 @@ mod tests {
         rx.await.unwrap();
     }
 
-    #[reth_concurrency::test(flavor = "multi_thread")]
+    #[reth_concurrency::test]
     async fn test_request_timeout() {
         reth_tracing::init_test_tracing();
 
         let mut builder = SessionBuilder::default();
+        let (mut session, _peer) = builder.connect_idle_peer().await;
+        time::pause();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local_addr = listener.local_addr().unwrap();
-
-        let request_timeout = Duration::from_millis(100);
-        let drop_timeout = Duration::from_millis(1500);
-
-        let fut = builder.with_client_stream(local_addr, async move |client_stream| {
-            let _client_stream = client_stream;
-            time::sleep(drop_timeout * 60).await;
-        });
-        reth_concurrency::_async::task::spawn(fut);
-
-        let (incoming, _) = listener.accept().await.unwrap();
-        let mut session = builder.connect_incoming(incoming).await;
-        session
-            .internal_request_timeout
-            .store(request_timeout.as_millis() as u64, Ordering::Relaxed);
+        let drop_timeout = INITIAL_REQUEST_TIMEOUT * 2;
         session.protocol_breach_request_timeout = drop_timeout;
-        session.internal_request_timeout_interval =
-            time::interval_at(time::Instant::now(), request_timeout);
-        session
-            .internal_request_timeout_interval
-            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let (tx, rx) = oneshot::channel();
-        let req = PeerRequest::GetBlockBodies { request: GetBlockBodies(vec![]), response: tx };
-        session.on_internal_peer_request(req, Instant::now());
-        reth_concurrency::_async::spawn(session);
 
-        let err = rx.await.unwrap().unwrap_err();
-        assert_eq!(err, RequestError::Timeout);
+        // The second request expires halfway between the original interval ticks.
+        let gap = INITIAL_REQUEST_TIMEOUT / 2;
+        let deadline = session.request_deadline();
+        let (_, first) = dispatch_block_bodies_request(&mut session);
+        assert!(futures::poll!(&mut session).is_pending());
+        time::advance(gap).await;
+        let (tx, requests) = mpsc::channel(1);
+        session.internal_request_rx = ReceiverStream::new(requests).fuse();
+        let (response, second) = oneshot::channel();
+        tx.try_send(PeerRequest::GetBlockBodies { request: GetBlockBodies(Vec::new()), response })
+            .unwrap();
 
-        // wait for protocol breach error
-        let msg = builder.active_session_rx.next().await.unwrap();
-        match msg {
-            ActiveSessionMessage::ProtocolBreach { .. } => {}
-            ev => unreachable!("{ev:?}"),
+        for (mut rx, due) in [(first, deadline), (second, deadline + gap)] {
+            let response = poll_fn(|cx| {
+                assert!(Pin::new(&mut session).poll(cx).is_pending());
+                Pin::new(&mut rx).poll(cx)
+            });
+            let result = time::timeout_at(due + Duration::from_secs(1), response).await.unwrap();
+            assert_eq!(result.unwrap().unwrap_err(), RequestError::Timeout);
+            assert!(Instant::now() >= due);
         }
+
+        // Cross the breach threshold before the next regular tick. An RTT sample capped at
+        // the same maximum must still trigger an immediate check of the timed-out requests.
+        time::advance(gap + Duration::from_secs(1)).await;
+        let now = Instant::now();
+        session.update_request_timeout(now - INITIAL_REQUEST_TIMEOUT, now);
+        time::advance(Duration::from_millis(10)).await;
+        assert!(futures::poll!(&mut session).is_pending());
+        reth_concurrency::_async::spawn(session);
+        let msg =
+            time::timeout(Duration::from_secs(1), builder.active_session_rx.next()).await.unwrap();
+        assert!(matches!(msg, Some(ActiveSessionMessage::ProtocolBreach { .. })));
+    }
+
+    #[reth_concurrency::test]
+    async fn request_timeout_interval_keeps_period_after_reset() {
+        time::pause();
+        let mut interval = request_timeout_interval(INITIAL_REQUEST_TIMEOUT);
+        let start = interval.tick().await;
+        let deadline = start + INITIAL_REQUEST_TIMEOUT / 2;
+        interval.reset_at(deadline);
+        assert_eq!(interval.tick().await, deadline);
+        assert_eq!(interval.period(), INITIAL_REQUEST_TIMEOUT);
+        assert_eq!(interval.tick().await, deadline + INITIAL_REQUEST_TIMEOUT);
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
@@ -2544,7 +2746,7 @@ mod tests {
     #[reth_concurrency::test]
     async fn keepalive_timeout_drives_disconnect_in_same_poll() {
         let mut builder = SessionBuilder::default();
-        let (mut session, _client_stream) = builder.connect_idle_peer().await;
+        let (mut session, mut client_stream) = builder.connect_idle_peer().await;
         time::pause();
 
         let drive_session = poll_fn(|cx| {
@@ -2558,6 +2760,21 @@ mod tests {
             .await
             .expect("keepalive disconnect did not complete");
         assert!(session.is_disconnecting());
+
+        let err = time::timeout(DISCONNECT_TIMEOUT, client_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.as_disconnected(), Some(DisconnectReason::PingTimeout));
+
+        let ActiveSessionMessage::ClosedOnConnectionError { error, .. } =
+            builder.active_session_rx.as_mut().try_recv().unwrap()
+        else {
+            panic!("expected an error close")
+        };
+        assert!(matches!(error, EthStreamError::P2PStreamError(P2PStreamError::PingTimeout)));
+        assert_eq!(error.should_backoff(), Some(BackoffKind::Low));
     }
 
     // This tests that a disconnect completes even if the remote keeps the connection open but
@@ -2624,5 +2841,29 @@ mod tests {
         assert!(calculate_new_timeout(timeout, rtt / 2) > timeout / 2);
         assert!(calculate_new_timeout(timeout, rtt * 2) > timeout);
         assert!(calculate_new_timeout(timeout, rtt * 2) < timeout * 2);
+    }
+
+    #[reth_concurrency::test]
+    async fn broadcasts_are_hashed_up_to_the_size_limit() {
+        let mut builder = SessionBuilder::default();
+        let (mut session, _client_stream) = builder.connect_idle_peer().await;
+        // `TransactionSigned::new_unhashed` computes the hash.
+        let tx = TransactionSigned::Legacy(Signed::new_unhashed(
+            TxLegacy { input: vec![0; MAX_HASHED_BROADCAST_SIZE / 2].into(), ..Default::default() },
+            Signature::test_signature(),
+        ));
+        session.on_incoming_message(EthMessage::Transactions(vec![tx.clone(), tx].into()));
+
+        let Some(ActiveSessionMessage::ValidMessage {
+            message: PeerMessage::ReceivedTransaction(msg),
+            ..
+        }) = builder.active_session_rx.next().await
+        else {
+            panic!("expected a broadcast")
+        };
+        // Only the debug output shows a missing hash, all other accessors compute it.
+        let hashed =
+            msg.iter().map(|tx| !format!("{tx:?}").contains("<uninit>")).collect::<Vec<_>>();
+        assert_eq!(hashed, [true, false]);
     }
 }

@@ -395,22 +395,12 @@ where
         N: NodeBuilderHelper<Payload = I, ChainSpec: From<ChainSpec>>,
         PayloadAttrTy<N>: From<PayloadAttributes>,
     {
-        let mut setup = self.setup.take();
-
-        if let Some(ref mut s) = setup {
-            s.apply::<N>(&mut self.env).await?;
+        if let Some(setup) = &mut self.setup {
+            setup.apply::<N>(&mut self.env).await?;
         }
-
-        let actions = std::mem::take(&mut self.actions);
-
-        for action in actions {
+        for action in self.actions {
             action.execute(&mut self.env).await?;
         }
-
-        // explicitly drop the setup to shutdown the nodes
-        // after all actions have completed
-        drop(setup);
-
         Ok(())
     }
 }

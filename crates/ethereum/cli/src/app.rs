@@ -136,6 +136,10 @@ where
                 let runner = CliRunner::try_with_runtime_config(runtime_config)?;
                 match self.runner_config.take() {
                     Some(config) => runner.with_config(config),
+                    // The node drains RPC on a shutdown request before its tasks stop.
+                    None if matches!(self.cli.command, Commands::Node(_)) => {
+                        runner.with_config(CliRunnerConfig::new().with_shutdown_request(true))
+                    }
                     None => runner,
                 }
             }

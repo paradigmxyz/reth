@@ -39,13 +39,15 @@ pub enum SecretKeyError {
 /// Attempts to load a [`SecretKey`] from a specified path. If no file exists there, then it
 /// generates a secret key and stores it in the provided path. I/O errors might occur during write
 /// operations in the form of a [`SecretKeyError`]
+///
+/// Trailing whitespace in the file, such as a final newline, is ignored.
 pub fn get_secret_key(secret_key_path: &Path) -> Result<SecretKey, SecretKeyError> {
     let exists = secret_key_path.try_exists();
 
     match exists {
         Ok(true) => {
             let contents = fs::read_to_string(secret_key_path)?;
-            Ok(contents.as_str().parse().map_err(SecretKeyError::SecretKeyDecodeError)?)
+            Ok(contents.trim_end().parse().map_err(SecretKeyError::SecretKeyDecodeError)?)
         }
         Ok(false) => {
             if let Some(dir) = secret_key_path.parent() {
@@ -143,5 +145,19 @@ mod tests {
             result,
             Err(SecretKeyError::SecretKeyDecodeError(SecretKeyBaseError::InvalidSecretKey))
         ));
+    }
+
+    #[test]
+    fn test_get_secret_key_trailing_newline() {
+        let hex = "4c0883a69102937d6231471b5dbb6204fe512961708279f8c5c58b3b9c4e8b8f";
+        let path = std::env::temp_dir().join(format!("reth-secret-key-{}", std::process::id()));
+
+        for contents in [hex.to_string(), format!("{hex}\n"), format!("{hex}\r\n")] {
+            fs::write(&path, &contents).unwrap();
+            let result = get_secret_key(&path);
+            fs::remove_file(&path).unwrap();
+
+            assert_eq!(result.unwrap(), parse_secret_key_from_hex(hex).unwrap(), "{contents:?}");
+        }
     }
 }

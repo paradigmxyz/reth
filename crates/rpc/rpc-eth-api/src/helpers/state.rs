@@ -108,20 +108,20 @@ pub trait EthState: LoadState + SpawnBlocking {
 
     /// Returns values from multiple storage positions across multiple addresses.
     ///
-    /// Enforces a cap on total slot count (sum of all slot arrays) and returns an error if
-    /// exceeded.
+    /// Returns an error if no slots are requested, or if the total slot count (sum of all slot
+    /// arrays) exceeds the cap.
     fn storage_values(
         &self,
         requests: HashMap<Address, Vec<JsonStorageKey>>,
         block_id: Option<BlockId>,
     ) -> impl Future<Output = Result<HashMap<Address, Vec<B256>>, Self::Error>> + Send {
         async move {
-            if requests.is_empty() {
+            let total_slots: usize = requests.values().map(|slots| slots.len()).sum();
+            if total_slots == 0 {
                 return Err(Self::Error::from_eth_err(EthApiError::InvalidParams(
                     "empty request".to_string(),
                 )));
             }
-            let total_slots: usize = requests.values().map(|slots| slots.len()).sum();
             if total_slots > DEFAULT_MAX_STORAGE_VALUES_SLOTS {
                 return Err(Self::Error::from_eth_err(EthApiError::InvalidParams(
                     format!(
@@ -279,9 +279,18 @@ pub trait EthState: LoadState + SpawnBlocking {
         Self: EthApiSpec,
     {
         async move {
+            // The storage root below builds the same trie overlay as `eth_getProof`, so it
+            // shares the proof permits.
+            let permit = self
+                .acquire_owned_tracing()
+                .await
+                .map_err(RethError::other)
+                .map_err(EthApiError::Internal)?;
+
             self.ensure_within_proof_window(block_id)?;
 
             self.spawn_blocking_io_with_state(block_id, move |_, state| {
+                let _permit = permit;
                 let account = state.basic_account(&address).map_err(Self::Error::from_eth_err)?;
                 let Some(account) = account else { return Ok(None) };
 

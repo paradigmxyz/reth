@@ -19,9 +19,9 @@
 //! `ExEx`'s **SHOULD** emit an `ExExEvent::FinishedHeight` event to signify what blocks have been
 //! processed. This event is used by Reth to determine what state can be pruned.
 //!
-//! An `ExEx` will only receive notifications for blocks greater than the block emitted in the
-//! event. To clarify: if the `ExEx` emits `ExExEvent::FinishedHeight(0)` it will receive
-//! notifications for any `block_number > 0`.
+//! `FinishedHeight` doesn't choose which notifications an `ExEx` receives. To start after a block
+//! it already processed, an `ExEx` sets its head with
+//! [`ExExContext::set_notifications_with_head`], and only receives notifications after that head.
 //!
 //! # Examples, Assumptions, and Invariants
 //!

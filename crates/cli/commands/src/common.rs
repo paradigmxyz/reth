@@ -122,6 +122,7 @@ impl<C: ChainSpecParser> EnvironmentArgs<C> {
             .wrap_err_with(|| format!("Could not load config file {config_path:?}"))?;
         config.static_files = self.static_files.merge_with_config(config.static_files, false);
         config.static_files.validate()?;
+        config.prune.validate()?;
 
         // Make sure ETL doesn't default to /tmp/, but to whatever datadir is set to
         if config.stages.etl.dir.is_none() {
@@ -423,6 +424,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reth_ethereum_cli::chainspec::EthereumChainSpecParser;
+    use reth_node_ethereum::EthereumNode;
     use std::cell::Cell;
 
     #[test]
@@ -435,6 +438,32 @@ mod tests {
         assert!(AccessRights::RoInconsistent.is_read_only_inconsistent());
         assert!(AccessRights::RoInconsistent.skips_consistency_check());
         assert!(!AccessRights::RO.skips_consistency_check());
+    }
+
+    #[reth_concurrency::test]
+    fn init_rejects_prune_distance_below_minimum() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("reth.toml");
+        reth_fs_util::write(
+            &config_path,
+            "[prune.segments]\naccount_history = { distance = 64 }\n",
+        )
+        .unwrap();
+        let args = EnvironmentArgs::<EthereumChainSpecParser>::try_parse_from([
+            "reth",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+            "--config",
+            config_path.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        let err =
+            args.init::<EthereumNode>(AccessRights::RO, reth_tasks::Runtime::test()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "AccountHistory prune distance 64 is below the minimum pruning distance 10064"
+        );
     }
 
     #[reth_concurrency::test(start_paused = true)]

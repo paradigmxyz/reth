@@ -544,7 +544,7 @@ mod tests {
         sim_bundle::{EthSimBundle, EthSimBundleError},
         EthBundle,
     };
-    use alloy_consensus::{Block, BlockBody, Header, TxEip1559, TxLegacy};
+    use alloy_consensus::{Block, BlockBody, Header, TxEip1559, TxLegacy, TxType};
     use alloy_eips::{
         eip2718::Encodable2718,
         eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
@@ -560,48 +560,54 @@ mod tests {
         error::EthRpcErrorCode,
         simulate::{SimBlock, SimulatePayload},
         state::{AccountOverride, EvmOverrides, StateOverride},
-        BlockOverrides, Bundle, TransactionRequest,
+        AccessList, AccessListItem, AccessListResult, BlockOverrides, Bundle, TransactionRequest,
     };
     use alloy_rpc_types_mev::{
         BundleItem, EthCallBundle, Inclusion, MevSendBundle, ProtocolVersion, SimBundleOverrides,
     };
     use alloy_rpc_types_trace::{parity::TraceType, tracerequest::TraceCallRequest};
-    use evm2::{evm::CacheDB, AccountInfo};
+    use evm2::{evm::CacheDB, interpreter::opcode::op, AccountInfo};
     use jsonrpsee_types::error::{INTERNAL_ERROR_CODE, INVALID_PARAMS_CODE, SERVER_IS_BUSY_CODE};
     use rand::Rng;
-    use reth_chain_state::CanonStateSubscriptions;
-    use reth_chainspec::{ChainSpec, ChainSpecBuilder, ChainSpecProvider, EthChainSpec};
+    use reth_chain_state::{CanonStateSubscriptions, CanonicalInMemoryStateWriter};
+    use reth_chainspec::{ChainSpec, ChainSpecBuilder, ChainSpecProvider, EthChainSpec, MAINNET};
+    use reth_concurrency::_async::time;
     use reth_db_api::{tables, transaction::DbTxMut};
     use reth_db_common::init::{init_genesis, init_genesis_with_settings};
-    use reth_ethereum_primitives::TransactionSigned;
+    use reth_ethereum_primitives::{Receipt, TransactionSigned};
     use reth_evm::{ConfigureEvm, EvmEnvFor, TxEnvFor};
     use reth_evm_ethereum::EthEvmConfig;
+    use reth_execution_types::Chain;
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::{
-        crypto::secp256k1::sign_message, SealedHeader, SignerRecoverable,
+        crypto::secp256k1::sign_message, RecoveredBlock, SealedBlock, SealedHeader,
+        SignerRecoverable,
     };
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{
-            create_test_provider_factory_with_chain_spec, ExtendedAccount, MockEthProvider,
-            NoopProvider,
+            create_test_provider_factory_with_chain_spec,
+            create_test_provider_factory_with_in_memory_state_writer, ExtendedAccount,
+            MockEthProvider, MockNodeTypesWithDB, NoopProvider,
         },
-        BlockWriter, ExecutionOutcome, PruneCheckpointReader, StageCheckpointReader,
-        StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
+        BlockWriter, ExecutionOutcome, PruneCheckpointReader, PruneCheckpointWriter,
+        StageCheckpointReader, StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment,
+        StaticFileWriter,
     };
+    use reth_prune_types::{PruneCheckpoint, PruneMode, PruneModes, PruneSegment};
     use reth_rpc_api::MevSimApiServer;
     use reth_rpc_convert::{EthTxEnvError, TryIntoTxEnv};
     use reth_rpc_eth_api::{
         helpers::{
-            Call, EthBlocks, EthCall, EthTransactions, GetBlockAccessList, LoadPendingBlock,
-            SpawnBlocking,
+            Call, EthBlocks, EthCall, EthTransactions, GetBlockAccessList, LoadFee,
+            LoadPendingBlock, SpawnBlocking,
         },
         node::RpcNodeCoreAdapter,
         EthApiServer,
     };
     use reth_rpc_eth_types::{
-        receipt::EthReceiptConverter, EthConfig, EthStateCacheConfig, GasPriceOracleConfig,
-        RpcInvalidTransactionError,
+        receipt::EthReceiptConverter, simulate::EthSimulateError, EthConfig, EthStateCacheConfig,
+        GasPriceOracleConfig, RpcInvalidTransactionError,
     };
     use reth_rpc_server_types::constants::{
         gas_oracle::MAX_REWARD_PERCENTILE_COUNT, DEFAULT_MAX_CALL_MANY_CALLS,
@@ -798,6 +804,35 @@ mod tests {
         assert_eq!(transaction.block_number, Some(1));
         assert_eq!(transaction.transaction_index, Some(0));
         assert_eq!(transaction.inner.signer(), sender);
+    }
+
+    #[reth_concurrency::test]
+    async fn test_transaction_by_sender_and_nonce_finds_tx_after_nonzero_genesis() {
+        let genesis = Genesis { number: Some(1_000), ..Default::default() };
+        let provider = MockEthProvider::default()
+            .with_chain_spec(ChainSpecBuilder::mainnet().genesis(genesis).build());
+        let tx = TransactionSigned::new_unhashed(
+            reth_ethereum_primitives::Transaction::Legacy(Default::default()),
+            Signature::test_signature(),
+        );
+        let sender = tx.recover_signer().unwrap();
+        provider.add_account(sender, ExtendedAccount::new(1, U256::ZERO));
+        let block = Block {
+            header: Header { number: 1_001, ..Default::default() },
+            body: BlockBody { transactions: vec![tx], ..Default::default() },
+        };
+        let block_hash = block.header.hash_slow();
+        provider.add_block(block_hash, block);
+
+        let api = build_test_eth_api(provider);
+        let transaction =
+            EthTransactions::get_transaction_by_sender_and_nonce(&api, sender, 0, false)
+                .await
+                .unwrap()
+                .expect("matching transaction should be returned");
+
+        assert_eq!(transaction.block_hash, Some(block_hash));
+        assert_eq!(transaction.block_number, Some(1_001));
     }
 
     #[reth_concurrency::test]
@@ -1440,6 +1475,88 @@ mod tests {
         assert_eq!(fee_history.gas_used_ratio, gas_used_ratios);
     }
 
+    /// Rewards of a cached block are read at the requested percentile, not at a rounded one.
+    #[reth_concurrency::test]
+    async fn fee_history_cached_rewards_use_requested_percentiles() {
+        const BASE_FEE: u64 = 1;
+        let (factory, in_memory_state_writer) =
+            create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
+        let genesis_hash = init_genesis(&factory).unwrap();
+
+        // Ten 21000-gas transfers tipping 1 to 10.
+        let transactions = (1..=10u128)
+            .map(|tip| {
+                TransactionSigned::new_unhashed(
+                    reth_ethereum_primitives::Transaction::Eip1559(TxEip1559 {
+                        nonce: tip as u64,
+                        gas_limit: 21_000,
+                        max_priority_fee_per_gas: tip,
+                        max_fee_per_gas: tip + BASE_FEE as u128,
+                        ..Default::default()
+                    }),
+                    Signature::test_signature(),
+                )
+            })
+            .collect();
+        let receipts = (1..=10)
+            .map(|index| Receipt {
+                tx_type: TxType::Eip1559,
+                success: true,
+                cumulative_gas_used: 21_000 * index,
+                logs: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let header = Header {
+            number: 1,
+            parent_hash: genesis_hash,
+            gas_limit: 30_000_000,
+            gas_used: 210_000,
+            base_fee_per_gas: Some(BASE_FEE),
+            ..Default::default()
+        };
+        let block = SealedBlock::seal_slow(Block {
+            header,
+            body: BlockBody { transactions, ..Default::default() },
+        })
+        .try_recover()
+        .unwrap();
+        let outcome =
+            ExecutionOutcome { first_block: 1, receipts: vec![receipts], ..Default::default() };
+
+        let provider_rw = factory.provider_rw().unwrap();
+        provider_rw
+            .append_blocks_with_state(vec![block.clone()], &outcome, Default::default())
+            .unwrap();
+        provider_rw.update_pipeline_stages(1, false).unwrap();
+        provider_rw.commit().unwrap();
+
+        let mut canonical_in_memory_state_writer = CanonicalInMemoryStateWriter::new(
+            factory.chain_info_headers().unwrap(),
+            in_memory_state_writer,
+        );
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
+            factory,
+            canonical_in_memory_state_writer.canonical_in_memory_state().clone(),
+        );
+        let api = build_test_eth_api(provider);
+        canonical_in_memory_state_writer.notify_canon_state(CanonStateNotification::Commit {
+            new: Arc::new(Chain::new([block], outcome, Default::default())),
+        });
+        time::timeout(Duration::from_secs(5), async {
+            while LoadFee::fee_history_cache(&api).upper_bound() != 1 {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 10% of 210000 gas is 21000, which the cheapest transaction covers. 10.1% is 21210,
+        // reached by the second cheapest one.
+        let fee_history =
+            api.fee_history(U64::from(1), 1.into(), Some(vec![10.0, 10.1].into())).await.unwrap();
+        assert_eq!(fee_history.reward, Some(vec![vec![1, 2]]));
+    }
+
     #[reth_concurrency::test]
     async fn call_allowance_respects_rpc_gas_cap() {
         use reth_tasks::pool::BlockingTaskGuard;
@@ -1858,8 +1975,6 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn create_access_list_permit_stays_with_blocking_task() {
-        use alloy_rpc_types_eth::AccessListResult;
-
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .max_blocking_threads(1)
             .enable_all()
@@ -2202,8 +2317,19 @@ mod tests {
         }
     }
 
-    #[reth_concurrency::test]
-    async fn create_access_list_gas_includes_generated_list() {
+    async fn create_access_list_for_code(
+        code: &'static [u8],
+        gas_limit: u64,
+    ) -> Result<AccessListResult, EthApiError> {
+        create_access_list_for_contracts([(Address::repeat_byte(0xaa), code)], gas_limit).await
+    }
+
+    // Calls the first contract, then sends the generated list back and checks that the result stays
+    // the same.
+    async fn create_access_list_for_contracts<const N: usize>(
+        contracts: [(Address, &'static [u8]); N],
+        gas_limit: u64,
+    ) -> Result<AccessListResult, EthApiError> {
         let provider = MockEthProvider::default()
             .with_chain_spec(ChainSpecBuilder::mainnet().berlin_activated().build());
         provider.add_block(
@@ -2215,20 +2341,17 @@ mod tests {
         );
         let sender = Address::repeat_byte(0x11);
         provider.add_account(sender, ExtendedAccount::new(7, U256::MAX));
-        let contract = Address::repeat_byte(0xaa);
-        let state_override = StateOverride::from_iter([(
-            contract,
-            AccountOverride {
-                // PUSH1 0; SLOAD; STOP.
-                code: Some(Bytes::from_static(&[0x60, 0x00, 0x54, 0x00])),
-                ..Default::default()
-            },
-        )]);
+        let state_override = StateOverride::from_iter(contracts.map(|(address, code)| {
+            (
+                address,
+                AccountOverride { code: Some(Bytes::from_static(code)), ..Default::default() },
+            )
+        }));
         let api = build_test_eth_api_with_gas_cap(provider, 30_000);
         let mut request = TransactionRequest::default()
             .with_from(sender)
-            .with_to(contract)
-            .with_gas_limit(100_000);
+            .with_to(contracts[0].0)
+            .with_gas_limit(gas_limit);
         let at = BlockId::latest();
         let result = EthCall::create_access_list_at(
             &api,
@@ -2236,15 +2359,7 @@ mod tests {
             Some(at),
             Some(state_override.clone()),
         )
-        .await
-        .unwrap();
-
-        assert_eq!(result.error, None);
-        assert_eq!(result.access_list.0.len(), 1);
-        assert_eq!(result.access_list.0[0].address, contract);
-        assert_eq!(result.access_list.0[0].storage_keys, vec![B256::ZERO]);
-        // Intrinsic gas + address/key access-list charges + PUSH1 + warm SLOAD.
-        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 3 + 100));
+        .await?;
 
         request.set_access_list(result.access_list.clone());
         let repeated =
@@ -2252,6 +2367,344 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(repeated, result);
+        Ok(result)
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_gas_includes_generated_list() {
+        // PUSH1 0; SLOAD; STOP.
+        let result = create_access_list_for_code(&[0x60, 0x00, 0x54, 0x00], 100_000).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(result.access_list.0.len(), 1);
+        assert_eq!(result.access_list.0[0].address, Address::repeat_byte(0xaa));
+        assert_eq!(result.access_list.0[0].storage_keys, vec![B256::ZERO]);
+        // Intrinsic gas + address/key access-list charges + PUSH1 + warm SLOAD.
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 3 + 100));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_revert_includes_generated_list() {
+        // PUSH1 0; SLOAD; PUSH1 0; PUSH1 0; REVERT.
+        let code = &[0x60, 0x00, 0x54, 0x60, 0x00, 0x60, 0x00, 0xfd];
+        let result = create_access_list_for_code(code, 100_000).await.unwrap();
+        assert_eq!(result.error.as_deref(), Some("execution reverted"));
+        assert_eq!(result.access_list.0.len(), 1);
+        assert_eq!(result.access_list.0[0].address, Address::repeat_byte(0xaa));
+        assert_eq!(result.access_list.0[0].storage_keys, vec![B256::ZERO]);
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 9 + 100));
+
+        // One gas short of the listed revert, discovery still reverts but replay runs out of gas.
+        let halted = create_access_list_for_code(code, 25_408).await.unwrap();
+        assert_eq!(halted.access_list, result.access_list);
+        assert_eq!(halted.gas_used, U256::from(25_408));
+        assert_eq!(
+            halted.error,
+            Some(RpcInvalidTransactionError::BasicOutOfGas(25_408).to_string())
+        );
+
+        // The first pass can revert even when the list makes the intrinsic cost unaffordable.
+        let err = create_access_list_for_code(code, 24_000).await.unwrap_err();
+        assert!(matches!(
+            err,
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow {
+                required: 25_300,
+                got: 24_000
+            })
+        ));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_recovers_from_out_of_gas() {
+        // PUSH1 0xff; BALANCE; PUSH1 0; STOP. Cold execution needs 23,606 gas.
+        let code = &[0x60, 0xff, 0x31, 0x60, 0x00, 0x00];
+        let result = create_access_list_for_code(code, 23_604).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(result.access_list.0.len(), 1);
+        assert_eq!(result.access_list.0[0].address, Address::with_last_byte(0xff));
+        assert!(result.access_list.0[0].storage_keys.is_empty());
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 6 + 100));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_reruns_until_stable() {
+        // BALANCE(0x20); if gasleft() > 6400 { SLOAD(1) }. Only the run with 0x20 listed takes
+        // the branch, so the second run finds slot 1 and the third run settles the list.
+        let code = &[
+            op::PUSH1,
+            0x20,
+            op::BALANCE,
+            op::POP,
+            op::GAS,
+            op::PUSH3,
+            0x00,
+            0x19,
+            0x00,
+            op::SWAP1,
+            op::GT,
+            op::PUSH1,
+            0x0f,
+            op::JUMPI,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::STOP,
+        ];
+        let result = create_access_list_for_code(code, 30_000).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![
+                AccessListItem { address: Address::with_last_byte(0x20), storage_keys: vec![] },
+                AccessListItem {
+                    address: Address::repeat_byte(0xaa),
+                    storage_keys: vec![B256::with_last_byte(1)],
+                },
+            ])
+        );
+        assert_eq!(result.gas_used, U256::from(21_000 + 2 * 2_400 + 1_900 + 129));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_drops_slots_a_rerun_skips() {
+        // if gasleft() > 6000 { SLOAD(1) } else if gasleft() > 3500 { SLOAD(2) } else { REVERT }.
+        // The second run skips slot 1 for slot 2, and listing both would reach the revert.
+        let code = &[
+            op::GAS,
+            op::PUSH2,
+            0x17,
+            0x70,
+            op::LT,
+            op::PUSH1,
+            0x15,
+            op::JUMPI,
+            op::GAS,
+            op::PUSH2,
+            0x0d,
+            0xac,
+            op::LT,
+            op::PUSH1,
+            0x1a,
+            op::JUMPI,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::REVERT,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::STOP,
+        ];
+        let result = create_access_list_for_code(code, 30_000).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![AccessListItem {
+                address: Address::repeat_byte(0xaa),
+                storage_keys: vec![B256::with_last_byte(2)],
+            }])
+        );
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 146));
+
+        // The same code behind a call that forwards all gas and reverts if it fails.
+        let nested = Address::with_last_byte(0x20);
+        let caller = &[
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x20,
+            op::GAS,
+            op::CALL,
+            op::PUSH1,
+            0x16,
+            op::JUMPI,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::REVERT,
+            op::JUMPDEST,
+            op::STOP,
+        ];
+        let result = create_access_list_for_contracts(
+            [(Address::repeat_byte(0xaa), caller), (nested, code)],
+            30_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList(vec![AccessListItem {
+                address: nested,
+                storage_keys: vec![B256::with_last_byte(2)],
+            }])
+        );
+        assert_eq!(result.gas_used, U256::from(21_000 + 2_400 + 1_900 + 120 + 146 + 14));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_keeps_successful_rerun() {
+        // if gasleft() > 8000 { SLOAD(1); SLOAD(2) } else if gasleft() > 3500 { REVERT } else {
+        // SLOAD(3) }. The third run only lists slot 3 and reverts.
+        let reverts: &[u8] = &[
+            op::GAS,
+            op::PUSH2,
+            0x1f,
+            0x40,
+            op::LT,
+            op::PUSH1,
+            0x14,
+            op::JUMPI,
+            op::GAS,
+            op::PUSH2,
+            0x0d,
+            0xac,
+            op::LT,
+            op::PUSH1,
+            0x1c,
+            op::JUMPI,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x00,
+            op::PUSH1,
+            0x00,
+            op::REVERT,
+        ];
+        // BALANCE(0x20); if gasleft() > 6400 { SLOAD(1); SLOAD(2); SLOAD(3) }. The third run's
+        // list costs more than the gas limit.
+        let exceeds_gas_limit: &[u8] = &[
+            op::PUSH1,
+            0x20,
+            op::BALANCE,
+            op::POP,
+            op::GAS,
+            op::PUSH2,
+            0x19,
+            0x00,
+            op::LT,
+            op::PUSH1,
+            0x0d,
+            op::JUMPI,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::STOP,
+        ];
+        let contract = Address::repeat_byte(0xaa);
+        for (code, address, slots, gas_used) in [
+            (
+                reverts,
+                contract,
+                vec![B256::with_last_byte(1), B256::with_last_byte(2)],
+                21_000 + 2_400 + 2 * 1_900 + 2_100 + 45,
+            ),
+            (
+                exceeds_gas_limit,
+                Address::with_last_byte(0x20),
+                vec![],
+                21_000 + 2_400 + 100 + 3 * 2_100 + 36,
+            ),
+        ] {
+            let result = create_access_list_for_code(code, 30_000).await.unwrap();
+            assert_eq!(result.error, None);
+            assert_eq!(
+                result.access_list,
+                AccessList(vec![AccessListItem { address, storage_keys: slots }])
+            );
+            assert_eq!(result.gas_used, U256::from(gas_used));
+        }
+
+        // The same code, but the branch reverts. Neither the first run, which had no list, nor the
+        // reverted second run may hide the error.
+        let code = &[
+            op::PUSH1,
+            0x20,
+            op::BALANCE,
+            op::POP,
+            op::GAS,
+            op::PUSH2,
+            0x19,
+            0x00,
+            op::LT,
+            op::PUSH1,
+            0x0d,
+            op::JUMPI,
+            op::STOP,
+            op::JUMPDEST,
+            op::PUSH1,
+            0x01,
+            op::SLOAD,
+            op::PUSH1,
+            0x02,
+            op::SLOAD,
+            op::PUSH1,
+            0x03,
+            op::SLOAD,
+            op::REVERT,
+        ];
+        let err = create_access_list_for_code(code, 30_000).await.unwrap_err();
+        assert!(matches!(
+            err,
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow {
+                required: 31_500,
+                got: 30_000
+            })
+        ));
+    }
+
+    #[reth_concurrency::test]
+    async fn create_access_list_preserves_gas_cap_on_revert() {
+        // Four cold SLOADs followed by REVERT cost 29,418 gas. With the list the intrinsic
+        // cost alone is 31,000, above the RPC cap of 30,000 but below the requested 100,000.
+        let code = &[
+            0x60, 0x00, 0x54, 0x60, 0x01, 0x54, 0x60, 0x02, 0x54, 0x60, 0x03, 0x54, 0x60, 0x00,
+            0x60, 0x00, 0xfd,
+        ];
+        let err = create_access_list_for_code(code, 100_000).await.unwrap_err();
+        assert!(matches!(
+            err,
+            EthApiError::InvalidTransaction(RpcInvalidTransactionError::GasTooLow {
+                required: 31_000,
+                got: 30_000
+            })
+        ));
     }
 
     #[reth_concurrency::test]
@@ -2624,6 +3077,134 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+            // Missing receipts without a prune checkpoint are not evidence of pruning.
+            assert_eq!(
+                EthBlocks::block_receipts(&api, blocks[1].hash().into()).await.unwrap(),
+                None
+            );
+        }
+    }
+
+    fn eth_api_with_pruned_receipts() -> (
+        FakeEthApi<BlockchainProvider<MockNodeTypesWithDB>>,
+        Vec<RecoveredBlock<Block<TransactionSigned>>>,
+    ) {
+        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(Genesis::default()).build());
+        let mut rng = generators::rng();
+        // Receipts pruning keeps v1 receipts in the database.
+        let factory =
+            create_test_provider_factory_with_chain_spec(chain_spec).with_prune_modes(PruneModes {
+                receipts: Some(PruneMode::Before(2)),
+                ..Default::default()
+            });
+        let mut parent = init_genesis_with_settings(&factory, StorageSettings::v1()).unwrap();
+        let blocks = (1..=3)
+            .map(|number| {
+                let block = random_block(
+                    &mut rng,
+                    number,
+                    BlockParams {
+                        parent: Some(parent),
+                        tx_count: Some(3),
+                        ommers_count: Some(0),
+                        ..Default::default()
+                    },
+                );
+                parent = block.hash();
+                block.try_recover().unwrap()
+            })
+            .collect::<Vec<_>>();
+        let receipts = blocks
+            .iter()
+            .map(|block| {
+                let mut cumulative_gas_used = 0;
+                block
+                    .body()
+                    .transactions
+                    .iter()
+                    .map(|tx| {
+                        let mut receipt = random_receipt(&mut rng, tx, Some(2), None);
+                        cumulative_gas_used += receipt.cumulative_gas_used;
+                        receipt.cumulative_gas_used = cumulative_gas_used;
+                        receipt
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let provider_rw = factory.provider_rw().unwrap();
+        provider_rw
+            .append_blocks_with_state(
+                blocks.clone(),
+                &ExecutionOutcome { first_block: 1, receipts, ..Default::default() },
+                Default::default(),
+            )
+            .unwrap();
+        // Prune block 1 (transactions 0 to 2) and stop inside block 2 (transactions 3 to 5).
+        for tx_number in 0..5 {
+            provider_rw.tx_ref().delete::<tables::Receipts>(tx_number, None).unwrap();
+        }
+        provider_rw
+            .save_prune_checkpoint(
+                PruneSegment::Receipts,
+                PruneCheckpoint {
+                    block_number: Some(1),
+                    tx_number: Some(4),
+                    prune_mode: PruneMode::Before(2),
+                },
+            )
+            .unwrap();
+        provider_rw.update_pipeline_stages(3, false).unwrap();
+        provider_rw.commit().unwrap();
+
+        (build_test_eth_api(BlockchainProvider::new(factory).unwrap()), blocks)
+    }
+
+    #[reth_concurrency::test]
+    async fn transaction_receipt_reports_pruned_receipts() {
+        let (api, blocks) = eth_api_with_pruned_receipts();
+        let receipt = |hash| {
+            <EthApi<_, _> as EthApiServer<_, _, _, _, _, _>>::transaction_receipt(&api, hash)
+        };
+
+        let err = receipt(*blocks[0].body().transactions[0].tx_hash()).await.unwrap_err();
+        assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+        assert_eq!(err.message(), "pruned history unavailable: requested 1, earliest available 3");
+        let err = receipt(*blocks[1].body().transactions[0].tx_hash()).await.unwrap_err();
+        assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+        assert_eq!(err.message(), "pruned history unavailable: requested 2, earliest available 3");
+        assert!(receipt(*blocks[2].body().transactions[0].tx_hash()).await.unwrap().is_some());
+        assert_eq!(receipt(B256::random()).await.unwrap(), None);
+    }
+
+    #[reth_concurrency::test]
+    async fn block_receipts_report_pruned_receipts() {
+        let (api, blocks) = eth_api_with_pruned_receipts();
+        let receipts = |id| EthApiServer::block_receipts(&api, id);
+
+        for id in [BlockId::number(99), BlockId::hash(B256::random())] {
+            assert_eq!(receipts(id).await.unwrap(), None);
+        }
+        for id in [BlockId::number(0), BlockId::hash(blocks[0].parent_hash())] {
+            assert_eq!(receipts(id).await.unwrap(), Some(vec![]));
+        }
+        for id in [BlockId::number(3), BlockId::hash(blocks[2].hash())] {
+            let actual = receipts(id).await.unwrap().unwrap();
+            assert_eq!(actual.len(), 3);
+            for (receipt, tx) in actual.iter().zip(&blocks[2].body().transactions) {
+                assert_eq!(receipt.transaction_hash, *tx.tx_hash());
+            }
+        }
+        for block in &blocks[..2] {
+            let number = block.number();
+            for id in [BlockId::number(number), BlockId::hash(block.hash())] {
+                let err = receipts(id).await.unwrap_err();
+                assert_eq!(err.code(), EthRpcErrorCode::PrunedHistory.code());
+                assert_eq!(
+                    err.message(),
+                    format!("pruned history unavailable: requested {number}, earliest available 3")
+                );
+            }
         }
     }
 
@@ -2933,5 +3514,67 @@ mod tests {
                 .unwrap();
             assert_eq!(traces.trace[0].error.as_deref(), limited.then_some("Out of gas"));
         }
+    }
+
+    /// `eth_simulateV1` holds one permit from decoding through the blocking task that runs the
+    /// simulation, so a queued request cannot decode while that task still runs.
+    #[reth_concurrency::test]
+    async fn simulate_permit_stays_with_blocking_task() {
+        let provider = MockEthProvider::default();
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        let api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .proof_permits(1)
+        .max_simulate_blocks(1)
+        .build();
+        let payload = SimulatePayload {
+            block_state_calls: vec![SimBlock::default()
+                .call(TransactionRequest::default().with_to(Address::repeat_byte(0x42)))],
+            ..Default::default()
+        };
+        let payload = serde_json::from_value(serde_json::to_value(payload).unwrap()).unwrap();
+        // Decoding rejects this payload, so it finishes as soon as it holds the permit.
+        let too_many_blocks =
+            serde_json::from_value(serde_json::json!({ "blockStateCalls": [{}, {}] })).unwrap();
+
+        // Both requests queue behind a held permit, so the first one decodes first.
+        let held = api.tracing_task_guard().clone().acquire_owned().await.unwrap();
+        let mut request = Box::pin(EthApiServer::simulate_v1(&api, payload, None));
+        let mut queued = Box::pin(EthApiServer::simulate_v1(&api, too_many_blocks, None));
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+        drop(held);
+
+        // The blocking task resolves the simulation's state itself, so the paused lookup shows
+        // that it started and stalls it there.
+        let (started, resume) = provider.pause_next_state_lookup();
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
+            reth_concurrency::_async::select! {
+                _ = &mut request => panic!("request finished before its blocking task paused"),
+                _ = started => {}
+            }
+        })
+        .await
+        .unwrap();
+        drop(request);
+        assert!(futures::poll!(&mut queued).is_pending());
+
+        resume.send(()).unwrap();
+        // Decodes once the simulation has exited and released its permit.
+        let err = reth_concurrency::_async::time::timeout(Duration::from_secs(5), queued)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err,
+            jsonrpsee::types::ErrorObjectOwned::from(EthApiError::other(
+                EthSimulateError::TooManyBlocks
+            ))
+        );
     }
 }

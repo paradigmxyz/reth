@@ -7,6 +7,7 @@
 )]
 
 use crate::sync::{thread::ThreadCompletion, time::Instant};
+use alloy_primitives::map::HashMap;
 use shuttle::{
     scheduler::{RandomScheduler, RoundRobinScheduler, Schedule, Scheduler, Task, TaskId},
     sync::{self, Condvar},
@@ -14,7 +15,6 @@ use shuttle::{
 };
 use std::{
     cell::RefCell,
-    collections::HashMap,
     mem,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     rc::Rc,
@@ -154,6 +154,7 @@ struct Clock {
     next_timer: u64,
     driver: Option<thread::Thread>,
     stopped: bool,
+    crash: Option<(u64, fn() -> !)>,
     threads: Vec<Arc<ThreadCompletion>>,
     // Notifications may yield, so concurrent explicit advance batches must each hold a freeze.
     waking_timers: usize,
@@ -219,12 +220,21 @@ impl Scheduler for ClockScheduler {
         current: Option<TaskId>,
         yielding: bool,
     ) -> Option<TaskId> {
+        let mut clock = self.clock.borrow_mut();
+        if let Some((remaining, terminate)) = &mut clock.crash {
+            if *remaining == 0 {
+                let terminate = *terminate;
+                drop(clock);
+                terminate();
+            }
+            *remaining -= 1;
+        }
+
         // Shuttle includes spuriously wakeable parked tasks in its candidates.
         // Blocking executor waits wake only through their registered notifications.
         let runnable: Vec<_> = tasks.iter().copied().filter(|task| task.runnable()).collect();
         assert!(!runnable.is_empty(), "simulated workload deadlocked without a pending timer");
         let tasks = &runnable;
-        let mut clock = self.clock.borrow_mut();
         if clock.waking_timers == 0 &&
             tasks.len() == 1 &&
             clock
@@ -313,6 +323,13 @@ where
     });
     drop(reset);
     result.lock().expect("output holder is not poisoned").take().expect("execution completed")
+}
+
+pub(super) fn arm_crash(steps: u64, terminate: fn() -> !) {
+    with_clock(|clock| {
+        assert!(clock.crash.is_none(), "a crash is already scheduled");
+        clock.crash = Some((steps, terminate));
+    });
 }
 
 fn with_clock<T>(f: impl FnOnce(&mut Clock) -> T) -> T {
@@ -430,6 +447,14 @@ pub(crate) fn advance_time(duration: std::time::Duration) {
     // RawWaker callbacks and blocking notifications may access the clock or yield. Never
     // invoke either while holding the clock's RefCell borrow.
     notify_timers(ready);
+}
+
+#[cfg(feature = "async-test")]
+pub(crate) fn resume_time() {
+    with_clock(|clock| {
+        assert!(clock.time_paused, "time is not frozen");
+        clock.time_paused = false;
+    });
 }
 
 /// Reports whether this host thread has an active reth deterministic execution.

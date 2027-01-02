@@ -4,8 +4,11 @@
 //! repair are fetched again on their own and replace what the state holds for them.
 
 use crate::{
-    common::SnapRecord, repair::StoredRepairs, storage::persisted_storage_root, SnapAttemptStore,
-    SnapCatchUpStore, SnapStorageStore, SnapSyncError, SnapWrite, StateRepairs, StorageProgress,
+    common::{next_key, SnapRecord},
+    repair::StoredRepairs,
+    storage::persisted_storage_root,
+    SnapAttemptStore, SnapCatchUpStore, SnapStorageStore, SnapSyncError, SnapWrite, StateRepairs,
+    StorageProgress,
 };
 use alloy_primitives::{
     map::{B256Map, B256Set},
@@ -15,7 +18,6 @@ use evm2::bytecode::Bytecode;
 use reth_db_api::{
     tables,
     transaction::{DbTx, DbTxMut},
-    RawKey, RawTable,
 };
 use reth_downloaders::snap::VerifiedAccountRange;
 use reth_primitives_traits::Account;
@@ -242,10 +244,8 @@ impl<T: MetadataProvider> SnapAccountStore for T {
         for account in kept {
             self.remove::<tables::HashedStorages>((start, Bound::Excluded(*account)))?;
             // Walks cannot start at an excluded key, so the next piece starts one key past it.
-            let Some(after) = U256::from_be_bytes(account.0).checked_add(U256::ONE) else {
-                return Ok(())
-            };
-            start = Bound::Included(after.into());
+            let Some(after) = next_key(*account) else { return Ok(()) };
+            start = Bound::Included(after);
         }
         self.remove::<tables::HashedStorages>((start, end))?;
         Ok(())
@@ -307,7 +307,7 @@ impl<T: MetadataProvider> SnapAccountStore for T {
             .map(|(_, account)| account);
         if let Some(hash) = account.map(|account| account.code_hash) &&
             hash != KECCAK256_EMPTY &&
-            self.tx_ref().get::<RawTable<tables::Bytecodes>>(RawKey::new(hash))?.is_none()
+            !self.tx_ref().contains_key::<tables::Bytecodes>(hash)?
         {
             return Err(SnapSyncError::MissingCode { hash })
         }
@@ -381,7 +381,7 @@ impl RangeDependencies {
             // Only presence matters, so stored code is not decoded.
             if account.code_hash != KECCAK256_EMPTY &&
                 available.insert(account.code_hash) &&
-                tx.get::<RawTable<tables::Bytecodes>>(RawKey::new(account.code_hash))?.is_none()
+                !tx.contains_key::<tables::Bytecodes>(account.code_hash)?
             {
                 return Err(SnapSyncError::MissingCode { hash: account.code_hash })
             }

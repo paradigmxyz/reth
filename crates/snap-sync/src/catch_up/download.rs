@@ -29,7 +29,7 @@ pub const DEFAULT_CATCH_UP_BLOCKS: u64 = 28;
 
 /// Applies the lists of the canonical blocks after the applied one, one request at a time.
 pub struct BlockAccessListCatchUp<C, F> {
-    context: DownloadContext<C, F>,
+    pub(crate) context: DownloadContext<C, F>,
     // Blocks asked for per request.
     max_blocks: u64,
 }
@@ -188,9 +188,9 @@ pub enum CatchUpStep {
         /// Blocks this request carried it past.
         blocks: usize,
     },
-    /// The peer held no list for the next block, so the state stays where it is.
+    /// No connected peer held a list for the next block, so the state stays where it is.
     Unavailable {
-        /// Peer that answered without it, so the retry can go elsewhere.
+        /// Last peer that answered without it.
         peer_id: PeerId,
     },
     /// Every block through the target is applied.

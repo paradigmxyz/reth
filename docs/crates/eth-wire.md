@@ -32,6 +32,7 @@ pub enum EthMessage<N: NetworkPrimitives = EthNetworkPrimitives> {
     Transactions(Transactions<N::BroadcastedTransaction>),
     NewPooledTransactionHashes66(NewPooledTransactionHashes66),
     NewPooledTransactionHashes68(NewPooledTransactionHashes68),
+    NewPooledTransactionHashes72(NewPooledTransactionHashes72),
     GetBlockHeaders(RequestPair<GetBlockHeaders>),
     BlockHeaders(RequestPair<BlockHeaders<N::BlockHeader>>),
     GetBlockBodies(RequestPair<GetBlockBodies>),
@@ -42,9 +43,13 @@ pub enum EthMessage<N: NetworkPrimitives = EthNetworkPrimitives> {
     NodeData(RequestPair<NodeData>),
     GetReceipts(RequestPair<GetReceipts>),
     GetReceipts70(RequestPair<GetReceipts70>),
+    GetBlockAccessLists(RequestPair<GetBlockAccessLists>),
     Receipts(RequestPair<Receipts<N::Receipt>>),
     Receipts69(RequestPair<Receipts69<N::Receipt>>),
     Receipts70(RequestPair<Receipts70<N::Receipt>>),
+    BlockAccessLists(RequestPair<BlockAccessLists>),
+    Cells(RequestPair<Cells>),
+    GetCells(RequestPair<GetCells>),
     BlockRangeUpdate(BlockRangeUpdate),
     Other(RawCapabilityMessage),
 }
@@ -69,6 +74,10 @@ pub enum EthMessageID {
     GetReceipts = 0x0f,
     Receipts = 0x10,
     BlockRangeUpdate = 0x11,
+    GetBlockAccessLists = 0x12,
+    BlockAccessLists = 0x13,
+    GetCells = 0x14,
+    Cells = 0x15,
     Other(u8),
 }
 
@@ -393,11 +402,10 @@ dedicated `EthSnapStream`, for connections that share exactly `eth` and `snap/2`
 
 ## Message variants and versions
 
-- `NewPooledTransactionHashes` differs between ETH66 (`NewPooledTransactionHashes66`) and ETH68 (`NewPooledTransactionHashes68`).
-- Starting with ETH67, `GetNodeData` and `NodeData` are removed (decoding them for >=67 yields an error).
-- Starting with ETH69:
-  - `BlockRangeUpdate (0x11)` announces the historical block range served.
-  - Receipts omit bloom: encoded as `Receipts69` instead of `Receipts`.
-- Starting with ETH70 (EIP-7975):
-  - Status reuses the ETH69 format (no additional block range fields).
-  - Receipts continue to omit bloom; `GetReceipts`/`Receipts` add the eth/70 variants to support partial receipt ranges (`firstBlockReceiptIndex` and `lastBlockIncomplete`).
+- eth/66 and eth/68 use different `NewPooledTransactionHashes` forms (`NewPooledTransactionHashes66` and `NewPooledTransactionHashes68`).
+- eth/67 removes `GetNodeData` and `NodeData`, so decoding them on eth/67 or later is an error.
+- eth/69 adds `BlockRangeUpdate (0x11)`, which announces the block range a peer serves, and drops the bloom from receipts (`Receipts69`).
+- eth/70 ([EIP-7975](https://eips.ethereum.org/EIPS/eip-7975)) keeps the eth/69 status and adds partial receipt ranges to `GetReceipts` and `Receipts` (`firstBlockReceiptIndex` and `lastBlockIncomplete`).
+- eth/71 ([EIP-8159](https://eips.ethereum.org/EIPS/eip-8159)) adds `GetBlockAccessLists (0x12)` and `BlockAccessLists (0x13)` to exchange block access lists.
+- eth/72 ([EIP-8070](https://eips.ethereum.org/EIPS/eip-8070), sparse blobpool) adds a `cell_mask` to `NewPooledTransactionHashes` (`NewPooledTransactionHashes72`), sends blob transactions in `PooledTransactions` without their blobs, and adds `GetCells (0x14)` and `Cells (0x15)` to fetch blob cells by mask. reth advertises it only with `--eth.v72`.
+- eth/73 ([EIP-8408](https://eips.ethereum.org/EIPS/eip-8408)) lets `GetCells` and `Cells` use an indexed form: a table of masks, with each transaction pointing to one of them. reth decodes it but doesn't advertise it yet.

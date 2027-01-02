@@ -84,7 +84,8 @@ where
     /// limit. Consensus validation of the headers is left to the caller.
     ///
     /// The returned future yields bodies in falling order, i.e. with descending block numbers. It
-    /// fails with [`StartNumberMismatch`] if the header at `start.hash` is not at `start.number`.
+    /// fails with [`StartNumberMismatch`] if the header at `start.hash` is not at `start.number`,
+    /// or if a header's parent hash links to a header at a non-consecutive number.
     pub fn get_full_block_range(
         &self,
         start: BlockNumHash,
@@ -862,13 +863,24 @@ where
                 actual = headers_falling[0].number(),
                 "Header range starts at an unexpected block number",
             );
-            return Err(StartNumberMismatch { header: headers_falling.swap_remove(0) })
+            return Err(StartNumberMismatch {
+                header: headers_falling.swap_remove(0),
+                descendants: Vec::new(),
+            })
         }
 
         // A linked range can belong to a consensus-invalid branch. Deliver it to the
-        // engine so it can reject the branch and identify its latest valid ancestor.
-        for pair in headers_falling.windows(2) {
-            if let Err(err) = validate_against_parent_hash_number(&*pair[0], &pair[1]) {
+        // engine so it can reject the branch and identify its latest valid ancestor. A parent
+        // linked by hash commits to its number, so a number gap ends the range: no peer can
+        // complete it.
+        for i in 0..headers_falling.len() - 1 {
+            let (child, parent) = (&headers_falling[i], &headers_falling[i + 1]);
+            if let Err(err) = validate_against_parent_hash_number(&**child, parent) {
+                if child.parent_hash() == parent.hash() {
+                    // Keep the headers down to `child` so the check below ends the range.
+                    self.headers.extend(headers_falling.drain(..=i));
+                    break
+                }
                 debug!(target: "downloaders", %err, ?self.start_hash, "Received unlinked header range");
                 self.client.report_bad_message(peer);
                 return Ok(())
@@ -877,9 +889,12 @@ where
         if let Some(child) = self.headers.last() &&
             validate_against_parent_hash_number(&**child, &headers_falling[0]).is_err()
         {
-            // The response starts at the requested parent hash. A number mismatch at this
-            // boundary belongs to the branch and does not justify penalizing the serving peer.
-            return Ok(())
+            // The first header is the parent `child` links to by hash, so only its number can
+            // mismatch.
+            return Err(StartNumberMismatch {
+                header: headers_falling.swap_remove(0),
+                descendants: std::mem::take(&mut self.headers),
+            })
         }
 
         self.headers.extend(headers_falling);
@@ -947,7 +962,7 @@ where
                 //
                 // Keep consecutive, hash-linked headers, then request the corresponding bodies
                 // once the range is complete. The engine validates the branch against consensus. A
-                // start header at the wrong number ends the range.
+                // start header or hash-linked parent at the wrong number ends the range.
                 //
                 // The next result that should be yielded by `poll` is the bodies response.
                 RangeResponseResult::Header(res) => {
@@ -1027,13 +1042,17 @@ where
     }
 }
 
-/// The header at the start hash of a block range download is not at the requested block number.
+/// A header that a block range download requested by hash is not at the number its child implies.
 ///
-/// The start hash commits to the header, so the block that the range was requested for is invalid.
+/// The hash commits to the header, so the child is invalid and no peer can complete the range.
 #[derive(Debug)]
 pub struct StartNumberMismatch<H> {
-    /// The header at the requested start hash.
+    /// The header at the requested hash.
     pub header: SealedHeader<H>,
+    /// The downloaded headers from the start header down to the child of `header`, highest
+    /// first. Empty if `header` is the start header, whose child is the block that requested
+    /// the range.
+    pub descendants: Vec<SealedHeader<H>>,
 }
 
 /// A request for a range of full blocks. Polling this will poll the inner headers and bodies
@@ -2234,7 +2253,8 @@ mod tests {
         let client = FullBlockClient::test_client(client);
         let mut request = client.get_full_block_range(head.num_hash(), 3);
         let peer = PeerId::random();
-        let mut headers = vec![head.unseal(), child.unseal(), parent.unseal()];
+        let mut headers =
+            vec![head.clone().unseal(), child.clone().unseal(), parent.clone().unseal()];
         if split {
             let continuation = headers.split_off(2);
             request.on_headers_response(WithPeerId::new(peer, headers)).unwrap();
@@ -2242,10 +2262,14 @@ mod tests {
             headers = continuation;
         }
 
-        request.on_headers_response(WithPeerId::new(peer, headers)).unwrap();
+        let result = request.on_headers_response(WithPeerId::new(peer, headers));
 
-        assert_eq!(request.headers.len(), if split { 2 } else { 0 });
-        assert_eq!(client.client.bad_messages(), if split { 0 } else { 1 });
+        // A parent linked by hash at the wrong number ends the range, since no peer can serve
+        // another, while unlinked headers blame the peer and leave the range for a retry.
+        let mismatch = result.err().map(|mismatch| (mismatch.header, mismatch.descendants));
+        assert_eq!(mismatch, number_gap.then(|| (parent, vec![head, child])));
+        assert!(request.headers.is_empty());
+        assert_eq!(client.client.bad_messages(), if number_gap { 0 } else { 1 });
         assert!(request.pending_headers.is_empty());
         assert!(request.request.bodies.is_none());
     }

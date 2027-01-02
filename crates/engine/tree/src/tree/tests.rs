@@ -2413,6 +2413,31 @@ fn test_on_new_payload_invalid_ancestor() {
     );
 }
 
+#[reth_concurrency::test]
+fn test_invalid_header_resubmission() {
+    let config = TreeConfig::default().with_invalid_header_hit_eviction_threshold(2);
+    let mut harness = TestHarness::with_config(MAINNET.clone(), config)
+        .with_backfill_state(BackfillSyncState::Active);
+    let block = TestBlockFactory::new(MAINNET.as_ref().clone())
+        .create_invalid_execution_block(MAINNET.genesis_hash());
+    let gas_error = ConsensusError::HeaderGasUsedExceedsGasLimit {
+        gas_used: block.header().gas_used,
+        gas_limit: block.header().gas_limit,
+    };
+    let payload = EthPayloadTypes::block_to_payload(block, None);
+    let mut submit = || harness.tree.on_new_payload(payload.clone()).unwrap().outcome.status;
+
+    let invalid = PayloadStatusEnum::Invalid { validation_error: gas_error.to_string() };
+    assert_eq!(submit(), invalid);
+    assert_eq!(
+        submit(),
+        PayloadStatusEnum::Invalid {
+            validation_error: PayloadValidationError::LinksToRejectedPayload.to_string(),
+        }
+    );
+    assert_eq!(submit(), invalid);
+}
+
 /// Test that confirms payloads received during backfill sync are buffered and reported as syncing
 #[reth_concurrency::test]
 fn test_on_new_payload_backfill_buffering() {
@@ -4205,7 +4230,10 @@ fn test_start_number_mismatch_rejects_buffered_child() {
 
     let _ = test_harness
         .tree
-        .on_engine_message(FromEngine::StartNumberMismatch(StartNumberMismatch { header: parent }))
+        .on_engine_message(FromEngine::StartNumberMismatch(StartNumberMismatch {
+            header: parent,
+            descendants: Vec::new(),
+        }))
         .unwrap();
 
     assert!(test_harness.tree.state.invalid_headers.get(&child.hash()).is_some());
@@ -4246,6 +4274,36 @@ fn test_start_number_mismatch_rejects_buffered_child() {
         Ok(EngineApiEvent::BackfillAction(BackfillAction::Start(target)))
             if target.sync_target() == Some(finalized.hash())
     );
+}
+
+/// A parent at the wrong number past the range start rejects the buffered block that requested
+/// the range, though the child at the gap was only downloaded.
+#[reth_concurrency::test]
+async fn test_number_mismatch_past_range_start_rejects_buffered_block() {
+    let mut test_harness = TestHarness::new(MAINNET.clone());
+    let parent = test_harness.block_builder.generate_random_block(1, B256::random());
+    let child = test_harness.block_builder.generate_random_block(parent.number + 2, parent.hash());
+    // More headers above `child` than the harness's 10-entry invalid header cache holds.
+    let mut descendants: Vec<_> = std::iter::successors(Some(child), |block| {
+        Some(test_harness.block_builder.generate_random_block(block.number + 1, block.hash()))
+    })
+    .take(12)
+    .map(|block| block.sealed_header().clone())
+    .collect();
+    descendants.reverse();
+    let start = &descendants[0];
+    let tip = test_harness.block_builder.generate_random_block(start.number + 1, start.hash());
+    test_harness.tree.state.buffer.insert_block(tip.clone().into());
+
+    let _ = test_harness
+        .tree
+        .on_engine_message(FromEngine::StartNumberMismatch(StartNumberMismatch {
+            header: parent.sealed_header().clone(),
+            descendants,
+        }))
+        .unwrap();
+
+    test_harness.send_fcu(tip.hash(), ForkchoiceStatus::Invalid).await;
 }
 
 /// A stale persisted hash must not count as an ancestor after an in-memory reorg.

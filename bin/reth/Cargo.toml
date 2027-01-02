@@ -92,7 +92,6 @@ reth-node-version-build.workspace = true
 
 [features]
 fuzz = [
-    "alloy-primitives/map-fixed-hash",
     "reth-concurrency/fuzz",
     "reth-cli-commands/fuzz",
     "reth-cli-runner/fuzz",

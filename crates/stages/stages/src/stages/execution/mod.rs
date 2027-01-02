@@ -340,9 +340,9 @@ where
             // Fetch the block
             let fetch_block_start = Instant::now();
 
-            // we need the block's transactions but we don't need the transaction hashes
+            // The batch executor caches the block hash but doesn't need transaction hashes.
             let block = provider
-                .recovered_block(block_number.into(), TransactionVariant::NoHash)?
+                .sealed_block_with_senders(block_number.into(), TransactionVariant::NoHash)?
                 .ok_or_else(|| ProviderError::HeaderNotFound(block_number.into()))?;
 
             fetch_block_duration += fetch_block_start.elapsed();

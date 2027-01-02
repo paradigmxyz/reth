@@ -7,8 +7,8 @@ use crate::{
     traits::{PoolTransaction, TransactionOrigin},
     PriceBumpConfig,
 };
-use alloy_eips::eip7702::SignedAuthorization;
-use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
+use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7702::SignedAuthorization};
+use alloy_primitives::{map::B256Set, Address, Bytes, TxHash, B256, U256};
 use futures_util::future::Either;
 use reth_concurrency::sync::time::Instant;
 use reth_primitives_traits::{Block, Recovered, SealedBlock};
@@ -24,6 +24,12 @@ pub use task::{TransactionValidationTaskExecutor, ValidationTask};
 
 /// Validation constants.
 pub use constants::{DEFAULT_MAX_TX_INPUT_BYTES, TX_SLOT_BYTE_SIZE};
+
+/// Estimated heap bytes the pool keeps per EIP-7702 authority. Shared map entries count twice to
+/// cover hash table slack, and a hash set allocates at least 4 slots.
+pub(crate) const AUTHORITY_BOOKKEEPING_SIZE: usize = size_of::<SenderId>() +
+    2 * (2 * size_of::<(Address, SenderId)>() + size_of::<(SenderId, B256Set)>()) +
+    4 * size_of::<TxHash>();
 
 /// A Result type returned after checking a transaction's validity.
 #[derive(Debug)]
@@ -246,6 +252,12 @@ pub trait TransactionValidator: Debug + Send + Sync {
     fn max_tx_input_bytes(&self) -> usize {
         DEFAULT_MAX_TX_INPUT_BYTES
     }
+
+    /// Returns the KZG settings this validator checks blob proofs with. eth/72 checks fetched
+    /// cells with them, so wrapping validators must forward it, or they fall back to mainnet's.
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        EnvKzgSettings::Default
+    }
 }
 
 impl<A, B> TransactionValidator for Either<A, B>
@@ -300,6 +312,13 @@ where
         match self {
             Self::Left(v) => v.max_tx_input_bytes(),
             Self::Right(v) => v.max_tx_input_bytes(),
+        }
+    }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        match self {
+            Self::Left(v) => v.kzg_settings(),
+            Self::Right(v) => v.kzg_settings(),
         }
     }
 }
@@ -436,8 +455,11 @@ impl<T: PoolTransaction> ValidPoolTransaction<T> {
     }
 
     /// The heap allocated size of this transaction.
+    ///
+    /// For EIP-7702 transactions this includes [`AUTHORITY_BOOKKEEPING_SIZE`] per authority.
     pub(crate) fn size(&self) -> usize {
-        self.transaction.size()
+        let authorities = self.authority_ids.as_ref().map_or(0, Vec::len);
+        self.transaction.size() + authorities * AUTHORITY_BOOKKEEPING_SIZE
     }
 
     /// Returns the [`SignedAuthorization`] list of the transaction.

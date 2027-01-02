@@ -54,7 +54,8 @@ pub struct RpcStateCacheArgs {
     #[arg(long = "rpc-cache.idle-timeout", value_name = "DURATION", value_parser = parse_duration, default_value = format_duration(DefaultRpcServerArgs::get_global().rpc_state_cache.idle_timeout))]
     pub idle_timeout: Duration,
 
-    /// Cache block access lists computed by RPC requests for transaction tracing.
+    /// Cache block access lists computed by RPC requests for transaction tracing. Traces of blocks
+    /// before Cancun do not use them.
     #[arg(long = "rpc-cache.cache-computed-bals", default_value_t = DefaultRpcServerArgs::get_global().rpc_state_cache.cache_computed_bals)]
     pub cache_computed_bals: bool,
 

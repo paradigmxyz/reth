@@ -11,14 +11,16 @@ use eyre::{eyre, Result};
 use reth_chainspec::ChainSpec;
 use reth_node_api::{EngineTypes, PayloadAttrTy, PayloadTypes, TreeConfig};
 use reth_node_core::args::StorageArgs;
-#[cfg(feature = "chain-import")]
-use std::path::Path;
-use std::{marker::PhantomData, sync::Arc, time::Duration};
-use tokio::sync::mpsc;
+use std::{any::Any, marker::PhantomData, sync::Arc, time::Duration};
 use tracing::debug;
 
+#[cfg(feature = "chain-import")]
+use crate::setup_import::ChainImportResult;
+#[cfg(feature = "chain-import")]
+use std::path::Path;
+
 /// Configuration for setting up test environment
-#[derive(Debug)]
+#[derive(derive_more::Debug)]
 pub struct Setup<I> {
     /// Chain specification to use
     pub chain_spec: Option<Arc<ChainSpec>>,
@@ -26,8 +28,9 @@ pub struct Setup<I> {
     pub network: NetworkSetup,
     /// Engine tree configuration
     pub tree_config: TreeConfig,
-    /// Shutdown channel to stop nodes when setup is dropped
-    shutdown_tx: Option<mpsc::Sender<()>>,
+    // Keeps the launched nodes, whose type is not known here, and their servers running.
+    #[debug(skip)]
+    nodes: Option<Box<dyn Any + Send + Sync>>,
     /// Is this setup in dev mode
     pub is_dev: bool,
     /// Whether to use v2 storage mode (hashed keys, static file changesets, rocksdb history).
@@ -36,10 +39,6 @@ pub struct Setup<I> {
     pub storage_v2: bool,
     /// Tracks instance generic.
     _phantom: PhantomData<I>,
-    /// Holds the import result to keep nodes alive when using imported chain
-    /// This is stored as an option to avoid lifetime issues with `reth_concurrency::_async::spawn`
-    #[cfg(feature = "chain-import")]
-    import_result_holder: Option<crate::setup_import::ChainImportResult>,
     /// Path to RLP file to import during setup
     pub import_rlp_path: Option<std::path::PathBuf>,
 }
@@ -50,22 +49,11 @@ impl<I> Default for Setup<I> {
             chain_spec: None,
             network: NetworkSetup::default(),
             tree_config: TreeConfig::default(),
-            shutdown_tx: None,
+            nodes: None,
             is_dev: true,
             storage_v2: StorageArgs::default().v2,
             _phantom: Default::default(),
-            #[cfg(feature = "chain-import")]
-            import_result_holder: None,
             import_rlp_path: None,
-        }
-    }
-}
-
-impl<I> Drop for Setup<I> {
-    fn drop(&mut self) {
-        // Send shutdown signal if the channel exists
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.try_send(());
         }
     }
 }
@@ -147,9 +135,7 @@ where
             node_clients.push(crate::testsuite::NodeClient::new(rpc, auth, url));
         }
 
-        // Store the import result to keep nodes alive
-        // They will be dropped when the Setup is dropped
-        self.import_result_holder = Some(import_result);
+        self.nodes = Some(Box::new(import_result.nodes));
 
         // Finalize setup - this will wait for nodes and initialize states
         self.finalize_setup(env, node_clients, true).await
@@ -184,9 +170,6 @@ where
         let chain_spec =
             self.chain_spec.clone().ok_or_else(|| eyre!("Chain specification is required"))?;
 
-        let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
-        self.shutdown_tx = Some(shutdown_tx);
-
         let tree_config = self.tree_config.clone();
 
         let result = N::test_setup(
@@ -210,14 +193,7 @@ where
                     node_clients.push(node.to_node_client()?);
                 }
 
-                // spawn a separate task just to handle the shutdown
-                reth_concurrency::_async::spawn(async move {
-                    // keep nodes in scope to ensure they're not dropped
-                    let _nodes = nodes;
-                    // Wait for shutdown signal
-                    let _ = shutdown_rx.recv().await;
-                    // nodes will be dropped here when the test completes
-                });
+                self.nodes = Some(Box::new(nodes));
             }
             Err(e) => {
                 return Err(eyre!("Failed to setup nodes: {}", e));
@@ -234,10 +210,7 @@ where
     /// being Ethereum-specific. The generic parameter N is kept for consistency
     /// with other methods but is not used.
     #[cfg(feature = "chain-import")]
-    async fn create_nodes_with_import(
-        &self,
-        rlp_path: &Path,
-    ) -> Result<crate::setup_import::ChainImportResult> {
+    async fn create_nodes_with_import(&self, rlp_path: &Path) -> Result<ChainImportResult> {
         let chain_spec =
             self.chain_spec.clone().ok_or_else(|| eyre!("Chain specification is required"))?;
 

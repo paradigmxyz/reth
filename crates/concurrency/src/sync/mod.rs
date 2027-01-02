@@ -264,6 +264,49 @@ mod tests {
         assert_eq!(*std::sync::LazyLock::force(&round_trip), 42);
     }
 
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    fn crash_after_steps_counts_dispatches() {
+        const OFFSET: &str = "RETH_TEST_CRASH_OFFSET";
+        if let Ok(offset) = std::env::var(OFFSET) {
+            Runtime::new().run(move || {
+                // Let the clock driver park so only this task can be dispatched.
+                time::sleep(time::Duration::from_millis(1));
+                std::thread_local! {
+                    static PROGRESS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+                }
+                Runtime::crash_after_steps(offset.parse().unwrap(), || {
+                    std::process::exit(PROGRESS.get())
+                });
+                for step in 1..=5 {
+                    PROGRESS.set(step);
+                    thread::yield_now();
+                }
+                panic!("crash callback did not run");
+            });
+            return;
+        }
+
+        for steps in [0, 3] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sync::tests::crash_after_steps_counts_dispatches"])
+                .env(OFFSET, steps.to_string())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(steps + 1));
+        }
+    }
+
+    #[cfg(all(feature = "fuzz", dst))]
+    #[test]
+    #[should_panic(expected = "a crash is already scheduled")]
+    fn cannot_arm_two_crashes() {
+        Runtime::new().run(|| {
+            Runtime::crash_after_steps(1, || unreachable!());
+            Runtime::crash_after_steps(2, || unreachable!());
+        });
+    }
+
     struct DropCounter(Arc<atomic::AtomicUsize>);
 
     impl Drop for DropCounter {

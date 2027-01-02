@@ -531,9 +531,13 @@ mod tests {
             for version in [EthVersion::Eth72, EthVersion::Eth73] {
                 let mut appended = wire.clone();
                 appended.push(0x80);
-                let mut buf = appended.as_slice();
-                ProtocolMessage::<EthNetworkPrimitives>::decode_message(version, &mut buf).unwrap();
-                assert_eq!(buf, &[0x80]);
+                assert!(matches!(
+                    ProtocolMessage::<EthNetworkPrimitives>::decode_message(
+                        version,
+                        &mut appended.as_slice()
+                    ),
+                    Err(crate::message::MessageError::RlpError(Error::UnexpectedLength))
+                ));
                 assert!(matches!(
                     ProtocolMessage::<EthNetworkPrimitives>::decode_message(
                         version,

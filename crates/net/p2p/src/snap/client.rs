@@ -45,6 +45,17 @@ impl SnapResponse {
             }
         }
     }
+
+    /// Returns whether the response holds nothing the requester can use. Block access lists apply
+    /// in order, so those after a missing one don't count.
+    pub fn is_unusable(&self) -> bool {
+        match self {
+            Self::BlockAccessLists(response) => {
+                response.block_access_lists.0.first().is_none_or(Option::is_none)
+            }
+            _ => self.is_missing_data(),
+        }
+    }
 }
 
 impl TryFrom<SnapProtocolMessage> for SnapResponse {
@@ -74,6 +85,9 @@ impl From<SnapResponse> for SnapProtocolMessage {
 }
 
 /// The snap sync downloader client
+///
+/// Peers differ in the state they hold, so a request only completes with an error or an unusable
+/// response, see [`SnapResponse::is_unusable`], once no connected peer is left to ask.
 #[auto_impl::auto_impl(&, Arc, Box)]
 pub trait SnapClient: DownloadClient {
     /// The output future type for snap requests
@@ -199,6 +213,7 @@ fn unsupported() -> futures::future::Ready<PeerRequestResult<SnapResponse>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::Bytes;
     use reth_eth_wire_types::BlockAccessLists;
     use test_case::test_case;
 
@@ -237,5 +252,20 @@ mod tests {
                 assert_eq!(returned, original);
             }
         }
+    }
+
+    #[test_case(vec![], true; "empty list")]
+    #[test_case(vec![None, Some(Bytes::new())], true; "first missing")]
+    #[test_case(vec![Some(Bytes::new()), None], false; "later one missing")]
+    fn block_access_lists_are_unusable_without_the_first(
+        lists: Vec<Option<Bytes>>,
+        unusable: bool,
+    ) {
+        let response = SnapResponse::BlockAccessLists(BlockAccessListsMessage {
+            request_id: 1,
+            block_access_lists: BlockAccessLists(lists),
+        });
+        assert!(response.is_missing_data());
+        assert_eq!(response.is_unusable(), unusable);
     }
 }

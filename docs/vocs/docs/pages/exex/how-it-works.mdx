@@ -55,9 +55,7 @@ Pruning deserves a special mention here.
 ExExes **SHOULD** emit an [`ExExEvent::FinishedHeight`](https://reth.rs/docs/reth_exex/enum.ExExEvent.html#variant.FinishedHeight)
 event to signify what blocks have been processed. This event is used by Reth to determine what state can be pruned.
 
-An ExEx will only receive notifications for block numbers greater than the block in the most recently emitted `FinishedHeight` event.
-
-To clarify: if an ExEx emits `ExExEvent::FinishedHeight` for `block #0` it will receive notifications for any `block_number > 0`.
+`FinishedHeight` doesn't choose which notifications an ExEx receives. To start after a block it already processed, an ExEx sets its head with [`ExExContext::set_notifications_with_head`](https://reth.rs/docs/reth_exex/struct.ExExContext.html#method.set_notifications_with_head), and only receives notifications after that head.
 
 Reth drops `FinishedHeight` events sent before the ExEx took from `ctx.notifications` every notification that reverts blocks, because they may name a reverted block.
 The ExEx should report again after processing the revert, and must not report a block that a notification it already took reverts.

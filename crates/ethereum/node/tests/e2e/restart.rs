@@ -170,6 +170,7 @@ async fn stop_fails_while_transaction_is_open() -> eyre::Result<()> {
         .build_single()
         .await?;
 
+    let data_dir = node.inner.data_dir.data_dir().to_path_buf();
     let provider = node.inner.provider.database_provider_ro()?;
     let err = node.stop().await.unwrap_err();
     assert_eq!(
@@ -178,6 +179,7 @@ async fn stop_fails_while_transaction_is_open() -> eyre::Result<()> {
          node, e.g. providers of `database_provider_ro`, before stopping it"
     );
     assert_eq!(provider.best_block_number()?, 0);
+    assert!(!data_dir.exists());
 
     Ok(())
 }

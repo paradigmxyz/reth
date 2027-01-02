@@ -286,11 +286,20 @@ unarray.opt-level = 3
 blst.opt-level = 3
 c-kzg.opt-level = 3
 secp256k1-sys.opt-level = 3
+k256.opt-level = 3
+# Dev nodes and test wallets derive a seed from a mnemonic, which compares each of its words with the
+# whole word list in constant time and then takes 2048 rounds of HMAC-SHA512.
+coins-bip39.opt-level = 3
+sha2.opt-level = 3
+# Every new HTTP client parses the root certificates of the system.
+rustls-pki-types.opt-level = 3
 # Without these, `cmake` builds MCL in Debug mode in dev builds.
 mcl_rust.opt-level = 3
 mcl_rust.debug = false
 # `cc` builds C++ with full `-g` when `debug` is on, making `librocksdb.a` 854 MiB instead of 180 MiB.
 librocksdb-sys.debug = false
+# AES and keccak are generic, so they are compiled at the opt-level of the crate that uses them.
+reth-ecies.opt-level = 3
 
 # Meant for testing - all optimizations, but with debug assertions and overflow checks.
 [profile.hivetests]
@@ -462,35 +471,35 @@ alloy-sol-types = { version = "1.8.1", default-features = false }
 
 alloy-chains = { version = "0.2.33", default-features = false }
 alloy-eip2124 = { version = "0.2.0", default-features = false }
-alloy-eip7928 = { version = "0.4.10", default-features = false, features = ["rlp"] }
+alloy-eip7928 = { version = "0.4.14", default-features = false, features = ["rlp"] }
 alloy-rlp = { version = "0.3.16", default-features = false, features = ["core-net"] }
 alloy-trie = { version = "0.9.9", default-features = false }
 
-alloy-hardforks = "0.4.12"
+alloy-hardforks = "0.4.13"
 
-alloy-consensus = { version = "2.8.0", default-features = false }
-alloy-contract = { version = "2.8.0", default-features = false }
-alloy-eips = { version = "2.8.0", default-features = false }
-alloy-genesis = { version = "2.8.0", default-features = false }
-alloy-json-rpc = { version = "2.8.0", default-features = false }
-alloy-network = { version = "2.8.0", default-features = false }
-alloy-node-bindings = "2.8.0"
-alloy-provider = { version = "2.8.0", features = ["reqwest", "debug-api"], default-features = false }
-alloy-rpc-client = { version = "2.8.0", default-features = false }
-alloy-rpc-types = { version = "2.8.0", features = ["eth"], default-features = false }
-alloy-rpc-types-admin = { version = "2.8.0", default-features = false }
-alloy-rpc-types-anvil = { version = "2.8.0", default-features = false }
-alloy-rpc-types-beacon = { version = "2.8.0", default-features = false }
-alloy-rpc-types-debug = { version = "2.8.0", default-features = false }
-alloy-rpc-types-engine = { version = "2.8.0", default-features = false }
-alloy-rpc-types-eth = { version = "2.8.0", default-features = false }
-alloy-rpc-types-mev = { version = "2.8.0", default-features = false }
-alloy-rpc-types-trace = { version = "2.8.0", default-features = false }
-alloy-rpc-types-txpool = { version = "2.8.0", default-features = false }
-alloy-serde = { version = "2.8.0", default-features = false }
-alloy-signer = { version = "2.8.0", default-features = false }
-alloy-signer-local = { version = "2.8.0", default-features = false }
-alloy-transport = { version = "2.8.0" }
+alloy-consensus = { version = "2.10.0", default-features = false }
+alloy-contract = { version = "2.10.0", default-features = false }
+alloy-eips = { version = "2.10.0", default-features = false }
+alloy-genesis = { version = "2.10.0", default-features = false }
+alloy-json-rpc = { version = "2.10.0", default-features = false }
+alloy-network = { version = "2.10.0", default-features = false }
+alloy-node-bindings = "2.10.0"
+alloy-provider = { version = "2.10.0", features = ["reqwest", "debug-api"], default-features = false }
+alloy-rpc-client = { version = "2.10.0", default-features = false }
+alloy-rpc-types = { version = "2.10.0", features = ["eth"], default-features = false }
+alloy-rpc-types-admin = { version = "2.10.0", default-features = false }
+alloy-rpc-types-anvil = { version = "2.10.0", default-features = false }
+alloy-rpc-types-beacon = { version = "2.10.0", default-features = false }
+alloy-rpc-types-debug = { version = "2.10.0", default-features = false }
+alloy-rpc-types-engine = { version = "2.10.0", default-features = false }
+alloy-rpc-types-eth = { version = "2.10.0", default-features = false }
+alloy-rpc-types-mev = { version = "2.10.0", default-features = false }
+alloy-rpc-types-trace = { version = "2.10.0", default-features = false }
+alloy-rpc-types-txpool = { version = "2.10.0", default-features = false }
+alloy-serde = { version = "2.10.0", default-features = false }
+alloy-signer = { version = "2.10.0", default-features = false }
+alloy-signer-local = { version = "2.10.0", default-features = false }
+alloy-transport = { version = "2.10.0" }
 
 # misc
 derive-where = { version = "1.6", default-features = false }
@@ -500,6 +509,7 @@ auto_impl = "1"
 bedrock-assertions = { git = "https://github.com/oss-garage/bedrock" }
 bincode = "1.3"
 bitflags = "2.4"
+blst = { version = "0.3.16", default-features = false }
 bytes = { version = "1.11.1", default-features = false }
 blake3 = "1.8"
 brotli = "8"
@@ -583,10 +593,7 @@ tower = "0.5"
 tower-http = "0.6"
 
 # p2p
-discv5 = { version = "0.12", default-features = false }
 if-addrs = "0.14"
-libp2p-identity = { version = "0.3", default-features = false }
-multiaddr = { version = "0.19", default-features = false }
 
 # rpc
 jsonrpsee = { path = "crates/rpc/jsonrpsee/jsonrpsee" }
@@ -638,14 +645,15 @@ ethereum_ssz = "0.10.4"
 ethereum_ssz_derive = "0.10.4"
 
 # allocators
-jemalloc_pprof = { version = "0.8", default-features = false }
-tikv-jemalloc-ctl = "0.6"
-tikv-jemalloc-sys = "0.6"
-tikv-jemallocator = "0.6"
+jemalloc_pprof = { version = "0.9", default-features = false }
+tikv-jemalloc-ctl = "0.7"
+tikv-jemalloc-sys = "0.7"
+tikv-jemallocator = "0.7"
 tracy-client = { version = "0.18.0", features = ["demangle"] }
 snmalloc-rs = { version = "0.3.7", features = ["build_cc"] }
 
 aes = { version = "0.9", default-features = false }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
 anyhow = "1.0"
 bindgen = { version = "0.72", default-features = false }
 cc = "1.2.62"
@@ -667,7 +675,7 @@ num-traits = "0.2.15"
 plain_hasher = "0.2"
 ratatui = { version = "0.30", default-features = false }
 rmp-serde = "1.3"
-roaring = "0.11.3"
+roaring = "0.11.4"
 similar = { version = "2.7", default-features = false }
 smolgen = "0.1.2"
 snap = "1.1.1"

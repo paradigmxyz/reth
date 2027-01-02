@@ -415,23 +415,19 @@ impl Discv4 {
         self.send_to_service(cmd);
     }
 
-    /// Adds the peer and id to the ban list.
-    ///
-    /// This will prevent any future inclusion in the table
+    /// Bans the peer and removes it and all nodes at the banned global IP from the table.
     pub fn ban(&self, node_id: PeerId, ip: IpAddr) {
         let cmd = Discv4Command::Ban(node_id, ip, None);
         self.send_to_service(cmd);
     }
 
-    /// Adds the ip to the ban list.
-    ///
-    /// This will prevent any future inclusion in the table
+    /// Bans a global IP and removes all nodes at that address from the table.
     pub fn ban_ip(&self, ip: IpAddr) {
         let cmd = Discv4Command::BanIp(ip, None);
         self.send_to_service(cmd);
     }
 
-    /// Adds the peer and ip to the ban list until the given timestamp.
+    /// Bans the peer and its global IP until the given timestamp and removes matching nodes.
     ///
     /// An existing ban is only extended. Expired bans are evicted periodically, so they may outlast
     /// `until` by up to an hour.
@@ -440,7 +436,7 @@ impl Discv4 {
         self.send_to_service(cmd);
     }
 
-    /// Adds the ip to the ban list until the given timestamp.
+    /// Bans a global IP until the given timestamp and removes matching nodes from the table.
     ///
     /// An existing ban is only extended. Expired bans are evicted periodically, so they may outlast
     /// `until` by up to an hour.
@@ -979,9 +975,9 @@ impl Discv4Service {
         });
     }
 
-    /// Adds the ip to the ban list indefinitely
+    /// Bans a global IP indefinitely and removes all nodes at that address from the table.
     pub fn ban_ip(&mut self, ip: IpAddr) {
-        self.config.ban_list.ban_ip(ip);
+        self.ban_ip_with(ip, None);
     }
 
     /// Adds the peer to the ban list indefinitely.
@@ -990,9 +986,29 @@ impl Discv4Service {
         self.config.ban_list.ban_peer(node_id);
     }
 
-    /// Adds the ip to the ban list until the given timestamp.
+    /// Bans a global IP until the given timestamp and removes matching nodes from the table.
     pub fn ban_ip_until(&mut self, ip: IpAddr, until: Instant) {
-        self.config.ban_list.ban_ip_until(ip, until);
+        self.ban_ip_with(ip, Some(until));
+    }
+
+    // Bans the IP and, once the ban list holds it, removes every table entry at that address.
+    // Non-global IPs are never banned, so their entries are kept.
+    fn ban_ip_with(&mut self, ip: IpAddr, until: Option<Instant>) {
+        let ip = ip.to_canonical();
+        self.config.ban_list.ban_ip_with(ip, until);
+        if !self.config.ban_list.is_banned_ip(&ip) {
+            return
+        }
+
+        let keys = self
+            .kbuckets
+            .iter_ref()
+            .filter(|entry| entry.node.value.record.address.to_canonical() == ip)
+            .map(|entry| entry.node.key.clone())
+            .collect::<Vec<_>>();
+        for key in keys {
+            self.remove_key(key.preimage().0, key);
+        }
     }
 
     /// Adds the peer to the ban list and bans it until the given timestamp
@@ -1097,6 +1113,25 @@ impl Discv4Service {
         };
     }
 
+    // A proven address can re-add a peer previously removed for an incompatible fork.
+    fn notify_updated(&mut self, record: NodeRecord, fork_id: Option<ForkId>) {
+        let update = DiscoveryUpdate::Updated(record);
+        let Some(id) = fork_id else { return self.notify(update) };
+        // A full channel must not drop just the fork check.
+        self.update_listeners.retain(|listener| match listener.try_reserve_many(2) {
+            Ok(permits) => {
+                for (permit, event) in
+                    permits.zip([update.clone(), DiscoveryUpdate::EnrForkId(record, id)])
+                {
+                    permit.send(event);
+                }
+                true
+            }
+            Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Closed(_)) => false,
+        });
+    }
+
     /// Callback invoked when we receive a pong from the peer.
     fn update_on_pong(&mut self, record: NodeRecord, mut last_enr_seq: Option<u64>) {
         if record.id == *self.local_peer_id() {
@@ -1113,52 +1148,81 @@ impl Discv4Service {
         let has_enr_seq = last_enr_seq.is_some();
 
         let key = kad_key(record.id);
-        match self.kbuckets.entry(&key) {
+        let (announced, fork_id) = match self.kbuckets.entry(&key) {
             BucketEntry::Present(mut entry, old_status) => {
-                // endpoint is now proven
-                entry.value_mut().establish_proof();
-                entry.value_mut().update_with_enr(last_enr_seq);
-
-                if !old_status.is_connected() {
-                    let _ = entry.update(ConnectionState::Connected, Some(old_status.direction));
-                    trace!(target: "discv4", ?record, "added after successful endpoint proof");
-                    self.notify(DiscoveryUpdate::Added(record));
-
-                    if has_enr_seq {
-                        // request the ENR of the node
+                let node = entry.value_mut();
+                node.establish_proof();
+                let old = node.update_with_enr(last_enr_seq);
+                if old_status.is_connected() {
+                    if last_enr_seq > old {
                         self.send_enr_request(record);
                     }
+                    return
                 }
+                let info = (node.tcp_announced && node.record == record, node.fork_id);
+                let _ = entry.update(ConnectionState::Connected, Some(old_status.direction));
+                info
             }
             BucketEntry::Pending(mut entry, mut status) => {
-                // endpoint is now proven
-                entry.value_mut().establish_proof();
-                entry.value_mut().update_with_enr(last_enr_seq);
-
-                if !status.is_connected() {
-                    status.state = ConnectionState::Connected;
-                    let _ = entry.update(status);
-                    trace!(target: "discv4", ?record, "added after successful endpoint proof");
-                    self.notify(DiscoveryUpdate::Added(record));
-
-                    if has_enr_seq {
-                        // request the ENR of the node
+                let node = entry.value_mut();
+                node.establish_proof();
+                let old = node.update_with_enr(last_enr_seq);
+                if status.is_connected() {
+                    if last_enr_seq > old {
                         self.send_enr_request(record);
                     }
+                    return
                 }
+                let info = (node.tcp_announced && node.record == record, node.fork_id);
+                status.state = ConnectionState::Connected;
+                let _ = entry.update(status);
+                info
             }
-            _ => {}
+            _ => return,
         };
+        trace!(target: "discv4", ?record, "added after successful endpoint proof");
+        self.notify(DiscoveryUpdate::Added(record));
+        if announced {
+            self.notify_updated(record, fork_id);
+        }
+        if has_enr_seq {
+            self.send_enr_request(record);
+        }
     }
 
     // Announces a full-bucket node once its endpoint is proven, pinging it first unless it is
     // already bonded at the record's IP.
-    fn on_discovered_at_capacity(&mut self, record: NodeRecord) {
+    fn on_discovered_at_capacity(&mut self, record: NodeRecord, from_ping: bool) {
         if self.has_bond(record.id, record.address) {
             trace!(target: "discv4", ?record, "discovered proven record but bucket is full");
-            self.notify(DiscoveryUpdate::DiscoveredAtCapacity(record));
+            self.announce_at_capacity(record, from_ping);
         } else {
-            self.try_ping(record, PingReason::AtCapacity);
+            // A referral may already have started the proof for this same endpoint.
+            if from_ping && record.tcp_port != 0 {
+                if let Some(request) = self.pending_pings.get_mut(&record.id) &&
+                    request.node.udp_addr() == record.udp_addr() &&
+                    matches!(request.reason, PingReason::AtCapacity { .. })
+                {
+                    request.node = record;
+                    request.reason = PingReason::AtCapacity { from_ping: true };
+                    return
+                }
+                if let Some(idx) = self.queued_ping_index(&record) &&
+                    self.queued_pings[idx].0.udp_addr() == record.udp_addr() &&
+                    matches!(self.queued_pings[idx].1, PingReason::AtCapacity { .. })
+                {
+                    self.queued_pings[idx] = (record, PingReason::AtCapacity { from_ping: true });
+                    return
+                }
+            }
+            self.try_ping(record, PingReason::AtCapacity { from_ping });
+        }
+    }
+
+    fn announce_at_capacity(&mut self, record: NodeRecord, from_ping: bool) {
+        self.notify(DiscoveryUpdate::DiscoveredAtCapacity(record));
+        if from_ping && record.tcp_port != 0 {
+            self.notify_updated(record, None);
         }
     }
 
@@ -1174,8 +1238,8 @@ impl Discv4Service {
     /// If the node's not in the table yet, this will add it to the table and start the endpoint
     /// proof by sending a ping to the node.
     ///
-    /// Returns `true` if the record was added successfully, and `false` if the node is either
-    /// already in the table or the record's bucket is full.
+    /// Returns `true` if the record was inserted, and `false` if the node is either already in the
+    /// table or the record's bucket is full. The record is dropped again if it can't be pinged.
     pub fn add_node(&mut self, record: NodeRecord) -> bool {
         let key = kad_key(record.id);
         match self.kbuckets.entry(&key) {
@@ -1258,35 +1322,29 @@ impl Discv4Service {
         let mut is_proven = false;
         let mut corrected_record = None;
 
+        let mut update_node = |node: &mut NodeEntry| {
+            if node.is_expired() {
+                needs_bond = true;
+            } else {
+                is_proven = node.has_endpoint_proof;
+            }
+            let old = node.update_with_enr(ping.enr_sq);
+            if needs_bond && ping.enr_sq > old {
+                // Defer the ENR request until the pong proves the endpoint.
+                node.last_enr_seq = None;
+            }
+            if is_proven {
+                corrected_record =
+                    node.update_tcp_port(&record).map(|record| (record, node.fork_id));
+            }
+            old
+        };
         let old_enr = match self.kbuckets.entry(&key) {
-            BucketEntry::Present(mut entry, _) => {
-                if entry.value().is_expired() {
-                    // If no communication with the sender has occurred within the last 12h, a ping
-                    // should be sent in addition to pong in order to receive an endpoint proof.
-                    needs_bond = true;
-                } else {
-                    is_proven = entry.value().has_endpoint_proof;
-                }
-                if is_proven {
-                    corrected_record = entry.value_mut().update_tcp_port(&record);
-                }
-                entry.value_mut().update_with_enr(ping.enr_sq)
-            }
-            BucketEntry::Pending(mut entry, _) => {
-                if entry.value().is_expired() {
-                    // If no communication with the sender has occurred within the last 12h, a ping
-                    // should be sent in addition to pong in order to receive an endpoint proof.
-                    needs_bond = true;
-                } else {
-                    is_proven = entry.value().has_endpoint_proof;
-                }
-                if is_proven {
-                    corrected_record = entry.value_mut().update_tcp_port(&record);
-                }
-                entry.value_mut().update_with_enr(ping.enr_sq)
-            }
+            BucketEntry::Present(mut entry, _) => update_node(entry.value_mut()),
+            BucketEntry::Pending(mut entry, _) => update_node(entry.value_mut()),
             BucketEntry::Absent(entry) => {
                 let mut node = NodeEntry::new(record);
+                node.tcp_announced = record.tcp_port != 0;
                 node.last_enr_seq = ping.enr_sq;
 
                 match entry.insert(
@@ -1332,12 +1390,12 @@ impl Discv4Service {
         self.send_packet(pong, remote_addr);
 
         // Announce the node's own TCP port in place of the referred one.
-        if let Some(record) = corrected_record {
-            self.notify(DiscoveryUpdate::Updated(record));
+        if let Some((record, fork_id)) = corrected_record {
+            self.notify_updated(record, fork_id);
         }
 
         if is_at_capacity {
-            self.on_discovered_at_capacity(record);
+            self.on_discovered_at_capacity(record, true);
         }
 
         // if node was absent also send a ping to establish the endpoint proof from our end
@@ -1408,7 +1466,19 @@ impl Discv4Service {
             self.send_ping(node, reason);
         } else if self.queued_pings.len() < MAX_QUEUED_PINGS {
             self.queued_pings.push_back((node, reason));
+        } else if !self.has_ping(&node.id) &&
+            self.on_entry(node.id, |entry| !entry.has_endpoint_proof) == Some(true)
+        {
+            // Without the ping nothing would prove or evict the entry. It was never announced, so
+            // no `Removed` update is sent.
+            self.kbuckets.remove(&kad_key(node.id));
         }
+    }
+
+    // Returns whether a ping to the peer is in flight or queued, at any address.
+    fn has_ping(&self, id: &PeerId) -> bool {
+        self.pending_pings.contains_key(id) ||
+            self.queued_pings.iter().any(|(node, _)| node.id == *id)
     }
 
     // Returns the index of the queued ping to the same peer and IP as `node`.
@@ -1540,19 +1610,21 @@ impl Discv4Service {
                 // timer than the ping_request timer.
                 self.pending_lookup.insert(node.id, (Instant::now(), ctx));
             }
-            PingReason::AtCapacity => match self.on_entry(node.id, |entry| entry.record) {
-                // Inserted while the ping was pending, so this pong is its endpoint proof.
-                // The stored record carries the TCP port the node advertised itself.
-                Some(stored) if stored.udp_addr() == node.udp_addr() => {
-                    self.update_on_pong(stored, pong.enr_sq)
+            PingReason::AtCapacity { from_ping } => {
+                match self.on_entry(node.id, |entry| entry.record) {
+                    // Inserted while the ping was pending, so this pong is its endpoint proof.
+                    // The stored record carries the TCP port the node advertised itself.
+                    Some(stored) if stored.udp_addr() == node.udp_addr() => {
+                        self.update_on_pong(stored, pong.enr_sq)
+                    }
+                    // Inserted at another endpoint, whose own proof ping this ping displaced.
+                    Some(stored) => self.try_ping(stored, PingReason::InitialInsert),
+                    None => {
+                        trace!(target: "discv4", ?node, "discovered proven record but bucket is full");
+                        self.announce_at_capacity(node, from_ping);
+                    }
                 }
-                // Inserted at another endpoint, whose own proof ping this ping displaced.
-                Some(stored) => self.try_ping(stored, PingReason::InitialInsert),
-                None => {
-                    trace!(target: "discv4", ?node, "discovered proven record but bucket is full");
-                    self.notify(DiscoveryUpdate::DiscoveredAtCapacity(node));
-                }
-            },
+            }
         }
     }
 
@@ -1586,23 +1658,26 @@ impl Discv4Service {
 
         let key = kad_key(id);
         let fork_id = msg.eth_fork_id();
-        let (record, old_fork_id) = match self.kbuckets.entry(&key) {
+        let (record, old_fork_id, proven_record) = match self.kbuckets.entry(&key) {
             BucketEntry::Present(mut entry, _) => {
+                let proven = entry.value_mut().update_tcp_port_from_enr(&msg.enr, remote_addr);
                 let id = entry.value_mut().update_with_fork_id(fork_id);
-                (entry.value().record, id)
+                (entry.value().record, id, proven)
             }
             BucketEntry::Pending(mut entry, _) => {
+                let proven = entry.value_mut().update_tcp_port_from_enr(&msg.enr, remote_addr);
                 let id = entry.value_mut().update_with_fork_id(fork_id);
-                (entry.value().record, id)
+                (entry.value().record, id, proven)
             }
             _ => return,
         };
-        match (fork_id, old_fork_id) {
-            (Some(new), Some(old)) if new != old => {
-                self.notify(DiscoveryUpdate::EnrForkId(record, new))
-            }
-            (Some(new), None) => self.notify(DiscoveryUpdate::EnrForkId(record, new)),
-            _ => {}
+        // Announce the TCP port from the node's signed ENR, which may replace a referred one.
+        if let Some(record) = proven_record {
+            self.notify_updated(record, fork_id);
+        } else if let Some(new) = fork_id &&
+            old_fork_id != Some(new)
+        {
+            self.notify(DiscoveryUpdate::EnrForkId(record, new));
         }
     }
 
@@ -1700,8 +1775,11 @@ impl Discv4Service {
         }
 
         // get the next closest nodes, not yet queried nodes and start over.
-        let closest =
-            ctx.filter_closest(ALPHA, |node| !self.pending_find_nodes.contains_key(&node.id));
+        let closest = ctx.filter_closest(ALPHA, |node| {
+            // Candidates added before a ban are skipped too.
+            !self.pending_find_nodes.contains_key(&node.id) &&
+                !self.config.ban_list.is_banned(&node.id, &node.address)
+        });
 
         for closest in closest {
             let key = kad_key(closest.id);
@@ -1728,7 +1806,7 @@ impl Discv4Service {
                         }
                         BucketInsertResult::Full => {
                             // new node but the node's bucket is already full
-                            self.on_discovered_at_capacity(closest)
+                            self.on_discovered_at_capacity(closest, false)
                         }
                         _ => {}
                     }
@@ -1819,7 +1897,7 @@ impl Discv4Service {
         self.pending_pings.retain(|node_id, ping_request| {
             if now.duration_since(ping_request.sent_at) > self.config.ping_expiration {
                 // An at-capacity ping was sent before the node had an entry, so it evicts nothing.
-                if !matches!(ping_request.reason, PingReason::AtCapacity) {
+                if !matches!(ping_request.reason, PingReason::AtCapacity { .. }) {
                     failed_pings.push((*node_id, ping_request.node.udp_addr()));
                 }
                 return false
@@ -2055,11 +2133,9 @@ impl Discv4Service {
                     Discv4Command::Ban(node_id, ip, until) => {
                         self.remove_node(node_id);
                         self.config.ban_list.ban_peer_with(node_id, until);
-                        self.config.ban_list.ban_ip_with(ip, until);
+                        self.ban_ip_with(ip, until);
                     }
-                    Discv4Command::BanIp(ip, until) => {
-                        self.config.ban_list.ban_ip_with(ip, until);
-                    }
+                    Discv4Command::BanIp(ip, until) => self.ban_ip_with(ip, until),
                     Discv4Command::SetEIP868RLPPair { key, rlp } => {
                         debug!(target: "discv4", key=%String::from_utf8_lossy(&key), "Update EIP-868 extension pair");
 
@@ -2100,6 +2176,11 @@ impl Discv4Service {
                     }
                     IngressEvent::BadPacket(from, err, data) => {
                         trace!(target: "discv4", ?from, %err, packet=?hex::encode(&data), "bad packet");
+                    }
+                    IngressEvent::Packet(remote_addr, Packet { msg, node_id, .. })
+                        if self.config.ban_list.is_banned(&node_id, &remote_addr.ip()) =>
+                    {
+                        trace!(target: "discv4", r#type=?msg.msg_type(), from=?remote_addr, "dropped packet from banned peer");
                     }
                     IngressEvent::Packet(remote_addr, Packet { msg, node_id, hash }) => {
                         trace!(target: "discv4", r#type=?msg.msg_type(), from=?remote_addr,"received packet");
@@ -2391,10 +2472,12 @@ impl ReceiveCache {
     }
 
     /// Increases the counter for the given IP address and returns the new count.
+    ///
+    /// The count stops one past the limit, so dropped packets don't extend the lockout.
     fn inc_ip(&mut self, ip: IpAddr) -> usize {
         // `get_or_insert` returns `None` only for a map without capacity, which counts nothing.
         self.ip_messages.get_or_insert(ip, usize::default).map_or(1, |ctn| {
-            *ctn = ctn.saturating_add(1);
+            *ctn = (*ctn + 1).min(MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP + 1);
             *ctn
         })
     }
@@ -2740,6 +2823,8 @@ struct NodeEntry {
     find_node_failures: u8,
     /// Whether the endpoint of the peer is proven.
     has_endpoint_proof: bool,
+    /// Whether the node itself announced the stored TCP port.
+    tcp_announced: bool,
 }
 
 // === impl NodeEntry ===
@@ -2754,6 +2839,7 @@ impl NodeEntry {
             fork_id: None,
             find_node_failures: 0,
             has_endpoint_proof: false,
+            tcp_announced: false,
         }
     }
 
@@ -2777,6 +2863,10 @@ impl NodeEntry {
 
     /// Updates the last timestamp and sets the enr seq
     fn update_with_enr(&mut self, last_enr_seq: Option<u64>) -> Option<u64> {
+        // A newer ENR can change the fork ID even when only the port appears to change.
+        if last_enr_seq > self.last_enr_seq {
+            self.fork_id = None;
+        }
         self.update_now(|s| std::mem::replace(&mut s.last_enr_seq, last_enr_seq))
     }
 
@@ -2800,16 +2890,47 @@ impl NodeEntry {
     }
 
     // Takes the TCP port from a ping sent from the stored endpoint of a node with a fresh endpoint
-    // proof. Returns the record if it changed. Port 0 means the node doesn't listen, so it's
-    // ignored.
+    // proof. Returns the record on first confirmation or change. Port 0 means the node doesn't
+    // listen, so it's ignored.
     fn update_tcp_port(&mut self, ping: &NodeRecord) -> Option<NodeRecord> {
         // IPv4 and IPv4-mapped IPv6 addresses can represent the same UDP endpoint.
         let is_stored_endpoint = self.record.udp_port == ping.udp_port &&
             self.record.address.to_canonical() == ping.address.to_canonical();
-        if !is_stored_endpoint || ping.tcp_port == 0 || self.record.tcp_port == ping.tcp_port {
+        if !is_stored_endpoint ||
+            ping.tcp_port == 0 ||
+            (self.tcp_announced && self.record.tcp_port == ping.tcp_port)
+        {
             return None
         }
+        self.tcp_announced = true;
         self.record.tcp_port = ping.tcp_port;
+        Some(self.record)
+    }
+
+    // Takes the TCP port for the stored IP family from the signed ENR of a node with an endpoint
+    // proof, if the response came from the stored endpoint. The ENR proves the port only, not the
+    // IP. Returns the record on first confirmation or change of a non-zero TCP port for that
+    // family.
+    fn update_tcp_port_from_enr(
+        &mut self,
+        enr: &Enr<SecretKey>,
+        remote_addr: SocketAddr,
+    ) -> Option<NodeRecord> {
+        // IPv4 and IPv4-mapped IPv6 addresses can represent the same UDP endpoint.
+        let is_stored_endpoint = self.record.udp_port == remote_addr.port() &&
+            self.record.address.to_canonical() == remote_addr.ip().to_canonical();
+        if !self.has_endpoint_proof || !is_stored_endpoint {
+            return None
+        }
+        // The `tcp` key also applies to IPv6 when the ENR has no `tcp6` key.
+        let tcp_port = if self.record.address.to_canonical().is_ipv4() {
+            enr.tcp4()
+        } else {
+            enr.tcp6().or_else(|| enr.tcp4())
+        }
+        .filter(|port| *port != 0 && !(self.tcp_announced && self.record.tcp_port == *port))?;
+        self.tcp_announced = true;
+        self.record.tcp_port = tcp_port;
         Some(self.record)
     }
 }
@@ -2836,7 +2957,7 @@ enum PingReason {
     Lookup(NodeRecord, LookupContext),
     /// Ping to a new peer whose bucket is full, announced as
     /// [`DiscoveryUpdate::DiscoveredAtCapacity`] once the pong proves its endpoint.
-    AtCapacity,
+    AtCapacity { from_ping: bool },
 }
 
 /// Represents node related updates state changes in the underlying node table
@@ -2849,8 +2970,8 @@ pub enum DiscoveryUpdate {
     DiscoveredAtCapacity(NodeRecord),
     /// Received a [`ForkId`] via EIP-868 for the given [`NodeRecord`].
     EnrForkId(NodeRecord, ForkId),
-    /// A proven node pinged from its stored endpoint with a new TCP port, replacing the record
-    /// announced before.
+    /// A proven node confirmed its TCP port in a ping from its stored endpoint or in its signed
+    /// ENR.
     Updated(NodeRecord),
     /// Node that was removed from the table
     Removed(PeerId),
@@ -2998,7 +3119,7 @@ mod tests {
 
         // a packet from the busy IP makes it the most recently seen one, so further distinct IPs
         // drop the counters of the oldest IPs and not the counter of the busy IP
-        let busy_count = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP + 2;
+        let busy_count = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP + 1;
         assert_eq!(cache.inc_ip(busy), busy_count);
         for i in limit..limit + 2 {
             assert_eq!(cache.inc_ip(ip(i)), 1);
@@ -3404,8 +3525,12 @@ mod tests {
     #[reth_concurrency::test]
     async fn test_pending_ping() {
         let (_, mut service) = create_discv4().await;
+        let mut updates = service.update_stream().into_inner();
 
         let local_addr = service.local_addr();
+        // Inserted first, so it is a bucket member and not the pending node.
+        let proven = NodeRecord::new(local_addr, PeerId::random());
+        insert_proven_node(&mut service, proven);
 
         let mut num_inserted = 0;
         loop {
@@ -3431,6 +3556,34 @@ mod tests {
                 assert_eq!(service.queued_pings.len(), num_inserted);
             }
         }
+
+        // With the queue full too, the ping is dropped and so is the unproven node.
+        while service.queued_pings.len() < MAX_QUEUED_PINGS {
+            service.add_node(NodeRecord::new(local_addr, PeerId::random()));
+        }
+        let node = loop {
+            let node = NodeRecord::new(local_addr, PeerId::random());
+            if service.add_node(node) {
+                break node
+            }
+        };
+        assert_eq!(service.queued_pings.len(), MAX_QUEUED_PINGS);
+        assert_eq!(service.on_entry(node.id, |_| ()), None);
+
+        let (queued, _) = service.queued_pings[0];
+        service.try_ping(
+            NodeRecord { address: Ipv6Addr::LOCALHOST.into(), ..queued },
+            PingReason::EstablishBond,
+        );
+        assert!(service.on_entry(queued.id, |_| ()).is_some());
+
+        while service.pending_pings.len() < MAX_NODES_PING {
+            service.send_ping(rng_record(&mut rand::rng()), PingReason::InitialInsert);
+        }
+        service.try_ping(proven, PingReason::RePing);
+        assert!(!service.has_ping(&proven.id));
+        assert!(service.on_entry(proven.id, |_| ()).is_some());
+        assert!(updates.try_recv().is_err());
     }
 
     #[reth_concurrency::test]
@@ -4183,7 +4336,7 @@ mod tests {
         assert!(matches!(Message::decode(&packet).unwrap().msg, Message::Ping(_)));
         assert!(!service.pending_enr_requests.contains_key(&record.id));
         let request = &service.pending_pings[&record.id];
-        assert!(matches!(request.reason, PingReason::AtCapacity));
+        assert!(matches!(request.reason, PingReason::AtCapacity { .. }));
         let echo_hash = request.echo_hash;
 
         service.on_pong(make_pong(&service, echo_hash), record.udp_addr(), record.id);
@@ -4191,6 +4344,7 @@ mod tests {
             updates.try_recv(),
             Ok(DiscoveryUpdate::DiscoveredAtCapacity(announced)) if announced == record
         ));
+        assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Updated(r)) if r == record));
 
         // Once bonded, the node is announced right away.
         service.on_ping(ping, record.udp_addr(), record.id, B256::random());
@@ -4198,6 +4352,19 @@ mod tests {
             updates.try_recv(),
             Ok(DiscoveryUpdate::DiscoveredAtCapacity(announced)) if announced == record
         ));
+        assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Updated(r)) if r == record));
+
+        // A signed ping can also arrive while a referral's proof is in flight.
+        let other =
+            NodeRecord::new("10.1.0.2:30305".parse().unwrap(), full_bucket_peer(&mut service));
+        service.on_discovered_at_capacity(NodeRecord { tcp_port: 9, ..other }, false);
+        let echo = service.pending_pings[&other.id].echo_hash;
+        service.on_discovered_at_capacity(other, true);
+        service.on_pong(make_pong(&service, echo), other.udp_addr(), other.id);
+        assert!(
+            matches!(updates.try_recv(), Ok(DiscoveryUpdate::DiscoveredAtCapacity(r)) if r == other)
+        );
+        assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Updated(r)) if r == other));
     }
 
     #[reth_concurrency::test]
@@ -4408,13 +4575,183 @@ mod tests {
         );
         assert!(!service.pending_enr_requests.contains_key(&id));
         assert_eq!(service.on_entry(id, |entry| entry.fork_id), Some(Some(fork_id)));
+        let corrected = NodeRecord { tcp_port: 30304, ..record };
+        assert_matches::assert_matches!(
+            updates.try_recv().unwrap(),
+            DiscoveryUpdate::Updated(found_record) => assert_eq!(found_record, corrected)
+        );
         assert_matches::assert_matches!(
             updates.try_recv().unwrap(),
             DiscoveryUpdate::EnrForkId(found_record, found_fork_id) => {
-                assert_eq!(found_record, record);
+                assert_eq!(found_record, corrected);
                 assert_eq!(found_fork_id, fork_id);
             }
         );
+    }
+
+    #[reth_concurrency::test]
+    async fn test_ping_new_enr_defers_fork_id_until_response() {
+        let fork_id = ForkId { hash: ForkHash([1, 2, 3, 4]), next: 0 };
+        let mut config = Discv4Config::default();
+        config.add_eip868_pair("eth", EnrForkIdEntry::from(fork_id));
+        let (_remote, mut remote) = create_discv4_with_config(config).await;
+        let old_seq = remote.enr_seq();
+        remote.local_eip_868_enr.set_tcp4(30303, &remote.secret_key).unwrap();
+        for renew_bond in [false, true] {
+            let (_discv4, mut service) = create_discv4().await;
+            let record = NodeRecord { tcp_port: 30303, ..remote.local_node_record };
+            let id = record.id;
+            insert_proven_node(&mut service, NodeRecord { tcp_port: 9, ..record });
+            if renew_bond {
+                service.received_pongs = PongTable::default();
+            }
+            let key = kad_key(id);
+            let BucketEntry::Present(mut entry, _) = service.kbuckets.entry(&key) else {
+                panic!("missing proven node")
+            };
+            entry.value_mut().last_enr_seq = old_seq;
+            entry.value_mut().fork_id = Some(fork_id);
+            let mut updates = service.update_stream().into_inner();
+
+            service.on_ping(
+                Ping {
+                    from: record.into(),
+                    to: service.local_node_record.into(),
+                    expire: service.ping_expiration(),
+                    enr_sq: remote.enr_seq(),
+                },
+                record.udp_addr(),
+                id,
+                B256::random(),
+            );
+            assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Updated(r)) if r == record));
+            assert!(updates.try_recv().is_err());
+            assert_eq!(service.on_entry(id, |entry| entry.fork_id), Some(None));
+
+            if renew_bond {
+                assert!(!service.pending_enr_requests.contains_key(&id));
+                let mut pong = make_pong(&service, service.pending_pings[&id].echo_hash);
+                pong.enr_sq = remote.enr_seq();
+                service.on_pong(pong, record.udp_addr(), id);
+            }
+
+            // Even an unchanged fork ID must be announced once the new ENR confirms it.
+            let request_hash = service.pending_enr_requests[&id].echo_hash;
+            service.on_enr_response(
+                EnrResponse { request_hash, enr: remote.local_eip_868_enr.clone() },
+                record.udp_addr(),
+                id,
+            );
+            assert!(matches!(
+                updates.try_recv(),
+                Ok(DiscoveryUpdate::EnrForkId(r, fork)) if r == record && fork == fork_id
+            ));
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn test_enr_response_corrects_referred_tcp_port() {
+        let fork_id = ForkId { hash: ForkHash([1, 2, 3, 4]), next: 0 };
+        let mut config = Discv4Config::default();
+        config.add_eip868_pair("eth", EnrForkIdEntry::from(fork_id));
+        let (_remote, mut remote) = create_discv4_with_config(config).await;
+        remote.local_eip_868_enr.set_tcp4(30303, &remote.secret_key).unwrap();
+        let (_discv4, mut service) = create_discv4().await;
+        // A referral named the node at its real UDP endpoint with a forged TCP port.
+        let real = remote.local_node_record;
+        let referred = NodeRecord { tcp_port: 9, ..real };
+        insert_proven_node(&mut service, referred);
+        // The peer manager must check the fork again even when only the port changed.
+        let key = kad_key(real.id);
+        let BucketEntry::Present(mut entry, _) = service.kbuckets.entry(&key) else {
+            panic!("missing proven node")
+        };
+        entry.value_mut().fork_id = Some(fork_id);
+        let (tx, mut limited) = mpsc::channel(1);
+        service.update_listeners.push(tx);
+        service.send_enr_request(referred);
+        let request_hash = service.pending_enr_requests[&real.id].echo_hash;
+        let mut updates = service.update_stream().into_inner();
+
+        service.on_enr_response(
+            EnrResponse { request_hash, enr: remote.local_eip_868_enr.clone() },
+            real.udp_addr(),
+            real.id,
+        );
+
+        assert!(limited.try_recv().is_err());
+        // The port in the node's signed ENR replaces the referred one.
+        let corrected = NodeRecord { tcp_port: 30303, ..referred };
+        assert_eq!(service.on_entry(real.id, |entry| entry.record), Some(corrected));
+        assert_matches::assert_matches!(
+            updates.try_recv().unwrap(),
+            DiscoveryUpdate::Updated(found_record) => assert_eq!(found_record, corrected)
+        );
+        assert_matches::assert_matches!(
+            updates.try_recv().unwrap(),
+            DiscoveryUpdate::EnrForkId(found_record, found_fork_id) => {
+                assert_eq!(found_record, corrected);
+                assert_eq!(found_fork_id, fork_id);
+            }
+        );
+
+        // A repeat of the same port and fork ID is not announced again, so it can't re-add a peer
+        // that the peer manager removed.
+        service.send_enr_request(corrected);
+        let request_hash = service.pending_enr_requests[&real.id].echo_hash;
+        service.on_enr_response(
+            EnrResponse { request_hash, enr: remote.local_eip_868_enr.clone() },
+            real.udp_addr(),
+            real.id,
+        );
+        assert!(updates.try_recv().is_err());
+    }
+
+    #[reth_concurrency::test]
+    async fn test_enr_response_announces_confirmed_tcp_port() {
+        let (_remote, mut remote) = create_discv4().await;
+        remote.local_eip_868_enr.set_tcp4(30303, &remote.secret_key).unwrap();
+        let (_discv4, mut service) = create_discv4().await;
+        let record = NodeRecord { tcp_port: 30303, ..remote.local_node_record };
+        insert_proven_node(&mut service, record);
+        service.send_enr_request(record);
+        let mut updates = service.update_stream().into_inner();
+
+        // The ENR proves no endpoint if it comes from another address or the entry has no proof.
+        let other = SocketAddr::new(Ipv4Addr::new(6, 6, 6, 6).into(), record.udp_port);
+        for (proven, from) in [(true, other), (false, record.udp_addr())] {
+            if let BucketEntry::Present(mut entry, _) = service.kbuckets.entry(&kad_key(record.id))
+            {
+                entry.value_mut().has_endpoint_proof = proven;
+            }
+            let request_hash = service.pending_enr_requests[&record.id].echo_hash;
+            let enr = remote.local_eip_868_enr.clone();
+            service.on_enr_response(EnrResponse { request_hash, enr }, from, record.id);
+            assert!(updates.try_recv().is_err());
+            service.send_enr_request(record);
+        }
+        let request_hash = service.pending_enr_requests[&record.id].echo_hash;
+        if let BucketEntry::Present(mut entry, _) = service.kbuckets.entry(&kad_key(record.id)) {
+            entry.value_mut().has_endpoint_proof = true;
+        }
+
+        service.on_enr_response(
+            EnrResponse { request_hash, enr: remote.local_eip_868_enr.clone() },
+            record.udp_addr(),
+            record.id,
+        );
+
+        // The signed ENR proves the port even if the table already holds it.
+        assert_matches::assert_matches!(
+            updates.try_recv().unwrap(),
+            DiscoveryUpdate::Updated(found_record) => assert_eq!(found_record, record)
+        );
+
+        // An IPv6 endpoint takes the `tcp` port when the ENR has no `tcp6` key.
+        let v6 = NodeRecord { address: Ipv6Addr::LOCALHOST.into(), tcp_port: 9, ..record };
+        let corrected = NodeEntry::new_proven(v6)
+            .update_tcp_port_from_enr(&remote.local_eip_868_enr, v6.udp_addr());
+        assert_eq!(corrected, Some(NodeRecord { tcp_port: 30303, ..v6 }));
     }
 
     /// Sets up a service with a pending `FindNode` request to a proven node at `node_addr`.
@@ -4478,6 +4815,20 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn test_neighbours_skip_banned_lookup_candidates() {
+        let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+        let (mut service, record) = pending_find_node_service(node_addr).await;
+        let candidate = NodeRecord::new(SocketAddr::from(([1, 1, 1, 1], 30303)), PeerId::random());
+        service.pending_find_nodes[&record.id].lookup_context.add_node(candidate);
+        service.ban_ip(candidate.address);
+
+        let msg = Neighbours { nodes: vec![], expire: service.find_node_expiration() + 1000 };
+        service.on_neighbours(msg, node_addr, record.id);
+        assert_eq!(service.on_entry(candidate.id, |_| ()), None);
+        assert!(!service.pending_pings.contains_key(&candidate.id));
+    }
+
+    #[reth_concurrency::test]
     async fn test_neighbours_at_capacity_announced_after_pong() {
         let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
         let (mut service, record) = pending_find_node_service(node_addr).await;
@@ -4492,7 +4843,7 @@ mod tests {
         service.on_neighbours(msg, node_addr, record.id);
         assert!(updates.try_recv().is_err());
         let request = &service.pending_pings[&discovered.id];
-        assert!(matches!(request.reason, PingReason::AtCapacity));
+        assert!(matches!(request.reason, PingReason::AtCapacity { .. }));
 
         service.on_pong(
             make_pong(&service, request.echo_hash),
@@ -4503,6 +4854,7 @@ mod tests {
             updates.try_recv(),
             Ok(DiscoveryUpdate::DiscoveredAtCapacity(announced)) if announced == discovered
         ));
+        assert!(updates.try_recv().is_err());
     }
 
     #[reth_concurrency::test]
@@ -4514,7 +4866,7 @@ mod tests {
         let msg =
             Neighbours { nodes: vec![referral], expire: service.find_node_expiration() + 1000 };
         service.on_neighbours(msg, node_addr, record.id);
-        assert!(matches!(service.pending_pings[&id].reason, PingReason::AtCapacity));
+        assert!(matches!(service.pending_pings[&id].reason, PingReason::AtCapacity { .. }));
 
         // The node itself is inserted from another endpoint while the referral ping is pending.
         free_farthest_bucket_slot(&mut service);
@@ -4586,7 +4938,7 @@ mod tests {
             expire: service.ping_expiration(),
             enr_sq: None,
         };
-        service.on_ping(ping, endpoint, node.id, B256::random());
+        service.on_ping(ping.clone(), endpoint, node.id, B256::random());
 
         let mut updates = service.update_stream().into_inner();
         service.on_pong(make_pong(&service, echo_hash), endpoint, node.id);
@@ -4596,6 +4948,22 @@ mod tests {
                 _ => None,
             });
         assert_eq!(added, Some(node));
+        assert!(matches!(
+            updates.try_recv(),
+            Ok(DiscoveryUpdate::Updated(announced)) if announced == node
+        ));
+
+        // A pong for a ping to another endpoint does not prove the stored endpoint, so a later
+        // ping from the stored endpoint does not announce it.
+        assert!(service.remove_node(node.id));
+        let other = NodeRecord::new(SocketAddr::from(([10, 0, 0, 10], 30303)), node.id);
+        let echo_hash = service.send_ping(other, PingReason::EstablishBond);
+        service.on_ping(ping.clone(), endpoint, node.id, B256::random());
+        service.on_pong(make_pong(&service, echo_hash), other.udp_addr(), node.id);
+        assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Removed(id)) if id == node.id));
+        assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Added(r)) if r == other));
+        service.on_ping(ping, endpoint, node.id, B256::random());
+        assert!(updates.try_recv().is_err());
     }
 
     #[reth_concurrency::test]
@@ -4683,6 +5051,14 @@ mod tests {
         let config = Discv4Config::builder().ban_list(BanList::new([], [permanent_ip])).build();
         let (discv4, mut service) = create_discv4_with_config(config).await;
 
+        // The combined ban must also remove other nodes sharing the banned IP.
+        let by_ip = NodeRecord::new(SocketAddr::new(active_ip, 30303), PeerId::random());
+        let shared = NodeRecord::new(SocketAddr::new(active_peer_ip, 30303), PeerId::random());
+        for node in [by_ip, shared] {
+            insert_proven_node(&mut service, node);
+            assert_eq!(service.on_entry(node.id, |entry| entry.record), Some(node));
+        }
+
         let expired = Instant::now() - Duration::from_millis(1);
         discv4.ban_ip_until(permanent_ip, expired);
         discv4.ban_ip_until(expired_ip, expired);
@@ -4706,6 +5082,10 @@ mod tests {
         .await
         .expect("expired ban was not evicted");
 
+        for node in [by_ip, shared] {
+            assert_eq!(service.on_entry(node.id, |_| ()), None);
+            assert!(!service.config.ban_list.is_banned_peer(&node.id));
+        }
         let bans = &service.config.ban_list;
         assert!(bans.is_banned_ip(&permanent_ip));
         assert!(bans.is_banned_ip(&active_ip));
@@ -4787,5 +5167,73 @@ mod tests {
         service.on_ping(ping, record.udp_addr(), record.id, B256::random());
         assert_eq!(service.on_entry(record.id, |entry| entry.record.tcp_port), Some(9));
         assert!(!matches!(updates.try_recv(), Ok(DiscoveryUpdate::Updated(_))));
+    }
+
+    #[reth_concurrency::test]
+    async fn banned_node_packets_are_dropped() {
+        let config = Discv4Config::builder().external_ip_resolver(None).build();
+        let (_discv4, mut service) = create_discv4_with_config(config).await;
+        let (tx, rx) = mpsc::channel(2);
+        service.ingress = rx;
+        let by_id = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        let by_ip = NodeRecord::new("[::ffff:1.1.1.1]:30303".parse().unwrap(), PeerId::random());
+        service.ban_node(by_id.id);
+        service.ban_ip([1, 1, 1, 1].into());
+        assert!(!service.config.ban_list.is_banned_peer(&by_ip.id));
+
+        for node in [by_id, by_ip] {
+            let msg = Message::Ping(Ping {
+                from: node.into(),
+                to: service.local_node_record.into(),
+                expire: service.ping_expiration(),
+                enr_sq: None,
+            });
+            let packet = Packet { msg, node_id: node.id, hash: B256::random() };
+            tx.try_send(IngressEvent::Packet(node.udp_addr(), packet)).unwrap();
+        }
+
+        poll_fn(|cx| {
+            assert!(service.poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(service.ingress.is_empty());
+        for node in [by_id, by_ip] {
+            assert_eq!(service.on_entry(node.id, |_| ()), None);
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn ip_ban_removes_only_matching_nodes() {
+        let (_, mut service) = create_discv4().await;
+        let mut updates = service.update_stream().into_inner();
+        let ipv4 = NodeRecord::new("1.1.1.1:30303".parse().unwrap(), PeerId::random());
+        let mapped = NodeRecord::new("[::ffff:1.1.1.1]:30304".parse().unwrap(), PeerId::random());
+        let other = NodeRecord::new("2.2.2.2:30303".parse().unwrap(), PeerId::random());
+        let local = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        for node in [ipv4, mapped, other, local] {
+            insert_proven_node(&mut service, node);
+            assert_eq!(service.on_entry(node.id, |entry| entry.record), Some(node));
+        }
+
+        service.ban_ip(local.address);
+        service.ban_ip(other.address);
+        service.ban_ip_until(mapped.address, Instant::now() + Duration::from_secs(60));
+
+        assert_eq!(service.on_entry(local.id, |entry| entry.record), Some(local));
+        for node in [ipv4, mapped, other] {
+            assert_eq!(service.on_entry(node.id, |_| ()), None);
+        }
+        let DiscoveryUpdate::Removed(id) = updates.try_recv().unwrap() else {
+            panic!("expected a removal");
+        };
+        assert_eq!(id, other.id);
+        let removed = [(); 2].map(|_| {
+            let DiscoveryUpdate::Removed(id) = updates.try_recv().unwrap() else {
+                panic!("expected a removal");
+            };
+            id
+        });
+        assert!(removed == [ipv4.id, mapped.id] || removed == [mapped.id, ipv4.id]);
     }
 }

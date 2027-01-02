@@ -4,6 +4,11 @@
 //! local key. Each bucket keeps up to [`MAX_NODES_PER_BUCKET`] nodes ordered by connection
 //! status, and a full bucket may hold one pending node that replaces a disconnected member after
 //! a timeout.
+//!
+//! The table is a port of the `kbucket` module of [sigp/discv5](https://github.com/sigp/discv5)
+//! (Apache-2.0), whose basis has been taken from
+//! [rust-libp2p](https://github.com/libp2p/rust-libp2p) (MIT). The ported files keep the upstream
+//! notices, and the crate is licensed under Apache-2.0 like the module it comes from.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/paradigmxyz/reth/main/assets/reth-docs.png",

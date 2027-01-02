@@ -31,6 +31,11 @@ pub trait StateRootProvider {
     /// provider. The prefix sets identify only changes since those nodes were calculated.
     /// Layer the returned updates over the supplied nodes before computing the next root.
     ///
+    /// The returned updates are relative to the trie that the provider layers the nodes over. For
+    /// a parent below the database tip, this can be the trie at the database tip instead of the
+    /// trie of the parent. Use them only as the nodes of a later call on the same provider, which
+    /// must not get nodes from another source.
+    ///
     /// The default implementation recomputes the root from the complete overlay. Providers that
     /// support cached nodes should override this to avoid revisiting unchanged paths.
     fn state_root_from_nodes_with_updates(
@@ -70,7 +75,7 @@ pub trait StorageRootProvider {
 /// A type that can iterate over consecutive hashed accounts and storage slots, and generate
 /// boundary proofs for them, for serving `snap/2` (EIP-8189) `GetAccountRange`/`GetStorageRanges`
 /// requests. Hash-native throughout, unlike [`StorageRootProvider`].
-#[auto_impl::auto_impl(&, Box, Arc)]
+#[auto_impl::auto_impl(&mut, Box)]
 pub trait StateRangeProvider {
     /// Returns accounts (hash, account) in `[start, limit]`, bounded by `response_bytes`.
     fn account_range(
@@ -104,6 +109,13 @@ pub trait StateRangeProvider {
         hashed_address: B256,
         keys: &[B256],
     ) -> ProviderResult<Vec<Bytes>>;
+
+    /// Pins trie and hashed state reverts for the first read, or returns `false` if the trie ones
+    /// aren't cached and that read would rewind the trie to this root, which takes up to seconds
+    /// for an old root.
+    fn pin_cached_trie_reverts(&mut self) -> ProviderResult<bool> {
+        Ok(true)
+    }
 }
 
 /// A type that resolves retained state roots into reusable state range views.

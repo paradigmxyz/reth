@@ -78,6 +78,10 @@ pub struct PoolConfig {
     /// Closes the window in which a validation result that predates a block inserts an already
     /// mined nonce as pending. Assumes sender nonces only move forward, so this is primarily
     /// recommended for chains without reorgs and very low block times. Disabled by default.
+    ///
+    /// Canonical updates only track senders that have an id. A sender the pool has never seen, or
+    /// whose id was dropped by
+    /// [`prune_sender_ids`](crate::TransactionPoolExt::prune_sender_ids), is not covered.
     pub enforce_tracked_nonce: bool,
 }
 

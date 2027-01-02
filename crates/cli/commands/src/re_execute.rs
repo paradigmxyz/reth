@@ -183,7 +183,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
                         }
 
                         let block = provider_factory
-                            .recovered_block(block.into(), TransactionVariant::NoHash)?
+                            .sealed_block_with_senders(block.into(), TransactionVariant::NoHash)?
                             .ok_or_else(|| eyre::eyre!("block {block} not found in the database"))?;
 
                         let result = match executor.execute_one(&block) {

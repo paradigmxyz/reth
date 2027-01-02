@@ -604,7 +604,7 @@ where
 
         ensure_intrinsic_gas(transaction, &self.transaction_validation_gas_rules.load())
             .inspect_err(|err| {
-                if matches!(err, InvalidPoolTransactionError::IntrinsicGasTooLow) {
+                if matches!(err, InvalidPoolTransactionError::IntrinsicGasTooLow { .. }) {
                     self.validation_metrics.rejected_intrinsic_gas_too_low.increment(1);
                 } else {
                     self.validation_metrics.rejected_intrinsic_gas_too_high.increment(1);
@@ -889,13 +889,17 @@ where
                         }
                     }
 
-                    // validate the blob
-                    if let Err(err) = transaction.validate_blob(&sidecar, self.kzg_settings.get()) {
-                        self.validation_metrics.invalid_4844.increment(1);
-                        return Err(InvalidPoolTransactionError::Eip4844(
-                            Eip4844PoolTransactionError::InvalidEip4844Blob(err),
-                        ))
-                    }
+                    // Validate the blob. The cells a full EIP-7594 sidecar computes to check its
+                    // proofs are kept, so the store does not compute them again.
+                    let cells = transaction
+                        .validate_blob_with_cells(&sidecar, self.kzg_settings.get())
+                        .map_err(|err| {
+                            self.validation_metrics.invalid_4844.increment(1);
+                            InvalidPoolTransactionError::Eip4844(
+                                Eip4844PoolTransactionError::InvalidEip4844Blob(err),
+                            )
+                        })?;
+                    sidecar.computed_cells = cells.map(Into::into);
                     // Every blob is now present, including those rebuilt from fetched cells.
                     sidecar.availability().set_full();
                     // Record the duration of successful blob validation as histogram
@@ -1058,6 +1062,10 @@ where
 
     fn max_tx_input_bytes(&self) -> usize {
         Self::max_tx_input_bytes(self)
+    }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        Self::kzg_settings(self).clone()
     }
 }
 
@@ -1616,12 +1624,13 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
     );
 
     let gas_limit = transaction.gas_limit();
+    let required = gas.intrinsic_gas.max(gas.floor_gas);
     // EIP-8037: `tx.gas` may exceed the cap, but intrinsic regular gas and the calldata floor may
     // not, otherwise the transaction can never be included.
     let regular_gas_cap = gas_rules.regular_gas_cap();
-    if gas_limit < gas.intrinsic_gas || gas_limit < gas.floor_gas {
-        Err(InvalidPoolTransactionError::IntrinsicGasTooLow)
-    } else if regular_gas_cap > 0 && gas.intrinsic_gas.max(gas.floor_gas) > regular_gas_cap {
+    if gas_limit < required {
+        Err(InvalidPoolTransactionError::IntrinsicGasTooLow { required, got: gas_limit })
+    } else if regular_gas_cap > 0 && required > regular_gas_cap {
         // `GasTooHigh` is not a bad transaction, so peers that still relay these, such as nodes
         // without this check, are not penalized.
         Err(InvalidTransactionError::GasTooHigh.into())
@@ -1636,7 +1645,7 @@ mod tests {
     use crate::{
         blobstore::{BlobTransactionCellSidecar, InMemoryBlobStore},
         error::PoolErrorKind,
-        test_utils::TransactionBuilder,
+        test_utils::{blob_sidecar, MockTransaction, TransactionBuilder},
         traits::PoolTransaction,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
     };
@@ -1647,8 +1656,8 @@ mod tests {
         eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
         eip2718::{Decodable2718, Encodable2718},
         eip2930::{AccessList, AccessListItem},
-        eip4844::{env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
-        eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
+        eip4844::{c_kzg, env_settings::EnvKzgSettings, BlobTransactionValidationError},
+        eip7594::{BlobCellMask, BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB},
         eip7702::Authorization,
     };
     use alloy_primitives::{hex, Address, Bytes, Signature, B256, U256};
@@ -1818,6 +1827,46 @@ mod tests {
         no_cap.version.tx_gas_limit_cap = u64::MAX;
         assert!(ensure_intrinsic_gas(&access_list_tx(4_011), &no_cap).is_ok());
         assert!(ensure_intrinsic_gas(&calldata_tx(261_910), &no_cap).is_ok());
+    }
+
+    #[test]
+    fn intrinsic_gas_too_low_reports_higher_requirement() {
+        let gas_rules =
+            EvmTransactionValidationGasRules { version: evm2::Version::new(evm2::SpecId::OSAKA) };
+        let access_list =
+            AccessList(vec![AccessListItem { address: Address::ZERO, storage_keys: vec![] }]);
+
+        for (input, access_list, required) in [
+            // 22,600 intrinsic gas, 25,000 calldata floor.
+            (vec![1; 100], AccessList::default(), 25_000),
+            // 23,400 intrinsic gas, 21,000 calldata floor.
+            (vec![], access_list, 23_400),
+        ] {
+            let tx = |gas_limit| {
+                pooled_eip1559_tx(
+                    alloy_consensus::TxEip1559 {
+                        chain_id: 1,
+                        gas_limit,
+                        max_fee_per_gas: 1,
+                        to: Address::repeat_byte(2).into(),
+                        input: input.clone().into(),
+                        access_list: access_list.clone(),
+                        ..Default::default()
+                    },
+                    Address::repeat_byte(1),
+                )
+            };
+
+            // Below both requirements, and below only the higher one.
+            for got in [20_000, required - 1] {
+                let err = ensure_intrinsic_gas(&tx(got), &gas_rules).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!("intrinsic gas too low: have {got}, want {required}")
+                );
+            }
+            assert!(ensure_intrinsic_gas(&tx(required), &gas_rules).is_ok());
+        }
     }
 
     // <https://github.com/paradigmxyz/reth/issues/5178>
@@ -2450,9 +2499,11 @@ mod tests {
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn reject_blob_tx_with_oversized_access_list() {
         let max_tx_input_bytes = 512;
+        let kzg_settings = EnvKzgSettings::Custom(c_kzg::ethereum_kzg_settings_arc(0));
         let provider = MockEthProvider::default().with_genesis_block();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
             .with_max_tx_input_bytes(max_tx_input_bytes)
+            .kzg_settings(kzg_settings.clone())
             .build(InMemoryBlobStore::default());
 
         let blob_tx_with_access_list = |storage_keys: usize| {
@@ -2483,9 +2534,11 @@ mod tests {
         assert!(large.input().is_empty());
         assert!(is_oversized(&large));
 
-        // The executor reports the limit, so eth/72 stores bodies by the same rule.
+        // The executor reports the limit and KZG settings, so eth/72 stores bodies and checks
+        // cells by the same rules.
         let (executor, _) = TransactionValidationTaskExecutor::new(validator);
         assert_eq!(TransactionValidator::max_tx_input_bytes(&executor), max_tx_input_bytes);
+        assert_eq!(TransactionValidator::kzg_settings(&executor), kzg_settings);
     }
 
     #[reth_concurrency::test]
@@ -2560,12 +2613,7 @@ mod tests {
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn validate_blob_tx_fetched_as_cells() {
-        let settings = EnvKzgSettings::Default.get();
-        // A non-zero blob, so its cell proofs differ.
-        let mut blob = Blob::default();
-        blob[31] = 1;
-        let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![blob]).unwrap();
-        let all = BlobTransactionCellSidecar::try_from_sidecar(&full, settings).unwrap();
+        let (full, all) = blob_sidecar(&[U256::ONE]);
         let sidecar = |mask: BlobCellMask, cells, proofs| {
             PooledBlobSidecar::from_cells(
                 BlobTransactionCellSidecar::new(all.commitments().to_vec(), proofs, cells, mask)
@@ -2638,6 +2686,8 @@ mod tests {
             assert_eq!(sidecar.cells(), None);
             assert_eq!(sidecar.as_eip7594(), Some(&full));
             assert!(sidecar.availability().is_full());
+            // The cells computed to check the proofs are kept for the store.
+            assert_eq!(sidecar.computed_cells.as_deref().unwrap(), all.cells());
         }
 
         // A wrong proof of a column that isn't kept is caught once its cell is rebuilt, and leaves
@@ -2655,5 +2705,22 @@ mod tests {
             ))
         ));
         assert_eq!(availability.get(), data);
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn validate_blob_follows_the_pool_transaction() {
+        // A wrong cell proof, which only the transaction type's own blob check could accept.
+        let (mut full, _) = blob_sidecar(&[U256::ONE]);
+        full.cell_proofs[0] = full.cell_proofs[1];
+        let mut tx =
+            MockTransaction::eip4844_with_sidecar(BlobTransactionSidecarVariant::Eip7594(full));
+        let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
+            .set_osaka(true)
+            .build(InMemoryBlobStore::default());
+
+        // The mock's blob check accepts any sidecar and computes no cells.
+        let sidecar = validator.validate_eip4844(&mut tx).unwrap().unwrap();
+        assert_eq!(sidecar.computed_cells, None);
     }
 }

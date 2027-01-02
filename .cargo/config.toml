@@ -6,16 +6,5 @@ docs = "doc --workspace --all-features --no-deps"
 # users must set `VERGEN_IDEMPOTENT=0` to stamp the real build time.
 VERGEN_IDEMPOTENT = "1"
 
-[target.x86_64-pc-windows-msvc]
-rustflags = [
-    # Increases the stack size to 10MB, which is
-    # in line with Linux (whereas default for Windows is 1MB)
-    "-Clink-arg=/STACK:10000000",
-]
-
-[target.i686-pc-windows-msvc]
-rustflags = [
-    # Increases the stack size to 10MB, which is
-    # in line with Linux (whereas default for Windows is 1MB)
-    "-Clink-arg=/STACK:10000000",
-]
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-Clink-arg=/STACK:8388608"]

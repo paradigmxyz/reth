@@ -12,7 +12,7 @@ env:
   CARGO_TERM_COLOR: always
   RUSTC_WRAPPER: "sccache"
   # Pin vergen output so reth-node-core compiles identically across commits; otherwise it and
-  # every crate depending on it miss sccache/rust-cache on every run. The installed binary reports a fake SHA.
+  # every crate depending on it miss sccache/rust-cache on every run. Test binaries report a fake SHA.
   SOURCE_DATE_EPOCH: "1700000000"
   VERGEN_GIT_SHA: "0000000000000000000000000000000000000000"
   VERGEN_GIT_DESCRIBE: "v0.0.0-g0000000"
@@ -33,29 +33,31 @@ jobs:
     permissions:
       id-token: write
       contents: read
-    env:
-      RUST_LOG: info,sync=error
-      RUST_BACKTRACE: 1
-      # This is a smoke test of `reth stage run`, so LTO only adds link time.
-      CARGO_PROFILE_RELEASE_LTO: "off"
     timeout-minutes: 60
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - uses: tempoxyz/gh-actions/actions/setup-mold@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
       - run: .github/scripts/install_llvm.sh ubuntu
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           toolchain: stable
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          version: v0.21.0 # 0.22 and later can't read most entries from Depot Cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-on-failure: true
+          # Merge queue runs can't restore each other's caches, only those saved on `main`. The
+          # `compact-codec` job saves one there after building the same binary. Job-level `CARGO*`
+          # and `RUST*` variables are part of the key, so setting one here would miss it.
+          shared-key: compact-codec
+          save-if: false
       - name: Build reth
-        run: |
-          cargo install --locked --path bin/reth
+        run: cargo build --locked --bin reth --features dev
       - name: Run stages against a local fixture peer
-        run: python3 .github/scripts/stage-test.py
+        env:
+          RUST_BACKTRACE: 1
+        run: python3 .github/scripts/stage-test.py target/debug/reth

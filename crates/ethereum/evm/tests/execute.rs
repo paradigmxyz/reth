@@ -879,3 +879,51 @@ fn inspect_transaction_without_commit_returns_inspector() {
     // the inspector is removed once the transaction is executed
     assert!(executor.evm_mut().take_inspector().is_none());
 }
+
+#[test]
+fn batch_blockhash_reads_executed_parent() {
+    let contract = Address::with_last_byte(0x80);
+    let mut db = InMemoryDB::default();
+    // The backing state predates block 1. Store BLOCKHASH(1) in slot 0.
+    db.insert_block_hash(&U256::ONE, &B256::ZERO);
+    db.insert_account_info(
+        &contract,
+        AccountInfo::empty().with_code(Bytecode::new_raw(bytes!("60014060005500"))),
+    );
+    db.insert_account_storage(&contract, &U256::ZERO, &U256::from(42));
+
+    let parent =
+        Block { header: Header { number: 1, ..Default::default() }, body: Default::default() }
+            .try_into_recovered()
+            .unwrap();
+    let tx = sign_tx_with_key_pair(
+        generators::generate_key(&mut generators::rng()),
+        Transaction::Legacy(TxLegacy {
+            gas_limit: 100_000,
+            to: TxKind::Call(contract),
+            ..Default::default()
+        }),
+    );
+    let child = Block {
+        header: Header {
+            number: 2,
+            parent_hash: parent.hash(),
+            gas_limit: 100_000,
+            ..Default::default()
+        },
+        body: BlockBody { transactions: vec![tx], ..Default::default() },
+    }
+    .try_into_recovered()
+    .unwrap();
+
+    let config = EthEvmConfig::new(Arc::new(ChainSpecBuilder::mainnet().paris_activated().build()));
+    let outcome = config.executor(db.clone()).execute_batch([&parent, &child]).unwrap();
+    assert!(outcome.receipts[1][0].success);
+    assert_eq!(outcome.storage(&contract, U256::ZERO), Some(parent.hash().into()));
+
+    let mut executor = config.batch_executor(db);
+    executor.execute_one_with_state_hook(&parent, |_| {}).unwrap();
+    let output = executor.execute(&child).unwrap();
+    assert!(output.receipts[0].success);
+    assert_eq!(output.storage(&contract, U256::ZERO), Some(parent.hash().into()));
+}

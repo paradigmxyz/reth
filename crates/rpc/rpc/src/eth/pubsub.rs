@@ -19,8 +19,9 @@ use reth_concurrency::sync::parking_lot::Mutex;
 use reth_network_api::NetworkInfo;
 use reth_rpc_convert::RpcHeader;
 use reth_rpc_eth_api::{
-    helpers::EthSubscriptions, pubsub::EthPubSubApiServer, RpcConvert, RpcLog, RpcNodeCore,
-    RpcTransaction,
+    helpers::{EthApiSpec, EthSubscriptions},
+    pubsub::EthPubSubApiServer,
+    RpcConvert, RpcLog, RpcNodeCore, RpcTransaction,
 };
 use reth_rpc_eth_types::LogFilterLimits;
 use reth_rpc_server_types::result::{internal_rpc_err, invalid_params_rpc_err};
@@ -82,7 +83,10 @@ where
     Eth: EthSubscriptions,
 {
     /// Returns the current sync status for the `syncing` subscription
-    pub fn sync_status(&self, is_syncing: bool) -> PubSubSyncStatus {
+    pub fn sync_status(&self, is_syncing: bool) -> PubSubSyncStatus
+    where
+        Eth: EthApiSpec,
+    {
         self.inner.sync_status(is_syncing)
     }
 
@@ -115,7 +119,10 @@ where
         accepted_sink: SubscriptionSink,
         kind: SubscriptionKind,
         params: Option<Params>,
-    ) -> Result<(), ErrorObject<'static>> {
+    ) -> Result<(), ErrorObject<'static>>
+    where
+        Eth: EthApiSpec,
+    {
         self.run_subscription(
             ready(Ok(accepted_sink)),
             Subscription::from_params(kind, params, self.log_filter_limits)?,
@@ -127,7 +134,10 @@ where
         &self,
         accepted_sink: impl Future<Output = Result<SubscriptionSink, PendingSubscriptionAcceptError>>,
         subscription: Subscription,
-    ) -> Result<(), ErrorObject<'static>> {
+    ) -> Result<(), ErrorObject<'static>>
+    where
+        Eth: EthApiSpec,
+    {
         match subscription {
             Subscription::NewHeads => {
                 let results = self.subscribe_shared(
@@ -286,7 +296,7 @@ where
 
 impl<Eth> EthPubSubApiServer<RpcTransaction<Eth::NetworkTypes>> for EthPubSub<Eth>
 where
-    Eth: EthSubscriptions,
+    Eth: EthSubscriptions + EthApiSpec,
 {
     /// Rejects invalid subscription parameters before returning a subscription ID.
     async fn subscribe(
@@ -428,7 +438,7 @@ struct EthPubSubInner<EthApi> {
 
 impl<Eth> EthPubSubInner<Eth>
 where
-    Eth: RpcNodeCore<Provider: BlockNumReader>,
+    Eth: EthApiSpec,
 {
     /// Returns the current sync status for the `syncing` subscription
     fn sync_status(&self, is_syncing: bool) -> PubSubSyncStatus {
@@ -441,7 +451,7 @@ where
                 .unwrap_or_default();
             PubSubSyncStatus::Detailed(SyncStatusMetadata {
                 syncing: true,
-                starting_block: 0,
+                starting_block: self.eth_api.starting_block().saturating_to(),
                 current_block,
                 highest_block: Some(current_block),
             })
@@ -699,7 +709,10 @@ mod tests {
         (provider, canonical_in_memory_state_writer)
     }
 
-    fn test_pubsub(provider: TestProvider, pool: TestPool) -> EthPubSub<impl EthSubscriptions> {
+    fn test_pubsub(
+        provider: TestProvider,
+        pool: TestPool,
+    ) -> EthPubSub<impl EthSubscriptions + EthApiSpec> {
         let evm_config = EthEvmConfig::new(provider.chain_spec());
         let eth_api =
             EthApiBuilder::new(provider, pool, NoopNetwork::default(), evm_config).build();
@@ -885,6 +898,22 @@ mod tests {
         for notifications in receipts.chain([&mut heads, &mut hashes, &mut full]) {
             assert!(notifications.try_recv().is_err());
         }
+    }
+
+    #[reth_concurrency::test]
+    async fn syncing_reports_starting_block() {
+        let (provider, mut writer) = test_provider();
+        let headers =
+            generators::random_header_range(&mut generators::rng(), 1..3, MAINNET.genesis_hash());
+        writer.set_canonical_head(headers[0].clone());
+        let pubsub = test_pubsub(provider, testing_pool());
+        writer.set_canonical_head(headers[1].clone());
+
+        let PubSubSyncStatus::Detailed(status) = pubsub.sync_status(true) else {
+            panic!("expected detailed sync status")
+        };
+        assert_eq!(status.starting_block, 1);
+        assert_eq!(status.current_block, 2);
     }
 
     #[reth_concurrency::test]

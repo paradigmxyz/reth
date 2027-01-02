@@ -27,12 +27,14 @@ use alloy_rpc_types_trace::geth::{
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{
+    mainnet::{MAINNET_AMSTERDAM_TIMESTAMP, MAINNET_BPO2_TIMESTAMP},
     sepolia::{SEPOLIA_AMSTERDAM_TIMESTAMP, SEPOLIA_BPO2_TIMESTAMP},
-    EthChainSpec, EthereumHardfork, SEPOLIA,
+    ChainSpec, EthChainSpec, EthereumHardfork, MAINNET, SEPOLIA,
 };
 use reth_db::{init_db, mdbx::DatabaseArguments, DatabaseEnv};
 use reth_db_common::init::init_genesis_with_settings;
 use reth_e2e_test_utils::{
+    launch_node,
     receipt::PendingTransactionExt,
     test_chain_spec, test_chain_spec_builder,
     transaction::TransactionTestContext,
@@ -148,8 +150,11 @@ async fn test_bal_prewarming_for_transaction_replay() -> eyre::Result<()> {
             .build_single()
             .await?;
         let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+        // Reads slot 0 and stores 2 in slot 1: `PUSH0 SLOAD POP PUSH1 2 PUSH1 1 SSTORE`.
         let first = provider
-            .send_transaction(TransactionRequest::default().to(Address::ZERO).value(U256::ONE))
+            .send_transaction(
+                TransactionRequest::default().with_deploy_code(bytes!("5f54506002600155")),
+            )
             .await?;
         let second = provider
             .send_transaction(TransactionRequest::default().to(Address::ZERO).value(U256::from(2)))
@@ -185,8 +190,20 @@ async fn test_bal_prewarming_for_transaction_replay() -> eyre::Result<()> {
                 );
             }
         }
-        let bal: BlockAccessList = client.request("eth_getBlockAccessList", (block_hash,)).await?;
-        assert!(!bal.is_empty());
+        let json: serde_json::Value =
+            client.request("eth_getBlockAccessList", (block_hash,)).await?;
+        let bal: BlockAccessList = serde_json::from_value(json.clone())?;
+        // Compare the raw JSON, since decoding also accepts slots and values without padding.
+        let contract = wallet.signer(0).address().create(0);
+        let index = bal.iter().position(|account| account.address == contract).unwrap();
+        assert_eq!(json[index]["storageReads"], serde_json::json!([B256::ZERO]));
+        assert_eq!(
+            json[index]["storageChanges"],
+            serde_json::json!([{
+                "key": B256::with_last_byte(1),
+                "changes": [{ "index": "0x1", "value": B256::with_last_byte(2) }],
+            }])
+        );
         let raw: Bytes = client.request("debug_getRawBlockAccessList", (block_hash,)).await?;
         assert_eq!(raw.as_ref(), alloy_rlp::encode(&bal));
         let (_, cached_bal) = cache.get_recovered_block_and_maybe_bal(block_hash).await?.unwrap();
@@ -1048,19 +1065,25 @@ async fn test_eth_config() -> eyre::Result<()> {
     Ok(())
 }
 
-#[reth_concurrency::test]
-async fn test_sepolia_amsterdam_eth_config() -> eyre::Result<()> {
+/// Asserts what `eth_config` reports right before and at the Amsterdam activation of `chain_spec`.
+///
+/// `bpo2` and `amsterdam` are the expected activation time and fork ID of each fork.
+async fn assert_amsterdam_eth_config(
+    chain_spec: Arc<ChainSpec>,
+    bpo2: (u64, Bytes),
+    amsterdam: (u64, Bytes),
+) -> eyre::Result<()> {
     // eth_config reads the canonical header, and a node starts with the head stored in its
-    // database: store a head on each side of the fork without syncing the testnet. The head is
+    // database: store a head on each side of the fork without syncing the chain. The head is
     // block 1, since only its timestamp decides which fork is active.
-    for timestamp in [SEPOLIA_AMSTERDAM_TIMESTAMP - 1, SEPOLIA_AMSTERDAM_TIMESTAMP] {
+    for timestamp in [amsterdam.0 - 1, amsterdam.0] {
         // The node has no bootnodes and no discovery, so that it does not announce this head to
-        // the peers of the testnet.
+        // the peers of the chain.
         let mut network = NetworkArgs::default().with_unused_ports();
         network.bootnodes = Some(Vec::new());
         network.discovery.disable_discovery = true;
         let node_config = NodeConfig::test()
-            .with_chain(SEPOLIA.clone())
+            .with_chain(chain_spec.clone())
             .with_network(network)
             .with_rpc(RpcServerArgs::default().with_unused_ports().with_http());
         let datadir = tempfile::tempdir()?;
@@ -1069,7 +1092,7 @@ async fn test_sepolia_amsterdam_eth_config() -> eyre::Result<()> {
             let provider_factory =
                 ProviderFactory::<NodeTypesWithDBAdapter<EthereumNode, DatabaseEnv>>::new(
                     init_db(datadir.path().join("db"), DatabaseArguments::test())?,
-                    SEPOLIA.clone(),
+                    chain_spec.clone(),
                     StaticFileProvider::read_write(datadir.path().join("static_files"))?,
                     RocksDBProvider::builder(datadir.path().join("rocksdb"))
                         .with_default_tables()
@@ -1080,7 +1103,7 @@ async fn test_sepolia_amsterdam_eth_config() -> eyre::Result<()> {
             init_genesis_with_settings(&provider_factory, node_config.storage_settings())?;
             let head = Block {
                 header: Header {
-                    parent_hash: SEPOLIA.genesis_hash(),
+                    parent_hash: chain_spec.genesis_hash(),
                     number: 1,
                     timestamp,
                     base_fee_per_gas: Some(1_000_000_000),
@@ -1103,25 +1126,24 @@ async fn test_sepolia_amsterdam_eth_config() -> eyre::Result<()> {
             ))?;
             provider_rw.commit()?;
         }
-        let NodeHandle { node, .. } = NodeBuilder::new(node_config)
-            .testing_node_with_datadir(Runtime::test(), datadir.path())
-            .node(EthereumNode::default())
-            .launch()
-            .await?;
+        let NodeHandle { node, .. } = launch_node(|runtime| {
+            NodeBuilder::new(node_config)
+                .testing_node_with_datadir(runtime, datadir.path())
+                .node(EthereumNode::default())
+                .launch()
+        })
+        .await?;
         let provider = ProviderBuilder::new()
             .connect_http(node.rpc_server_handle().http_url().unwrap().parse()?);
 
         let config = provider.client().request_noparams::<EthConfig>("eth_config").await?;
-        if timestamp < SEPOLIA_AMSTERDAM_TIMESTAMP {
-            assert_eq!(config.current.activation_time, SEPOLIA_BPO2_TIMESTAMP);
-            assert_eq!(config.current.fork_id, bytes!("268956b6"));
+        if timestamp < amsterdam.0 {
+            assert_eq!((config.current.activation_time, config.current.fork_id), bpo2);
             let next = config.next.unwrap();
-            assert_eq!(next.activation_time, SEPOLIA_AMSTERDAM_TIMESTAMP);
-            assert_eq!(next.fork_id, bytes!("6c1d9423"));
+            assert_eq!((next.activation_time, next.fork_id.clone()), amsterdam);
             assert_eq!(config.last.unwrap(), next);
         } else {
-            assert_eq!(config.current.activation_time, SEPOLIA_AMSTERDAM_TIMESTAMP);
-            assert_eq!(config.current.fork_id, bytes!("6c1d9423"));
+            assert_eq!((config.current.activation_time, config.current.fork_id), amsterdam);
             assert!(config.next.is_none());
             assert!(config.last.is_none());
         }
@@ -1129,12 +1151,30 @@ async fn test_sepolia_amsterdam_eth_config() -> eyre::Result<()> {
     Ok(())
 }
 
+#[reth_concurrency::test]
+async fn test_sepolia_amsterdam_eth_config() -> eyre::Result<()> {
+    assert_amsterdam_eth_config(
+        SEPOLIA.clone(),
+        (SEPOLIA_BPO2_TIMESTAMP, bytes!("268956b6")),
+        (SEPOLIA_AMSTERDAM_TIMESTAMP, bytes!("6c1d9423")),
+    )
+    .await
+}
+
+#[reth_concurrency::test]
+async fn test_mainnet_amsterdam_eth_config() -> eyre::Result<()> {
+    assert_amsterdam_eth_config(
+        MAINNET.clone(),
+        (MAINNET_BPO2_TIMESTAMP, bytes!("07c9462e")),
+        (MAINNET_AMSTERDAM_TIMESTAMP, bytes!("b58019c7")),
+    )
+    .await
+}
+
 // <https://github.com/paradigmxyz/reth/issues/19765>
 #[reth_concurrency::test]
 async fn test_admin_external_ip() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
-
-    let runtime = Runtime::test();
 
     // Chain spec with test allocs
     let chain_spec = Arc::new(test_chain_spec_builder().build());
@@ -1149,11 +1189,10 @@ async fn test_admin_external_ip() -> eyre::Result<()> {
         .with_unused_ports()
         .with_rpc(RpcServerArgs::default().with_unused_ports().with_http());
 
-    let NodeHandle { node, node_exit_future: _ } = NodeBuilder::new(node_config)
-        .testing_node(runtime)
-        .node(EthereumNode::default())
-        .launch()
-        .await?;
+    let NodeHandle { node, node_exit_future: _ } = launch_node(|runtime| {
+        NodeBuilder::new(node_config).testing_node(runtime).node(EthereumNode::default()).launch()
+    })
+    .await?;
 
     let api = node.add_ons_handle.admin_api();
 
@@ -1179,11 +1218,13 @@ async fn test_disable_auth_server_skips_jwt_secret() -> eyre::Result<()> {
             .with_chain(Arc::new(test_chain_spec_builder().build()))
             .with_unused_ports()
             .with_rpc(rpc);
-        let NodeHandle { node, node_exit_future: _ } = NodeBuilder::new(node_config)
-            .testing_node(Runtime::test())
-            .node(EthereumNode::default())
-            .launch()
-            .await?;
+        let NodeHandle { node, node_exit_future: _ } = launch_node(|runtime| {
+            NodeBuilder::new(node_config)
+                .testing_node(runtime)
+                .node(EthereumNode::default())
+                .launch()
+        })
+        .await?;
         assert!(!node.data_dir.jwt().exists());
     }
     assert!(!missing.exists());
@@ -1194,8 +1235,6 @@ async fn test_disable_auth_server_skips_jwt_secret() -> eyre::Result<()> {
 #[reth_concurrency::test]
 async fn test_admin_node_info_uses_discv5_port_when_discv4_is_disabled() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
-
-    let runtime = Runtime::test();
 
     let chain_spec = Arc::new(test_chain_spec_builder().build());
 
@@ -1210,11 +1249,10 @@ async fn test_admin_node_info_uses_discv5_port_when_discv4_is_disabled() -> eyre
         .with_network(network)
         .with_rpc(RpcServerArgs::default().with_unused_ports().with_http());
 
-    let NodeHandle { node, node_exit_future: _ } = NodeBuilder::new(node_config)
-        .testing_node(runtime)
-        .node(EthereumNode::default())
-        .launch()
-        .await?;
+    let NodeHandle { node, node_exit_future: _ } = launch_node(|runtime| {
+        NodeBuilder::new(node_config).testing_node(runtime).node(EthereumNode::default()).launch()
+    })
+    .await?;
 
     assert!(node.network.discv4().is_none());
     let discv5_port = node.network.discv5().expect("discv5 should be enabled").local_port();
@@ -1238,8 +1276,6 @@ async fn test_admin_node_info_discv5_enr_uses_nat_extip_when_discv4_is_disabled(
 {
     reth_tracing::init_test_tracing();
 
-    let runtime = Runtime::test();
-
     let chain_spec = Arc::new(test_chain_spec_builder().build());
 
     let mut network = NetworkArgs::default().with_unused_ports();
@@ -1254,11 +1290,10 @@ async fn test_admin_node_info_discv5_enr_uses_nat_extip_when_discv4_is_disabled(
         .with_network(network)
         .with_rpc(RpcServerArgs::default().with_unused_ports().with_http());
 
-    let NodeHandle { node, node_exit_future: _ } = NodeBuilder::new(node_config)
-        .testing_node(runtime)
-        .node(EthereumNode::default())
-        .launch()
-        .await?;
+    let NodeHandle { node, node_exit_future: _ } = launch_node(|runtime| {
+        NodeBuilder::new(node_config).testing_node(runtime).node(EthereumNode::default()).launch()
+    })
+    .await?;
 
     assert!(node.network.discv4().is_none());
     let discv5 = node.network.discv5().expect("discv5 should be enabled");
@@ -1324,21 +1359,17 @@ async fn test_advance_while_send_raw_transaction_sync() -> eyre::Result<()> {
 async fn eth_call_lifts_execution_gas_cap_under_amsterdam() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    // Loops `CALLDATALOAD(0)` times, about 26 gas each, then returns 1.
+    // Stores 1 at the memory offset `CALLDATALOAD(0)` and returns it.
     let burner = Address::with_last_byte(0x42);
     let overrides = StateOverride::from_iter([(
         burner,
-        AccountOverride::default()
-            .with_code(bytes!("6000355b6001900380600357600160005260206000f3")),
+        AccountOverride::default().with_code(bytes!("60015f355260205f35f3")),
     )]);
-    let call = |iterations: u64| {
-        TransactionRequest::default()
-            .to(burner)
-            .gas_limit(29_000_000)
-            .input(Bytes::from(U256::from(iterations).to_be_bytes::<32>()).into())
-    };
-    // About 26M gas of execution, above the 16,777,216 cap.
-    let heavy = call(1_000_000);
+    // Expanding the memory costs about 26M gas of execution, above the 16,777,216 cap.
+    let heavy = TransactionRequest::default()
+        .to(burner)
+        .gas_limit(29_000_000)
+        .input(Bytes::from(U256::from(3_700_000).to_be_bytes::<32>()).into());
 
     for fork in [EthereumHardfork::Osaka, EthereumHardfork::Amsterdam] {
         let (node, _) = EthereumNode::test_setup_for(fork).build_single().await?;
@@ -1624,5 +1655,48 @@ async fn debug_trace_call_rejects_withdrawals() -> eyre::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[reth_concurrency::test]
+async fn eth_get_storage_values_with_slot_returns_value() -> eyre::Result<()> {
+    let (node, _) =
+        EthereumNode::test_setup_for(EthereumHardfork::Amsterdam).build_single().await?;
+    let provider = node.rpc_provider();
+
+    let key1 = Address::with_last_byte(1);
+    let key2 = Address::with_last_byte(2);
+    let result = provider
+        .raw_request::<_, serde_json::Value>(
+            "eth_getStorageValues".into(),
+            (serde_json::json!({ key1.to_string(): ["0x0"], key2.to_string(): [] }), "latest"),
+        )
+        .await?;
+
+    assert_eq!(
+        result,
+        serde_json::json!({ key1.to_string(): [B256::ZERO.to_string()], key2.to_string(): [] })
+    );
+
+    Ok(())
+}
+
+#[reth_concurrency::test]
+async fn eth_get_storage_values_without_keys_or_slots_returns_error() -> eyre::Result<()> {
+    let (node, _) =
+        EthereumNode::test_setup_for(EthereumHardfork::Amsterdam).build_single().await?;
+    let provider = node.rpc_provider();
+
+    for request in [serde_json::json!({}), serde_json::json!({ Address::ZERO.to_string(): [] })] {
+        let err = provider
+            .raw_request::<_, serde_json::Value>("eth_getStorageValues".into(), (request, "latest"))
+            .await
+            .unwrap_err();
+        let err = err.as_error_resp().unwrap();
+
+        assert_eq!(err.code, -32602);
+        assert_eq!(err.message, "empty request");
+    }
+
     Ok(())
 }
