@@ -9,7 +9,10 @@ use reth_config::config::ExecutionConfig;
 use reth_consensus::FullConsensus;
 use reth_db::{static_file::HeaderMask, tables};
 use reth_evm::{
-    database::StateProviderDatabase, execute::Executor, metrics::ExecutorMetrics, ConfigureEvm,
+    database::StateProviderDatabase,
+    execute::{BlockExecutionError, Executor},
+    metrics::ExecutorMetrics,
+    ConfigureEvm,
 };
 use reth_execution_types::Chain;
 use reth_exex::{ExExManagerHandle, ExExNotification, ExExNotificationSource};
@@ -356,9 +359,16 @@ where
             let execute_start = Instant::now();
 
             let result = self.metrics.metered_one(&block, |input| {
-                executor.execute_one(input).map_err(|error| StageError::Block {
-                    block: Box::new(block.block_with_parent()),
-                    error: BlockErrorKind::Execution(error),
+                executor.execute_one(input).map_err(|error| match error {
+                    BlockExecutionError::Validation(_) => StageError::Block {
+                        block: Box::new(block.block_with_parent()),
+                        error: BlockErrorKind::Execution(error),
+                    },
+                    // A local failure, such as a failed state read, says nothing about the block.
+                    BlockExecutionError::Internal(_) => {
+                        error!(target: "sync::stages::execution", number = block_number, %error, "Failed to execute block");
+                        StageError::Internal(error.into())
+                    }
                 })
             })?;
 
@@ -783,17 +793,21 @@ where
 mod tests {
     use super::*;
     use crate::{stages::MERKLE_STAGE_DEFAULT_REBUILD_THRESHOLD, test_utils::TestStageDB};
-    use alloy_primitives::{address, hex_literal::hex, keccak256, Address, B256, U256};
+    use alloy_consensus::{Header, TxLegacy};
+    use alloy_primitives::{
+        address, hex_literal::hex, keccak256, Address, StorageKey, StorageValue, B256, U256,
+    };
     use alloy_rlp::Decodable;
     use assert_matches::assert_matches;
+    use evm2::{evm::Db, registry::TxRegistry, BaseEvmTypes, SpecId, TxResult};
     use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition};
     use reth_db_api::{
         models::{metadata::StorageSettings, AccountBeforeTx},
         transaction::{DbTx, DbTxMut},
     };
     use reth_ethereum_consensus::EthBeaconConsensus;
-    use reth_ethereum_primitives::Block;
-    use reth_evm_ethereum::EthEvmConfig;
+    use reth_ethereum_primitives::{Block, BlockBody, Transaction};
+    use reth_evm_ethereum::{EthEvmConfig, EvmFactory};
     use reth_primitives_traits::{Account, Block as _, Bytecode, SealedBlock, StorageEntry};
     use reth_provider::{
         test_utils::{create_test_provider_factory, create_test_provider_factory_with_chain_spec},
@@ -803,6 +817,8 @@ mod tests {
     use reth_prune::PruneModes;
     use reth_prune_types::{PruneMode, ReceiptsLogPruneConfig};
     use reth_stages_api::StageUnitCheckpoint;
+    use reth_storage_api::EvmStateProvider;
+    use reth_storage_errors::provider::ProviderResult;
     use reth_testing_utils::generators;
     use reth_trie::bundle_state::{AccountStatus, BundleAccount};
     use std::collections::BTreeMap;
@@ -1523,5 +1539,122 @@ mod tests {
         stage
             .ensure_consistency(&provider, 1, None)
             .expect("ensure_consistency should succeed when receipts are intentionally skipped");
+    }
+
+    /// State provider whose reads all fail.
+    struct FailingState;
+
+    impl EvmStateProvider for FailingState {
+        fn basic_account(&self, _address: &Address) -> ProviderResult<Option<Account>> {
+            Err(ProviderError::BestBlockNotFound)
+        }
+
+        fn block_hash(&self, _number: BlockNumber) -> ProviderResult<Option<B256>> {
+            Err(ProviderError::BestBlockNotFound)
+        }
+
+        fn bytecode_by_hash(&self, _code_hash: &B256) -> ProviderResult<Option<Bytecode>> {
+            Err(ProviderError::BestBlockNotFound)
+        }
+
+        fn storage(
+            &self,
+            _account: Address,
+            _storage_key: StorageKey,
+        ) -> ProviderResult<Option<StorageValue>> {
+            Err(ProviderError::BestBlockNotFound)
+        }
+    }
+
+    /// EVM factory that executes every block on [`FailingState`].
+    #[derive(Debug, Clone)]
+    struct FailingStateFactory;
+
+    impl EvmFactory for FailingStateFactory {
+        type Types = BaseEvmTypes;
+        type SpecId = SpecId;
+
+        fn spec_id(&self, spec: SpecId) -> Self::SpecId {
+            spec
+        }
+
+        fn tx_registry(
+            &self,
+            spec: Self::SpecId,
+        ) -> TxRegistry<Self::Types, TxResult<Self::Types>> {
+            evm2::ethereum::ethereum_tx_registry(spec)
+        }
+
+        fn configure_evm(&self, evm: &mut evm2::Evm<'_, Self::Types>) {
+            evm.set_database(Db::new(StateProviderDatabase::new(FailingState)));
+        }
+    }
+
+    #[test]
+    fn only_validation_errors_blame_the_block() {
+        let factory = create_test_provider_factory();
+        let provider = factory.database_provider_rw().unwrap();
+        let mut rng = generators::rng();
+        let genesis = generators::random_block(&mut rng, 0, Default::default());
+        // The sender has no funds, so the block is invalid if its state can be read.
+        let transaction = generators::sign_tx_with_random_key_pair(
+            &mut rng,
+            Transaction::Legacy(TxLegacy {
+                chain_id: Some(1),
+                gas_price: 1,
+                gas_limit: 21_000,
+                to: Address::ZERO.into(),
+                ..Default::default()
+            }),
+        );
+        let tx_hash = *transaction.tx_hash();
+        let block = Block {
+            header: Header {
+                parent_hash: genesis.hash(),
+                number: 1,
+                gas_limit: 30_000_000,
+                ..Default::default()
+            },
+            body: BlockBody { transactions: vec![transaction], ..Default::default() },
+        }
+        .seal_slow();
+        provider.insert_block(&genesis.try_recover().unwrap()).unwrap();
+        provider.insert_block(&block.clone().try_recover().unwrap()).unwrap();
+        let static_file_provider = provider.static_file_provider();
+        static_file_provider.latest_writer(StaticFileSegment::Headers).unwrap().commit().unwrap();
+        {
+            let mut receipts_writer =
+                static_file_provider.latest_writer(StaticFileSegment::Receipts).unwrap();
+            receipts_writer.increment_block(0).unwrap();
+            receipts_writer.commit().unwrap();
+        }
+        provider.commit().unwrap();
+
+        let provider = factory.database_provider_rw().unwrap();
+        let input = ExecInput { target: Some(1), checkpoint: None };
+
+        let error = stage().execute(&provider, input).unwrap_err();
+        assert_matches!(
+            error,
+            StageError::Block {
+                block: bad_block,
+                error: BlockErrorKind::Execution(BlockExecutionError::Validation(_)),
+            } if *bad_block == block.block_with_parent()
+        );
+
+        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().berlin_activated().build());
+        let mut failing_stage = ExecutionStage::new_with_executor(
+            EthEvmConfig::new_with_evm_factory(chain_spec.clone(), FailingStateFactory),
+            Arc::new(EthBeaconConsensus::new(chain_spec)),
+        );
+        let error = failing_stage.execute(&provider, input).unwrap_err();
+        assert_matches!(error, StageError::Internal(_));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "internal EVM error occurred when executing transaction {tx_hash}: database error: {}",
+                ProviderError::BestBlockNotFound
+            )
+        );
     }
 }

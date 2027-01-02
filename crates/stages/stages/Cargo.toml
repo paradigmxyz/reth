@@ -89,6 +89,7 @@ reth-network-peers.workspace = true
 
 alloy-eips.workspace = true
 alloy-primitives = { workspace = true, features = ["getrandom", "rand"] }
+evm2.workspace = true
 reth-db-common.workspace = true
 reth-tracing.workspace = true
 
