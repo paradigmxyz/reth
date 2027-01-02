@@ -20,7 +20,7 @@ reth-ethereum-primitives.workspace = true
 reth-evm.workspace = true
 reth-storage-errors = { workspace = true, optional = true }
 evm2 = { workspace = true, features = ["block"] }
-evm2-jit = { workspace = true, optional = true, features = ["llvm"] }
+evm2-jit = { workspace = true, optional = true, features = ["synth"] }
 
 # Alloy
 alloy-primitives.workspace = true
@@ -70,6 +70,10 @@ jit = [
     "dep:evm2-jit",
     "dep:metrics",
     "dep:reth-metrics",
+]
+jit-llvm = [
+    "jit",
+    "evm2-jit/llvm",
 ]
 p256-aws-lc-rs = [
     "evm2/p256-aws-lc-rs",
