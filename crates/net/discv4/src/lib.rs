@@ -4666,52 +4666,40 @@ mod tests {
         let new = NodeRecord::new("127.0.0.2:30303".parse().unwrap(), id);
         let fork = ForkId { hash: ForkHash([1, 2, 3, 4]), next: 0 };
         let enr = Enr::builder().add_value("eth", &EnrForkIdEntry::from(fork)).build(&key).unwrap();
-        let reply = |service: &Discv4Service| EnrResponse {
-            request_hash: service.pending_enr_requests[&id].echo_hash,
-            enr: enr.clone(),
+        let reply = |service: &mut Discv4Service, from| {
+            let mut updates = service.update_stream().into_inner();
+            let request_hash = service.pending_enr_requests[&id].echo_hash;
+            service.on_enr_response(EnrResponse { request_hash, enr: enr.clone() }, from, id);
+            updates.try_recv().map(|event| {
+                assert_matches::assert_matches!(event, DiscoveryUpdate::EnrForkId(r, f) => (r, f))
+            })
         };
+        let empty = Err(mpsc::error::TryRecvError::Empty);
 
         // The old IP is still bonded when a referral inserts the same ID at a new IP.
         service.received_pongs.on_pong(id, old.address);
         assert!(service.add_node(new));
         let mut updates = service.update_stream().into_inner();
-        let ping = Ping {
-            from: old.into(),
-            to: service.local_node_record.into(),
-            expire: service.ping_expiration(),
-            enr_sq: Some(enr.seq()),
-        };
+        let to = service.local_node_record.into();
+        let expire = service.ping_expiration();
+        let enr_sq = Some(enr.seq());
+        let ping = Ping { from: old.into(), to, expire, enr_sq };
         service.on_ping(ping, old.udp_addr(), id, B256::random());
-        let response = reply(&service);
-        service.on_enr_response(response.clone(), old.udp_addr(), id);
-        service.on_enr_response(response, new.udp_addr(), id);
-        assert_matches::assert_matches!(updates.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert_eq!(reply(&mut service, old.udp_addr()), empty);
+        assert_eq!(reply(&mut service, new.udp_addr()), empty);
 
-        // The same fork must still be announced once the new IP answers its own ping.
-        let mut pong = make_pong(&service, service.pending_pings[&id].echo_hash);
-        pong.enr_sq = Some(enr.seq());
-        service.on_pong(pong, new.udp_addr(), id);
+        // Even with the same hash, only the new IP can answer after its pong.
+        let pong = Pong { to, echo: service.pending_pings[&id].echo_hash, expire, enr_sq };
+        service.on_pong(pong, "[::ffff:127.0.0.2]:30303".parse().unwrap(), id);
         assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Added(r)) if r == new));
+        assert_eq!(reply(&mut service, old.udp_addr()), empty);
+        assert_eq!(reply(&mut service, new.udp_addr()), Ok((new, fork)));
 
-        // An old-IP response with the same hash must not consume the new request.
-        service.on_enr_response(reply(&service), old.udp_addr(), id);
-        assert_matches::assert_matches!(updates.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-        service.on_enr_response(reply(&service), new.udp_addr(), id);
-        assert!(matches!(
-            updates.try_recv(),
-            Ok(DiscoveryUpdate::EnrForkId(r, f)) if r == new && f == fork
-        ));
-
-        // A fresh entry at the same IP can still use its recent bond.
+        // A fresh IPv4 entry can reuse the mapped pong.
         assert!(service.remove_node(id));
         assert!(service.add_node(new));
         service.send_enr_request(new);
-        let mut updates = service.update_stream().into_inner();
-        service.on_enr_response(reply(&service), new.udp_addr(), id);
-        assert!(matches!(
-            updates.try_recv(),
-            Ok(DiscoveryUpdate::EnrForkId(r, f)) if r == new && f == fork
-        ));
+        assert_eq!(reply(&mut service, new.udp_addr()), Ok((new, fork)));
     }
 
     #[reth_concurrency::test]
