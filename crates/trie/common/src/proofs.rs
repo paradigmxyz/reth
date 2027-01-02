@@ -1,7 +1,7 @@
 //! Merkle trie proofs.
 
 use crate::{BranchNodeMasksMap, Nibbles, ProofTrieNode, TrieAccount};
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::vec::Vec;
 use alloy_primitives::{
     keccak256,
     map::{hash_map, B256Map},
@@ -138,77 +138,35 @@ impl DecodedMultiProofV2 {
         state_root: B256,
         mut node_by_hash: impl FnMut(&B256) -> Result<Option<TrieNode>, alloy_rlp::Error>,
     ) -> Result<Self, alloy_rlp::Error> {
-        let mut account_proofs = Vec::new();
-        let mut storage_proofs = B256Map::<Vec<ProofTrieNode>>::default();
-
         let Some(root) = node_by_hash(&state_root)? else { return Ok(Self::default()) };
-        let mut queue = VecDeque::from([(root, Nibbles::default(), None)]);
 
-        while let Some((trie_node, path, maybe_account)) = queue.pop_front() {
-            match &trie_node {
-                TrieNode::Branch(branch) => {
-                    if path.len() >= 64 {
-                        return Err(alloy_rlp::Error::Custom("branch path exceeds 64 nibbles"));
-                    }
-                    for (idx, maybe_child) in branch.as_ref().children() {
-                        if let Some(child) = maybe_child {
-                            let mut child_path = path;
-                            child_path.push_unchecked(idx);
-                            let child = if let Some(hash) = child.as_hash() {
-                                let Some(node) = node_by_hash(&hash)? else { continue };
-                                node
-                            } else {
-                                TrieNode::decode(&mut child.as_slice())?
-                            };
-                            queue.push_back((child, child_path, maybe_account));
-                        }
-                    }
-                }
-                TrieNode::Extension(ext) => {
-                    if path.len() + ext.key.len() > 64 {
-                        return Err(alloy_rlp::Error::Custom("extension path exceeds 64 nibbles"));
-                    }
-                    let mut child_path = path;
-                    child_path.extend(&ext.key);
-                    let child = if let Some(hash) = ext.child.as_hash() {
-                        node_by_hash(&hash)?
-                    } else {
-                        Some(TrieNode::decode(&mut ext.child.as_slice())?)
-                    };
-                    if let Some(child) = child {
-                        queue.push_back((child, child_path, maybe_account));
-                    }
-                }
-                TrieNode::Leaf(leaf) => {
-                    if path.len() + leaf.key.len() != 64 {
-                        return Err(alloy_rlp::Error::Custom("leaf path must contain 64 nibbles"));
-                    }
-                    if maybe_account.is_none() {
-                        let mut full_path = path;
-                        full_path.extend(&leaf.key);
-                        let hashed_address = B256::from_slice(&full_path.pack());
-                        let account = TrieAccount::decode(&mut &leaf.value[..])?;
-                        if account.storage_root != EMPTY_ROOT_HASH &&
-                            let Some(node) = node_by_hash(&account.storage_root)?
-                        {
-                            queue.push_back((node, Nibbles::default(), Some(hashed_address)));
-                        }
-                    }
-                }
-                TrieNode::EmptyRoot => {}
-            }
+        let mut account_proofs = Vec::new();
+        let mut storage_roots = Vec::new();
+        let mut stack = Vec::new();
+        let mut children_buf = Vec::with_capacity(16);
 
-            let node = ProofTrieNode { path, node: trie_node, masks: None };
-            if let Some(account) = maybe_account {
-                storage_proofs.entry(account).or_default().push(node);
-            } else {
-                account_proofs.push(node);
-            }
-        }
+        traverse_witness_trie_post_order(
+            root,
+            &mut account_proofs,
+            &mut stack,
+            &mut children_buf,
+            &mut node_by_hash,
+            Some(&mut storage_roots),
+        )?;
 
-        account_proofs.sort_by(|a, b| crate::depth_first_cmp(&a.path, &b.path));
-        for nodes in storage_proofs.values_mut() {
-            nodes.sort_by(|a, b| crate::depth_first_cmp(&a.path, &b.path));
+        let mut storage_proofs =
+            B256Map::with_capacity_and_hasher(storage_roots.len(), Default::default());
+        for (hashed_address, storage_root_node) in storage_roots {
+            let mut nodes = Vec::new();
+            traverse_witness_trie_post_order(
+                storage_root_node,
+                &mut nodes,
+                &mut stack,
+                &mut children_buf,
+                &mut node_by_hash,
+                None,
+            )?;
+            storage_proofs.insert(hashed_address, nodes);
         }
 
         Ok(Self { account_proofs, storage_proofs })
@@ -232,9 +190,100 @@ impl DecodedMultiProofV2 {
     }
 }
 
+/// Traverses a witness trie in iterative depth-first post-order, emitting nodes directly in
+/// `depth_first_cmp` order without a subsequent sort.
+fn traverse_witness_trie_post_order(
+    root: TrieNode,
+    out: &mut Vec<ProofTrieNode>,
+    stack: &mut Vec<(TrieNode, Nibbles, bool)>,
+    children_buf: &mut Vec<(TrieNode, Nibbles)>,
+    node_by_hash: &mut impl FnMut(&B256) -> Result<Option<TrieNode>, alloy_rlp::Error>,
+    mut storage_roots: Option<&mut Vec<(B256, TrieNode)>>,
+) -> Result<(), alloy_rlp::Error> {
+    stack.clear();
+    stack.push((root, Nibbles::default(), false));
+
+    while let Some((trie_node, path, expanded)) = stack.pop() {
+        if expanded {
+            out.push(ProofTrieNode { path, node: trie_node, masks: None });
+            continue;
+        }
+
+        match &trie_node {
+            TrieNode::Branch(branch) => {
+                if path.len() >= 64 {
+                    return Err(alloy_rlp::Error::Custom("branch path exceeds 64 nibbles"));
+                }
+                children_buf.clear();
+                for (idx, maybe_child) in branch.as_ref().children() {
+                    if let Some(child) = maybe_child {
+                        let mut child_path = path;
+                        child_path.push_unchecked(idx);
+                        let child = if let Some(hash) = child.as_hash() {
+                            let Some(node) = node_by_hash(&hash)? else { continue };
+                            node
+                        } else {
+                            TrieNode::decode(&mut child.as_slice())?
+                        };
+                        children_buf.push((child, child_path));
+                    }
+                }
+                if children_buf.is_empty() {
+                    out.push(ProofTrieNode { path, node: trie_node, masks: None });
+                } else {
+                    stack.push((trie_node, path, true));
+                    for (child, child_path) in children_buf.drain(..).rev() {
+                        stack.push((child, child_path, false));
+                    }
+                }
+            }
+            TrieNode::Extension(ext) => {
+                if path.len() + ext.key.len() > 64 {
+                    return Err(alloy_rlp::Error::Custom("extension path exceeds 64 nibbles"));
+                }
+                let mut child_path = path;
+                child_path.extend(&ext.key);
+                let child = if let Some(hash) = ext.child.as_hash() {
+                    node_by_hash(&hash)?
+                } else {
+                    Some(TrieNode::decode(&mut ext.child.as_slice())?)
+                };
+                if let Some(child) = child {
+                    stack.push((trie_node, path, true));
+                    stack.push((child, child_path, false));
+                } else {
+                    out.push(ProofTrieNode { path, node: trie_node, masks: None });
+                }
+            }
+            TrieNode::Leaf(leaf) => {
+                if path.len() + leaf.key.len() != 64 {
+                    return Err(alloy_rlp::Error::Custom("leaf path must contain 64 nibbles"));
+                }
+                if let Some(roots) = storage_roots.as_deref_mut() {
+                    let mut full_path = path;
+                    full_path.extend(&leaf.key);
+                    let hashed_address = B256::from_slice(&full_path.pack());
+                    let account = TrieAccount::decode(&mut &leaf.value[..])?;
+                    if account.storage_root != EMPTY_ROOT_HASH &&
+                        let Some(node) = node_by_hash(&account.storage_root)?
+                    {
+                        roots.push((hashed_address, node));
+                    }
+                }
+                out.push(ProofTrieNode { path, node: trie_node, masks: None });
+            }
+            TrieNode::EmptyRoot => {
+                out.push(ProofTrieNode { path, node: trie_node, masks: None });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Inline children are already encoded in their parent and must not be emitted separately.
 fn encode_v2_proof_node(node: &ProofTrieNode) -> Option<Bytes> {
-    let mut encoded = Vec::new();
+    let mut encoded = Vec::with_capacity(node.node.length());
     node.node.encode(&mut encoded);
     (node.path.is_empty() || encoded.len() >= B256::len_bytes()).then(|| Bytes::from(encoded))
 }
