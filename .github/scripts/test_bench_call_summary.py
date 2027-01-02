@@ -196,6 +196,24 @@ class CallSummaryTest(unittest.TestCase):
             self.assertIn(key, summary["baseline"]["stats"])
             self.assertIn(key, summary["feature"]["stats"])
 
+    def test_failed_requests_do_not_look_like_a_latency_improvement(self):
+        self.write_arms(["eth_call"] * 2)
+        for name in ("feature-1", "feature-2"):
+            path = self.work / name / "requests.csv"
+            path.write_text(path.read_text().replace(",ok\n", ",rpc_error\n"))
+
+        summary, comment = self.run_summary()
+
+        stats = summary["feature"]["stats"]
+        self.assertEqual(stats["errors"], 16)
+        self.assertEqual(stats["error_rate_pct"], 100.0)
+        self.assertGreater(stats["open_loop_rps"], 0)
+        for metric in ("mean", "p50", "p90", "p99"):
+            self.assertNotIn(f"{metric}_ms", stats)
+            self.assertNotIn(metric, summary["changes"])
+        self.assertIn("record_median", summary["changes"])
+        self.assertRegex(comment, r"\| Mean \| [^|]+ \| n/a \| n/a \|")
+
     def test_feature_content_mismatch_fails_the_verdict(self):
         self.write_arms(["eth_call"] * 8, feature_digests={3: "0x" + "ff" * 32})
         summary, comment = self.run_summary()
