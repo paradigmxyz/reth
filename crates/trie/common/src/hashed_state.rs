@@ -10,7 +10,6 @@ use alloy_primitives::{
     map::{hash_map, B256Map, HashMap, HashSet},
     Address, B256, U256,
 };
-use itertools::Itertools;
 use reth_primitives_traits::Account;
 
 #[cfg(feature = "rayon")]
@@ -116,7 +115,9 @@ impl HashedPostState {
         let mut storage_prefix_sets =
             HashMap::with_capacity_and_hasher(self.storages.len(), Default::default());
         for (hashed_address, hashed_storage) in &self.storages {
-            account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            if !self.accounts.contains_key(hashed_address) {
+                account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            }
             storage_prefix_sets.insert(*hashed_address, hashed_storage.construct_prefix_set());
         }
 
@@ -156,30 +157,52 @@ impl HashedPostState {
 
     #[allow(clippy::clone_on_copy)]
     fn extend_inner(&mut self, other: Cow<'_, Self>) {
-        self.accounts.extend(other.accounts.iter().map(|(&k, v)| (k, v.clone())));
-
-        self.storages.reserve(other.storages.len());
         match other {
             Cow::Borrowed(other) => {
-                self.extend_storages(other.storages.iter().map(|(k, v)| (*k, Cow::Borrowed(v))))
+                if !other.accounts.is_empty() {
+                    self.accounts.reserve(other.accounts.len());
+                    self.accounts.extend(other.accounts.iter().map(|(&k, v)| (k, v.clone())));
+                }
+                if !other.storages.is_empty() {
+                    self.storages.reserve(other.storages.len());
+                    for (&hashed_address, storage) in &other.storages {
+                        match self.storages.entry(hashed_address) {
+                            hash_map::Entry::Vacant(entry) => {
+                                entry.insert(storage.clone());
+                            }
+                            hash_map::Entry::Occupied(mut entry) => {
+                                entry.get_mut().extend(storage);
+                            }
+                        }
+                    }
+                }
             }
             Cow::Owned(other) => {
-                self.extend_storages(other.storages.into_iter().map(|(k, v)| (k, Cow::Owned(v))))
-            }
-        }
-    }
-
-    fn extend_storages<'a>(
-        &mut self,
-        storages: impl IntoIterator<Item = (B256, Cow<'a, HashedStorage>)>,
-    ) {
-        for (hashed_address, storage) in storages {
-            match self.storages.entry(hashed_address) {
-                hash_map::Entry::Vacant(entry) => {
-                    entry.insert(storage.into_owned());
+                if self.accounts.is_empty() {
+                    self.accounts = other.accounts;
+                } else if !other.accounts.is_empty() {
+                    self.accounts.reserve(other.accounts.len());
+                    self.accounts.extend(other.accounts);
                 }
-                hash_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().extend(&storage);
+                if self.storages.is_empty() {
+                    self.storages = other.storages;
+                } else if !other.storages.is_empty() {
+                    self.storages.reserve(other.storages.len());
+                    for (hashed_address, storage) in other.storages {
+                        match self.storages.entry(hashed_address) {
+                            hash_map::Entry::Vacant(entry) => {
+                                entry.insert(storage);
+                            }
+                            hash_map::Entry::Occupied(mut entry) => {
+                                let existing = entry.get_mut();
+                                if existing.is_empty() {
+                                    *existing = storage;
+                                } else {
+                                    existing.storage.extend(storage.storage);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -439,7 +462,9 @@ impl HashedPostStateSorted {
             B256Map::with_capacity_and_hasher(self.storages.len(), Default::default());
         for (hashed_address, hashed_storage) in &self.storages {
             // Ensure account trie covers storage overlays even if account map is empty.
-            account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            if self.accounts.binary_search_by_key(hashed_address, |(addr, _)| *addr).is_err() {
+                account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            }
             let mut prefix_set = PrefixSetMut::with_capacity(hashed_storage.storage_slots.len());
             prefix_set.extend_keys(
                 hashed_storage
@@ -666,7 +691,8 @@ impl HashedStorageSorted {
 
 impl From<HashedStorageSorted> for HashedStorage {
     fn from(sorted: HashedStorageSorted) -> Self {
-        let mut storage = B256Map::default();
+        let mut storage =
+            B256Map::with_capacity_and_hasher(sorted.storage_slots.len(), Default::default());
 
         // Add all storage slots (including zero-valued ones which indicate deletion)
         for (slot, value) in sorted.storage_slots {
@@ -734,23 +760,21 @@ impl FlattenedHashedPostStateItem {
 impl ChunkedHashedPostState {
     fn new(hashed_post_state: HashedPostState, size: usize) -> Self {
         assert!(size > 0, "chunk size must be non-zero");
-        let flattened = hashed_post_state
-            .storages
-            .into_iter()
-            .flat_map(|(address, storage)| {
-                storage.storage.into_iter().map(move |(slot, value)| {
-                    (address, FlattenedHashedPostStateItem::StorageUpdate { slot, value })
-                })
-            })
-            .chain(hashed_post_state.accounts.into_iter().map(|(address, account)| {
-                (address, FlattenedHashedPostStateItem::Account(account))
-            }))
-            // Sort by address, then by item order to ensure correct application sequence:
-            // 1. Storage updates (sorted by slot for determinism)
-            // 2. Account updates (can be applied last)
-            .sorted_unstable_by_key(|(address, item)| (*address, item.order()));
+        let mut flattened = Vec::with_capacity(hashed_post_state.chunking_length());
+        for (address, storage) in hashed_post_state.storages {
+            for (slot, value) in storage.storage {
+                flattened.push((address, FlattenedHashedPostStateItem::StorageUpdate { slot, value }));
+            }
+        }
+        for (address, account) in hashed_post_state.accounts {
+            flattened.push((address, FlattenedHashedPostStateItem::Account(account)));
+        }
+        // Sort by address, then by item order to ensure correct application sequence:
+        // 1. Storage updates (sorted by slot for determinism)
+        // 2. Account updates (can be applied last)
+        flattened.sort_unstable_by_key(|(address, item)| (*address, item.order()));
 
-        Self { flattened, size }
+        Self { flattened: flattened.into_iter(), size }
     }
 }
 
