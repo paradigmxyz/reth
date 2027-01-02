@@ -159,8 +159,6 @@ pub struct TransactionsManagerMetrics {
     pub(crate) propagated_transactions: Counter,
     /// Total number of reported bad transactions
     pub(crate) reported_bad_transactions: Counter,
-    /// Frame payloads and announcements withheld during per-peer validation backoff.
-    pub(crate) throttled_frame_transactions: Counter,
 
     /* -- Freq txns already marked as seen by peer -- */
     /// Total number of messages from a peer, announcing transactions that have already been
@@ -265,6 +263,8 @@ pub struct TransactionsManagerMetrics {
 #[derive(Metrics)]
 #[metrics(scope = "network")]
 pub struct TransactionFetcherMetrics {
+    /// Frame payloads and announcements withheld during per-peer validation backoff.
+    pub(crate) throttled_frame_transactions: Counter,
     /// Currently active outgoing [`GetPooledTransactions`](reth_eth_wire::GetPooledTransactions)
     /// requests.
     pub(crate) inflight_transaction_requests: Gauge,

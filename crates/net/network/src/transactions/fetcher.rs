@@ -57,22 +57,24 @@ use super::{
             AVERAGE_BYTE_SIZE_TX_ENCODED, MAX_COUNT_CANDIDATE_PEERS_PER_HASH,
             MAX_COUNT_EAGER_CANDIDATE_PEERS_PER_HASH, MAX_FETCH_ATTEMPTS_PER_HASH,
         },
+        tx_manager::DEFAULT_MAX_COUNT_BAD_IMPORTS,
         SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE,
         SOFT_LIMIT_COUNT_HASHES_IN_GET_POOLED_TRANSACTIONS_REQUEST,
     },
     PeerMetadata,
 };
-use crate::metrics::TransactionFetcherMetrics;
+use crate::{cache::LruMap, metrics::TransactionFetcherMetrics};
 use alloy_consensus::{
     transaction::{PooledTransaction, TxHashRef},
     Transaction,
 };
-use alloy_eips::eip7594::MAX_BLOBS_PER_TX_FUSAKA;
+use alloy_eips::{eip7594::MAX_BLOBS_PER_TX_FUSAKA, Typed2718};
 use alloy_primitives::{
     map::{B256Map, B256Set, Entry, FbBuildHasher, HashMap},
     TxHash,
 };
 use futures::{stream::FuturesUnordered, Future, FutureExt, Stream, StreamExt};
+use reth_concurrency::_async::time;
 use reth_eth_wire::{EthVersion, GetPooledTransactions, PooledTransactions};
 use reth_eth_wire_types::{EthNetworkPrimitives, NetworkPrimitives};
 use reth_network_api::PeerRequest;
@@ -111,6 +113,8 @@ pub struct TransactionFetcher<N: NetworkPrimitives = EthNetworkPrimitives> {
     peers: HashMap<PeerKey, PeerState>,
     /// Maps peer ids to their compact key.
     peer_keys: HashMap<PeerId, PeerKey, FbBuildHasher<64>>,
+    /// Peer deadlines survive reconnects and are checked before settling a response.
+    pub(super) frame_validation_backoff: LruMap<PeerId, time::Instant, FbBuildHasher<64>>,
     /// Key assigned to the next new peer. Keys are never reused, so the candidates of a hash can
     /// safely refer to peers that disconnected in the meantime.
     next_peer_key: u32,
@@ -132,7 +136,7 @@ pub struct TransactionFetcher<N: NetworkPrimitives = EthNetworkPrimitives> {
     scratch_queue: Vec<(TxHash, u64)>,
     /// Configured limits.
     config: TransactionFetcherConfig,
-    metrics: TransactionFetcherMetrics,
+    pub(super) metrics: TransactionFetcherMetrics,
 }
 
 impl<N: NetworkPrimitives> TransactionFetcher<N> {
@@ -146,6 +150,10 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             order: Default::default(),
             peers: Default::default(),
             peer_keys: Default::default(),
+            frame_validation_backoff: LruMap::with_hasher(
+                DEFAULT_MAX_COUNT_BAD_IMPORTS,
+                Default::default(),
+            ),
             next_peer_key: 0,
             next_request_id: 0,
             next_generation: 0,
@@ -191,6 +199,10 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             .get(peer_id)
             .and_then(|key| self.peers.get(key))
             .is_none_or(|peer| peer.inflight == 0)
+    }
+
+    pub(super) fn frame_import_throttled(&self, peer: &PeerId) -> bool {
+        self.frame_validation_backoff.peek(peer).is_some_and(|until| *until > time::Instant::now())
     }
 
     /// Records hashes announced by the peer and queues them for fetching.
@@ -469,7 +481,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             return
         };
         if retry && let Some((key, request_id)) = entry.fetching_by {
-            self.on_delivery(key, request_id, &[hash], &B256Set::default(), false, false);
+            self.retry_delivery(key, request_id, hash);
         } else {
             self.remove_hash(&hash);
         }
@@ -851,6 +863,18 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             }
             let check =
                 self.check_response(&mut transactions, &requested, announced, &mut delivered);
+            if !check.mismatched && self.frame_import_throttled(&peer_id) {
+                // Retry each withheld frame separately so the truncation heuristic can't
+                // select the same throttled peer again at the end of a mixed response.
+                transactions.0.retain(|tx| {
+                    if !tx.is_eip8141() {
+                        return true
+                    }
+                    self.metrics.throttled_frame_transactions.increment(1);
+                    self.retry_delivery(key, request_id, *tx.tx_hash());
+                    false
+                });
+            }
             (transactions, check)
         });
 
@@ -962,6 +986,11 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         // Stop scheduling requests while the session's disconnect is pending.
         self.on_peer_disconnected(&peer_id);
         FetchEvent::AnnouncementMismatch { peer_id }
+    }
+
+    /// Retry a single rejected delivery without treating it as a truncated response.
+    fn retry_delivery(&mut self, key: PeerKey, request_id: u64, hash: TxHash) {
+        self.on_delivery(key, request_id, &[hash], &B256Set::default(), false, false);
     }
 
     /// Keep unchecked sidecars assigned, drop completed hashes and reschedule failures.
