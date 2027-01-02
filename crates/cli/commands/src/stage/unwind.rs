@@ -11,7 +11,6 @@ use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_config::Config;
 use reth_consensus::noop::NoopConsensus;
-use reth_db::DatabaseEnv;
 use reth_downloaders::{bodies::noop::NoopBodiesDownloader, headers::noop::NoopHeaderDownloader};
 use reth_evm::ConfigureEvm;
 use reth_provider::{providers::ProviderNodeTypes, BlockNumReader, ProviderFactory};
@@ -151,13 +150,14 @@ enum Subcommands {
 }
 
 impl Subcommands {
-    /// Returns the block to unwind to. The returned block will stay in database.
-    fn unwind_target<N: ProviderNodeTypes<DB = DatabaseEnv>>(
+    /// Returns the block to unwind to, inclusive of genesis. This block stays in the database.
+    fn unwind_target<N: ProviderNodeTypes>(
         &self,
         factory: ProviderFactory<N>,
     ) -> eyre::Result<u64> {
         let provider = factory.provider()?;
         let last = provider.last_block_number()?;
+        let genesis = factory.chain_spec().genesis().number.unwrap_or_default();
         let target = match self {
             Self::ToBlock { target } => match target {
                 BlockHashOrNumber::Hash(hash) => provider
@@ -165,8 +165,11 @@ impl Subcommands {
                     .ok_or_else(|| eyre::eyre!("Block hash not found in database: {hash:?}"))?,
                 BlockHashOrNumber::Number(num) => *num,
             },
-            Self::NumBlocks { amount } => last.saturating_sub(*amount),
+            Self::NumBlocks { amount } => last.saturating_sub(*amount).max(genesis),
         };
+        if target < genesis {
+            eyre::bail!("Target block number {target} is below genesis block {genesis}");
+        }
         if target > last {
             eyre::bail!(
                 "Target block number {target} is higher than the latest block number {last}"
@@ -180,7 +183,9 @@ impl Subcommands {
 mod tests {
     use super::*;
     use reth_chainspec::SEPOLIA;
+    use reth_db_common::init::init_genesis;
     use reth_ethereum_cli::chainspec::EthereumChainSpecParser;
+    use reth_provider::test_utils::create_test_provider_factory_with_genesis_block_number;
 
     #[test]
     fn parse_unwind() {
@@ -210,5 +215,22 @@ mod tests {
         ]);
         assert_eq!(cmd.command, Subcommands::ToBlock { target: BlockHashOrNumber::Number(100) });
         assert_eq!(cmd.env.chain.chain_id(), SEPOLIA.chain_id());
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn unwind_target_respects_custom_genesis() {
+        let factory = create_test_provider_factory_with_genesis_block_number(1000);
+        init_genesis(&factory).unwrap();
+
+        let target = Subcommands::ToBlock { target: 999u64.into() };
+        assert_eq!(
+            target.unwind_target(factory.clone()).unwrap_err().to_string(),
+            "Target block number 999 is below genesis block 1000"
+        );
+
+        let target = Subcommands::ToBlock { target: 1000u64.into() };
+        assert_eq!(target.unwind_target(factory.clone()).unwrap(), 1000);
+        assert_eq!(Subcommands::NumBlocks { amount: 1 }.unwind_target(factory).unwrap(), 1000);
     }
 }
