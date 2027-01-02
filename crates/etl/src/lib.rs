@@ -152,7 +152,7 @@ where
     /// compressed again.
     pub fn iter(&mut self) -> std::io::Result<EtlIter<'_>> {
         // Flush the remaining items to disk
-        if self.buffer_size_bytes > 0 {
+        if !self.buffer.is_empty() {
             self.flush()?;
         }
 
@@ -283,6 +283,7 @@ impl EtlFile {
 mod tests {
     use super::*;
     use alloy_primitives::{TxHash, TxNumber};
+    use reth_db_api::RawValue;
 
     #[test]
     fn etl_hashes() {
@@ -312,5 +313,15 @@ mod tests {
         assert_eq!(collector.len, 0);
         assert!(collector.is_empty());
         assert!(!temp_dir_path.exists());
+    }
+
+    #[test]
+    fn etl_yields_rows_with_empty_keys_and_values() {
+        let mut collector = Collector::<Vec<u8>, RawValue<TxNumber>>::new(0, None);
+        collector.insert(vec![1], RawValue::from_vec(Vec::new())).unwrap();
+        collector.insert(Vec::new(), RawValue::from_vec(Vec::new())).unwrap();
+
+        let rows = collector.iter().unwrap().collect::<io::Result<Vec<_>>>().unwrap();
+        assert_eq!(rows, [(Vec::new(), Vec::new()), (vec![1], Vec::new())]);
     }
 }
