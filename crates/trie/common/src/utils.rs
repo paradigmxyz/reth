@@ -2,6 +2,97 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use itertools::Itertools;
 
+/// Accumulator for sorted slices belonging to a single key (e.g., one storage trie) during
+/// batch merges. Avoids allocating a `Vec` for the common single-slice case.
+pub(crate) enum SortedSlices<'a, T> {
+    Single(&'a [T]),
+    Multi(Vec<&'a [T]>),
+}
+
+impl<'a, T> SortedSlices<'a, T> {
+    #[inline]
+    pub(crate) const fn new(first: &'a [T]) -> Self {
+        Self::Single(first)
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, slice: &'a [T]) {
+        match self {
+            Self::Single(first) => {
+                let first = *first;
+                *self = Self::Multi(alloc::vec![first, slice]);
+            }
+            Self::Multi(slices) => slices.push(slice),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn as_slice(&self) -> &[&'a [T]] {
+        match self {
+            Self::Single(s) => core::slice::from_ref(s),
+            Self::Multi(v) => v.as_slice(),
+        }
+    }
+}
+
+impl<'a, K, V> SortedSlices<'a, (K, V)>
+where
+    K: Ord + Clone + 'a,
+    V: Clone + 'a,
+{
+    #[inline]
+    pub(crate) fn into_merged(self) -> Vec<(K, V)> {
+        match self {
+            Self::Single(s) => s.to_vec(),
+            Self::Multi(slices) => kway_merge_sorted(slices),
+        }
+    }
+}
+
+/// Merge two non-empty sorted slices into a sorted `Vec`. `first` wins on duplicate keys.
+fn merge_two_sorted_slices<K: Ord + Clone, V: Clone>(
+    first: &[(K, V)],
+    second: &[(K, V)],
+) -> Vec<(K, V)> {
+    // Fast paths for non-overlapping ranges.
+    if first.last().unwrap().0 < second.first().unwrap().0 {
+        let mut out = Vec::with_capacity(first.len() + second.len());
+        out.extend_from_slice(first);
+        out.extend_from_slice(second);
+        return out;
+    }
+    if second.last().unwrap().0 < first.first().unwrap().0 {
+        let mut out = Vec::with_capacity(first.len() + second.len());
+        out.extend_from_slice(second);
+        out.extend_from_slice(first);
+        return out;
+    }
+
+    let mut out = Vec::with_capacity(first.len() + second.len());
+    let mut i = 0;
+    let mut j = 0;
+    while i < first.len() && j < second.len() {
+        match first[i].0.cmp(&second[j].0) {
+            Ordering::Less => {
+                out.push(first[i].clone());
+                i += 1;
+            }
+            Ordering::Greater => {
+                out.push(second[j].clone());
+                j += 1;
+            }
+            Ordering::Equal => {
+                out.push(first[i].clone());
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&first[i..]);
+    out.extend_from_slice(&second[j..]);
+    out
+}
+
 /// Merge sorted slices into a sorted `Vec`. First occurrence wins for duplicate keys.
 ///
 /// Callers pass slices in priority order (index 0 = highest priority), so the first
@@ -13,17 +104,38 @@ where
     K: Ord + Clone + 'a,
     V: Clone + 'a,
 {
-    slices
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .enumerate()
-        // Merge by reference: (priority, &K, &V) - avoids cloning all elements upfront
-        .map(|(i, s)| s.iter().map(move |(k, v)| (i, k, v)))
-        .kmerge_by(|(i1, k1, _), (i2, k2, _)| (k1, i1) < (k2, i2))
-        .dedup_by(|(_, k1, _), (_, k2, _)| *k1 == *k2)
-        // Clone only surviving elements after dedup
-        .map(|(_, k, v)| (k.clone(), v.clone()))
-        .collect()
+    let mut iter = slices.into_iter().filter(|s| !s.is_empty());
+    let Some(first) = iter.next() else {
+        return Vec::new();
+    };
+    let Some(second) = iter.next() else {
+        return first.to_vec();
+    };
+    let Some(third) = iter.next() else {
+        return merge_two_sorted_slices(first, second);
+    };
+
+    let (lower, _) = iter.size_hint();
+    let mut non_empty = Vec::with_capacity(lower + 3);
+    non_empty.push(first);
+    non_empty.push(second);
+    non_empty.push(third);
+    non_empty.extend(iter);
+
+    let total_len: usize = non_empty.iter().map(|s| s.len()).sum();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend(
+        non_empty
+            .into_iter()
+            .enumerate()
+            // Merge by reference: (priority, &K, &V) - avoids cloning all elements upfront
+            .map(|(i, s)| s.iter().map(move |(k, v)| (i, k, v)))
+            .kmerge_by(|(i1, k1, _), (i2, k2, _)| (k1, i1) < (k2, i2))
+            .dedup_by(|(_, k1, _), (_, k2, _)| *k1 == *k2)
+            // Clone only surviving elements after dedup
+            .map(|(_, k, v)| (k.clone(), v.clone())),
+    );
+    out
 }
 
 /// Merge sorted left slices, excluding keys present in any right slice unless one of the right
@@ -57,7 +169,7 @@ where
         .filter_map(move |(_, key, value)| {
             while let Some((right_key, _)) = right_entries.peek().copied() {
                 if right_key >= key {
-                    break
+                    break;
                 }
                 right_entries.next();
             }
@@ -66,7 +178,7 @@ where
             let mut has_equal_mask = false;
             while let Some((right_key, right_value)) = right_entries.peek().copied() {
                 if right_key != key {
-                    break
+                    break;
                 }
 
                 has_mask = true;
@@ -77,7 +189,7 @@ where
             }
 
             if has_mask && !has_equal_mask {
-                return None
+                return None;
             }
 
             Some((key.clone(), value.clone()))
@@ -314,5 +426,48 @@ mod tests {
         assert_eq!(clone_count.get(), 1);
         drop(result);
         assert_eq!(clone_count.get(), 1);
+    }
+
+    #[test]
+    fn test_kway_merge_sorted_two_slices_non_overlapping() {
+        let low = vec![(1, "a"), (2, "b")];
+        let high = vec![(3, "c"), (4, "d")];
+
+        assert_eq!(
+            kway_merge_sorted([low.as_slice(), high.as_slice()]),
+            vec![(1, "a"), (2, "b"), (3, "c"), (4, "d")]
+        );
+        assert_eq!(
+            kway_merge_sorted([high.as_slice(), low.as_slice()]),
+            vec![(1, "a"), (2, "b"), (3, "c"), (4, "d")]
+        );
+    }
+
+    #[test]
+    fn test_kway_merge_sorted_two_slices_overlapping_priority() {
+        let first = vec![(1, "first1"), (3, "first3"), (5, "first5")];
+        let second = vec![(2, "second2"), (3, "second3"), (4, "second4"), (5, "second5")];
+
+        assert_eq!(
+            kway_merge_sorted([first.as_slice(), second.as_slice()]),
+            vec![(1, "first1"), (2, "second2"), (3, "first3"), (4, "second4"), (5, "first5"),]
+        );
+    }
+
+    #[test]
+    fn test_sorted_slices_single_and_multi() {
+        let s1 = vec![(1, "a1"), (3, "c1")];
+        let s2 = vec![(2, "b2"), (3, "c2")];
+        let s3 = vec![(1, "a3"), (4, "d3")];
+
+        let single = SortedSlices::new(s1.as_slice());
+        assert_eq!(single.as_slice().len(), 1);
+        assert_eq!(single.into_merged(), vec![(1, "a1"), (3, "c1")]);
+
+        let mut multi = SortedSlices::new(s1.as_slice());
+        multi.push(s2.as_slice());
+        multi.push(s3.as_slice());
+        assert_eq!(multi.as_slice().len(), 3);
+        assert_eq!(multi.into_merged(), vec![(1, "a1"), (2, "b2"), (3, "c1"), (4, "d3")]);
     }
 }

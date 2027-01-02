@@ -1,7 +1,7 @@
 use crate::{
     bundle_state::BundleAccount,
     prefix_set::{PrefixSetMut, TriePrefixSetsMut},
-    utils::{extend_sorted_vec, kway_merge_disjoint_sorted, kway_merge_sorted},
+    utils::{extend_sorted_vec, kway_merge_disjoint_sorted, kway_merge_sorted, SortedSlices},
     KeyHasher, Nibbles,
 };
 use alloc::{borrow::Cow, vec::Vec};
@@ -136,8 +136,8 @@ impl HashedPostState {
 
     /// Returns the number of items that will be considered during chunking in `[Self::chunks]`.
     pub fn chunking_length(&self) -> usize {
-        self.accounts.len() +
-            self.storages.values().map(|storage| storage.storage.len()).sum::<usize>()
+        self.accounts.len()
+            + self.storages.values().map(|storage| storage.storage.len()).sum::<usize>()
     }
 
     /// Extend this hashed post state with contents of another.
@@ -514,23 +514,23 @@ impl HashedPostStateSorted {
         // Large k: k-way merge.
         let accounts = kway_merge_sorted(items.iter().map(|i| i.as_ref().accounts.as_slice()));
 
-        struct StorageAcc<'a> {
-            slices: Vec<&'a [(B256, U256)]>,
-        }
-
-        let mut acc: B256Map<StorageAcc<'_>> = B256Map::default();
+        let storage_cap: usize = items.iter().map(|i| i.as_ref().storages.len()).sum();
+        let mut acc: B256Map<SortedSlices<'_, (B256, U256)>> =
+            B256Map::with_capacity_and_hasher(storage_cap, Default::default());
 
         for item in items {
             for (addr, storage) in &item.as_ref().storages {
-                let entry = acc.entry(*addr).or_insert_with(|| StorageAcc { slices: Vec::new() });
-                entry.slices.push(storage.storage_slots.as_slice());
+                let slice = storage.storage_slots.as_slice();
+                acc.entry(*addr)
+                    .and_modify(|entry| entry.push(slice))
+                    .or_insert_with(|| SortedSlices::new(slice));
             }
         }
 
         let storages = acc
             .into_iter()
             .map(|(addr, entry)| {
-                let storage_slots = kway_merge_sorted(entry.slices);
+                let storage_slots = entry.into_merged();
                 (addr, HashedStorageSorted { storage_slots })
             })
             .collect();
@@ -555,37 +555,42 @@ impl HashedPostStateSorted {
 
         struct StorageAcc<'a> {
             slot_count: usize,
-            slices: Vec<&'a [(B256, U256)]>,
+            slices: SortedSlices<'a, (B256, U256)>,
         }
 
-        #[derive(Default)]
-        struct StorageMaskAcc<'a> {
-            slices: Vec<&'a [(B256, U256)]>,
-        }
-
-        let mut storages = B256Map::with_capacity_and_hasher(
+        let mut storages: B256Map<StorageAcc<'a>> = B256Map::with_capacity_and_hasher(
             batch.iter().map(|item| item.storages.len()).sum(),
             Default::default(),
         );
 
         for item in batch.iter().rev() {
             for (hashed_address, storage) in &item.storages {
-                let entry = storages
+                let slice = storage.storage_slots.as_slice();
+                storages
                     .entry(*hashed_address)
-                    .or_insert_with(|| StorageAcc { slot_count: 0, slices: Vec::new() });
-                entry.slices.push(storage.storage_slots.as_slice());
-                entry.slot_count += storage.storage_slots.len();
+                    .and_modify(|entry| {
+                        entry.slices.push(slice);
+                        entry.slot_count += slice.len();
+                    })
+                    .or_insert_with(|| StorageAcc {
+                        slot_count: slice.len(),
+                        slices: SortedSlices::new(slice),
+                    });
             }
         }
 
-        let mut storage_masks: B256Map<StorageMaskAcc<'a>> = B256Map::with_capacity_and_hasher(
-            mask.iter().map(|item| item.storages.len()).sum(),
-            Default::default(),
-        );
+        let mut storage_masks: B256Map<SortedSlices<'a, (B256, U256)>> =
+            B256Map::with_capacity_and_hasher(
+                mask.iter().map(|item| item.storages.len()).sum(),
+                Default::default(),
+            );
         for item in mask {
             for (hashed_address, storage) in &item.storages {
-                let entry = storage_masks.entry(*hashed_address).or_default();
-                entry.slices.push(storage.storage_slots.as_slice());
+                let slice = storage.storage_slots.as_slice();
+                storage_masks
+                    .entry(*hashed_address)
+                    .and_modify(|entry| entry.push(slice))
+                    .or_insert_with(|| SortedSlices::new(slice));
             }
         }
 
@@ -597,12 +602,12 @@ impl HashedPostStateSorted {
                     Some(mask_entry) => {
                         let mut storage_slots = Vec::with_capacity(slot_count);
                         storage_slots.extend(kway_merge_disjoint_sorted(
-                            entry.slices,
-                            mask_entry.slices.iter().copied(),
+                            entry.slices.as_slice().iter().copied(),
+                            mask_entry.as_slice().iter().copied(),
                         ));
                         storage_slots
                     }
-                    None => kway_merge_sorted(entry.slices),
+                    None => entry.slices.into_merged(),
                 };
 
                 (!storage_slots.is_empty() || mask.is_empty())
@@ -1622,7 +1627,7 @@ pub mod serde_bincode_compat {
                 {
                     let len = seq.size_hint().unwrap_or_default();
                     if !matches!(len, 1 | 2) {
-                        return Err(A::Error::invalid_length(len, &self))
+                        return Err(A::Error::invalid_length(len, &self));
                     }
 
                     let storage_slots =
