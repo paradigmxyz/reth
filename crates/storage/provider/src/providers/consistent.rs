@@ -32,7 +32,7 @@ use reth_storage_api::{
 };
 use reth_storage_errors::provider::ProviderResult;
 use reth_storage_overlay::{OverlayBuilder, OverlayManager, OverlayStateProvider, OwnedProvider};
-use reth_trie::bundle_state::PlainStorageRevert;
+use reth_trie::bundle_state::{AccountInfoRevert, PlainStorageRevert};
 use std::{
     ops::{Add, Bound, RangeBounds, RangeInclusive, Sub},
     sync::Arc,
@@ -547,6 +547,7 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
             &DatabaseProviderRO<N::DB, N>,
             RangeInclusive<BlockNumber>,
         ) -> ProviderResult<Vec<T>>,
+        count_block: impl Fn(&BlockState<N::Primitives>) -> usize,
         append_block: impl Fn(&BlockState<N::Primitives>, &mut Vec<T>),
     ) -> ProviderResult<Vec<T>> {
         let range = changeset_block_range(range, BlockNumber::MAX);
@@ -557,11 +558,16 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         let start = *range.start();
         let mut first_in_memory = None;
         let mut memory = Vec::new();
+        let mut extra = 0usize;
         for state in self.head_block().into_iter().flat_map(|head| head.chain()) {
             let block = state.number();
             first_in_memory = Some(block);
             if range.contains(&block) {
-                memory.push(state);
+                let count = count_block(state);
+                if count > 0 {
+                    extra = extra.saturating_add(count);
+                    memory.push(state);
+                }
             }
             if block <= start {
                 break
@@ -575,8 +581,11 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         } else {
             Vec::new()
         };
-        for state in memory.into_iter().rev() {
-            append_block(state, &mut changesets);
+        if !memory.is_empty() {
+            changesets.reserve_exact(extra);
+            for state in memory.into_iter().rev() {
+                append_block(state, &mut changesets);
+            }
         }
         Ok(changesets)
     }
@@ -1326,24 +1335,23 @@ impl<N: ProviderNodeTypes> StorageChangeSetReader for ConsistentProvider<N> {
         block_number: BlockNumber,
     ) -> ProviderResult<Vec<(BlockNumberAddress, StorageEntry)>> {
         if let Some(state) = self.head_block().and_then(|b| b.block_on_chain(block_number.into())) {
-            let changesets = state
-                .block()
-                .execution_output
-                .state
-                .reverts
-                .to_plain_state_reverts()
-                .storage
-                .into_iter()
-                .flatten()
-                .flat_map(|revert: PlainStorageRevert| {
-                    revert.storage_revert.into_iter().map(move |(key, value)| {
-                        (
-                            BlockNumberAddress((block_number, revert.address)),
-                            StorageEntry { key: key.into(), value: value.to_previous_value() },
-                        )
-                    })
-                })
-                .collect();
+            let reverts = &state.block_ref().execution_output.state.reverts;
+            let total_slots: usize =
+                reverts.iter().flatten().map(|(_, revert)| revert.storage.len()).sum();
+            if total_slots == 0 {
+                return Ok(Vec::new())
+            }
+            let mut changesets = Vec::with_capacity(total_slots);
+            for transition in reverts.iter() {
+                for (address, revert) in transition {
+                    if !revert.storage.is_empty() {
+                        let key = BlockNumberAddress((block_number, *address));
+                        changesets.extend(revert.storage.iter().map(|(&slot, value)| {
+                            (key, StorageEntry::new(slot.into(), value.to_previous_value()))
+                        }));
+                    }
+                }
+            }
             Ok(changesets)
         } else {
             self.ensure_changesets_available(PruneSegment::StorageHistory, block_number)?;
@@ -1396,14 +1404,27 @@ impl<N: ProviderNodeTypes> StorageChangeSetReader for ConsistentProvider<N> {
             range,
             PruneSegment::StorageHistory,
             |db, range| db.storage_changesets_range(range),
+            |state| {
+                state
+                    .block_ref()
+                    .execution_output
+                    .state
+                    .reverts
+                    .iter()
+                    .flatten()
+                    .map(|(_, revert)| revert.storage.len())
+                    .sum()
+            },
             |state, rows| {
-                let reverts =
-                    state.block_ref().execution_output.state.reverts.to_plain_state_reverts();
-                for revert in reverts.storage.into_iter().flatten() {
-                    let key = BlockNumberAddress((state.number(), revert.address));
-                    rows.extend(revert.storage_revert.into_iter().map(|(slot, value)| {
-                        (key, StorageEntry { key: slot.into(), value: value.to_previous_value() })
-                    }));
+                for transition in state.block_ref().execution_output.state.reverts.iter() {
+                    for (address, revert) in transition {
+                        if !revert.storage.is_empty() {
+                            let key = BlockNumberAddress((state.number(), *address));
+                            rows.extend(revert.storage.iter().map(|(&slot, value)| {
+                                (key, StorageEntry::new(slot.into(), value.to_previous_value()))
+                            }));
+                        }
+                    }
                 }
             },
         )
@@ -1416,17 +1437,26 @@ impl<N: ProviderNodeTypes> ChangeSetReader for ConsistentProvider<N> {
         block_number: BlockNumber,
     ) -> ProviderResult<Vec<AccountBeforeTx>> {
         if let Some(state) = self.head_block().and_then(|b| b.block_on_chain(block_number.into())) {
-            let changesets = state
-                .block_ref()
-                .execution_output
-                .state
-                .reverts
-                .to_plain_state_reverts()
-                .accounts
-                .into_iter()
+            let reverts = &state.block_ref().execution_output.state.reverts;
+            let total_accounts = reverts
+                .iter()
                 .flatten()
-                .map(|(address, info)| AccountBeforeTx { address, info: info.map(Into::into) })
-                .collect();
+                .filter(|(_, revert)| !matches!(revert.account, AccountInfoRevert::DoNothing))
+                .count();
+            if total_accounts == 0 {
+                return Ok(Vec::new())
+            }
+            let mut changesets = Vec::with_capacity(total_accounts);
+            for transition in reverts.iter() {
+                for (address, revert) in transition {
+                    let info = match &revert.account {
+                        AccountInfoRevert::DoNothing => continue,
+                        AccountInfoRevert::DeleteIt => None,
+                        AccountInfoRevert::RevertTo(info) => Some(info.into()),
+                    };
+                    changesets.push(AccountBeforeTx { address: *address, info });
+                }
+            }
             Ok(changesets)
         } else {
             self.ensure_changesets_available(PruneSegment::AccountHistory, block_number)?;
@@ -1470,12 +1500,28 @@ impl<N: ProviderNodeTypes> ChangeSetReader for ConsistentProvider<N> {
             range,
             PruneSegment::AccountHistory,
             |db, range| db.account_changesets_range(range),
+            |state| {
+                state
+                    .block_ref()
+                    .execution_output
+                    .state
+                    .reverts
+                    .iter()
+                    .flatten()
+                    .filter(|(_, revert)| !matches!(revert.account, AccountInfoRevert::DoNothing))
+                    .count()
+            },
             |state, rows| {
-                let reverts =
-                    state.block_ref().execution_output.state.reverts.to_plain_state_reverts();
-                rows.extend(reverts.accounts.into_iter().flatten().map(|(address, info)| {
-                    (state.number(), AccountBeforeTx { address, info: info.map(Into::into) })
-                }));
+                for transition in state.block_ref().execution_output.state.reverts.iter() {
+                    for (address, revert) in transition {
+                        let info = match &revert.account {
+                            AccountInfoRevert::DoNothing => continue,
+                            AccountInfoRevert::DeleteIt => None,
+                            AccountInfoRevert::RevertTo(info) => Some(info.into()),
+                        };
+                        rows.push((state.number(), AccountBeforeTx { address: *address, info }));
+                    }
+                }
             },
         )
     }
@@ -1494,6 +1540,7 @@ mod tests {
     };
     use alloy_eips::BlockHashOrNumber;
     use alloy_primitives::{B256, U256};
+    use evm2::evm::AccountInfo;
     use itertools::Itertools;
     use rand::Rng;
     use reth_chain_state::{
@@ -1522,7 +1569,7 @@ mod tests {
     use reth_testing_utils::generators::{
         self, random_block_range, random_changeset_range, random_eoa_accounts, BlockRangeParams,
     };
-    use reth_trie::bundle_state::BundleState;
+    use reth_trie::bundle_state::{AccountRevert, BundleState, RevertToSlot, Reverts};
     use std::{
         collections::HashMap,
         ops::{Bound, Range, RangeBounds},
@@ -2407,6 +2454,86 @@ mod tests {
         )?;
         assert_eq!(items, [0, 1]);
         assert_eq!(items.as_ptr(), db_ptr);
+        Ok(())
+    }
+
+    #[reth_concurrency::test]
+    fn direct_in_memory_changesets_match_plain_state_reverts() -> eyre::Result<()> {
+        let mut writer = test_canonical_in_memory_state_writer(InMemoryState::new().1);
+        let mut block1 = TestBlockBuilder::eth().get_executed_block_with_number(1, B256::ZERO);
+        let mut block2 = TestBlockBuilder::eth()
+            .get_executed_block_with_number(2, block1.recovered_block.hash());
+        let mut block3 = TestBlockBuilder::eth()
+            .get_executed_block_with_number(3, block2.recovered_block.hash());
+        let address = Address::with_last_byte(1);
+        let other = Address::with_last_byte(2);
+        let wipe = AccountRevert { wipe_storage: true, ..Default::default() };
+        let mut storage_only = AccountRevert::default();
+        storage_only.storage.insert(U256::ZERO, RevertToSlot::Destroyed);
+        let mut created =
+            AccountRevert { account: AccountInfoRevert::DeleteIt, ..Default::default() };
+        created.storage.insert(U256::ZERO, RevertToSlot::Some(U256::ONE));
+        created.storage.insert(U256::from(42), RevertToSlot::Some(U256::MAX));
+        let changed = AccountRevert {
+            account: AccountInfoRevert::RevertTo(AccountInfo { nonce: 7, ..Default::default() }),
+            ..Default::default()
+        };
+        let reverts1 = Reverts::new(vec![
+            vec![(address, wipe), (other, changed.clone())],
+            vec![(address, storage_only)],
+            vec![(address, created)],
+            vec![(address, changed.clone())],
+        ]);
+        let reverts2 = Reverts::new(vec![vec![(other, AccountRevert::default())]]);
+        let reverts3 = Reverts::new(vec![vec![(other, changed)]]);
+        Arc::make_mut(&mut block1.execution_output).state.reverts = reverts1.clone();
+        Arc::make_mut(&mut block2.execution_output).state.reverts = reverts2.clone();
+        Arc::make_mut(&mut block3.execution_output).state.reverts = reverts3.clone();
+
+        writer.update_chain(NewCanonicalChain::Commit { new: vec![block1, block2, block3] });
+        let provider = ConsistentProvider::new(
+            create_test_provider_factory(),
+            writer.canonical_in_memory_state().clone(),
+        )?;
+
+        let mut expected_accounts_range = Vec::new();
+        let mut expected_storage_range = Vec::new();
+        for (block_num, reverts) in [(1, &reverts1), (2, &reverts2), (3, &reverts3)] {
+            let plain = reverts.to_plain_state_reverts();
+            let expected_accounts: Vec<_> = plain
+                .accounts
+                .into_iter()
+                .flatten()
+                .map(|(address, info)| AccountBeforeTx { address, info: info.map(Into::into) })
+                .collect();
+            let expected_storage: Vec<_> = plain
+                .storage
+                .into_iter()
+                .flatten()
+                .flat_map(|revert| {
+                    revert.storage_revert.into_iter().map(move |(key, value)| {
+                        (
+                            BlockNumberAddress((block_num, revert.address)),
+                            StorageEntry::new(key.into(), value.to_previous_value()),
+                        )
+                    })
+                })
+                .collect();
+
+            assert_eq!(provider.account_block_changeset(block_num)?, expected_accounts);
+            assert_eq!(provider.storage_changeset(block_num)?, expected_storage);
+            expected_accounts_range
+                .extend(expected_accounts.into_iter().map(|row| (block_num, row)));
+            expected_storage_range.extend(expected_storage);
+        }
+
+        let actual_accounts_range = provider.account_changesets_range(1..=3)?;
+        assert_eq!(actual_accounts_range, expected_accounts_range);
+        assert_eq!(actual_accounts_range.capacity(), expected_accounts_range.len());
+
+        let actual_storage_range = provider.storage_changesets_range(1..=3)?;
+        assert_eq!(actual_storage_range, expected_storage_range);
+        assert_eq!(actual_storage_range.capacity(), expected_storage_range.len());
         Ok(())
     }
 }
