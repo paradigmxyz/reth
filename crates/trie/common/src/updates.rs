@@ -7,7 +7,7 @@ use alloc::{
     vec::Vec,
 };
 use alloy_primitives::{
-    map::{B256Map, HashMap, HashSet},
+    map::{B256Map, Entry, HashMap, HashSet},
     FixedBytes, B256,
 };
 
@@ -58,12 +58,34 @@ impl TrieUpdates {
     }
 
     /// Extends the trie updates.
-    pub fn extend(&mut self, other: Self) {
+    pub fn extend(&mut self, mut other: Self) {
         self.extend_common(&other);
-        self.account_nodes.extend(exclude_empty_from_pair(other.account_nodes));
-        self.removed_nodes.extend(exclude_empty(other.removed_nodes));
-        for (hashed_address, storage_trie) in other.storage_tries {
-            self.storage_tries.entry(hashed_address).or_default().extend(storage_trie);
+        if self.account_nodes.is_empty() {
+            other.account_nodes.remove(&Nibbles::default());
+            self.account_nodes = other.account_nodes;
+        } else if !other.account_nodes.is_empty() {
+            self.account_nodes.reserve(other.account_nodes.len());
+            self.account_nodes.extend(exclude_empty_from_pair(other.account_nodes));
+        }
+        if self.removed_nodes.is_empty() {
+            other.removed_nodes.remove(&Nibbles::default());
+            self.removed_nodes = other.removed_nodes;
+        } else if !other.removed_nodes.is_empty() {
+            self.removed_nodes.reserve(other.removed_nodes.len());
+            self.removed_nodes.extend(exclude_empty(other.removed_nodes));
+        }
+        if !other.storage_tries.is_empty() {
+            self.storage_tries.reserve(other.storage_tries.len());
+            for (hashed_address, mut storage_trie) in other.storage_tries {
+                match self.storage_tries.entry(hashed_address) {
+                    Entry::Occupied(mut entry) => entry.get_mut().extend(storage_trie),
+                    Entry::Vacant(entry) => {
+                        storage_trie.storage_nodes.remove(&Nibbles::default());
+                        storage_trie.removed_nodes.remove(&Nibbles::default());
+                        entry.insert(storage_trie);
+                    }
+                }
+            }
         }
     }
 
@@ -72,17 +94,35 @@ impl TrieUpdates {
     /// Slightly less efficient than [`Self::extend`], but preferred to `extend(other.clone())`.
     pub fn extend_ref(&mut self, other: &Self) {
         self.extend_common(other);
-        self.account_nodes.extend(exclude_empty_from_pair(
-            other.account_nodes.iter().map(|(k, v)| (*k, v.clone())),
-        ));
-        self.removed_nodes.extend(exclude_empty(other.removed_nodes.iter().copied()));
-        for (hashed_address, storage_trie) in &other.storage_tries {
-            self.storage_tries.entry(*hashed_address).or_default().extend_ref(storage_trie);
+        if !other.account_nodes.is_empty() {
+            self.account_nodes.reserve(other.account_nodes.len());
+            self.account_nodes.extend(exclude_empty_from_pair(
+                other.account_nodes.iter().map(|(k, v)| (*k, v.clone())),
+            ));
+        }
+        if !other.removed_nodes.is_empty() {
+            self.removed_nodes.reserve(other.removed_nodes.len());
+            self.removed_nodes.extend(exclude_empty(other.removed_nodes.iter().copied()));
+        }
+        if !other.storage_tries.is_empty() {
+            self.storage_tries.reserve(other.storage_tries.len());
+            for (hashed_address, storage_trie) in &other.storage_tries {
+                self.storage_tries.entry(*hashed_address).or_default().extend_ref(storage_trie);
+            }
         }
     }
 
     fn extend_common(&mut self, other: &Self) {
-        self.account_nodes.retain(|nibbles, _| !other.removed_nodes.contains(nibbles));
+        if other.removed_nodes.is_empty() || self.account_nodes.is_empty() {
+            return;
+        }
+        if other.removed_nodes.len() < self.account_nodes.len() {
+            for nibbles in &other.removed_nodes {
+                self.account_nodes.remove(nibbles);
+            }
+        } else {
+            self.account_nodes.retain(|nibbles, _| !other.removed_nodes.contains(nibbles));
+        }
     }
 
     /// Extend trie updates with sorted data, converting directly into the unsorted `HashMap`
@@ -159,50 +199,61 @@ impl TrieUpdates {
 
     /// Converts trie updates into [`TrieUpdatesSorted`].
     pub fn into_sorted(mut self) -> TrieUpdatesSorted {
-        let mut account_nodes = self
-            .account_nodes
-            .drain()
-            .map(|(path, node)| {
-                // Updated nodes take precedence over removed nodes.
+        let mut account_nodes =
+            Vec::with_capacity(self.account_nodes.len() + self.removed_nodes.len());
+        if self.removed_nodes.is_empty() {
+            account_nodes
+                .extend(self.account_nodes.into_iter().map(|(path, node)| (path, Some(node))));
+        } else if self.removed_nodes.len() <= self.account_nodes.len() {
+            // Updated nodes take precedence over removed nodes.
+            for path in self.removed_nodes {
+                if !self.account_nodes.contains_key(&path) {
+                    account_nodes.push((path, None));
+                }
+            }
+            account_nodes
+                .extend(self.account_nodes.into_iter().map(|(path, node)| (path, Some(node))));
+        } else {
+            for (path, node) in self.account_nodes {
                 self.removed_nodes.remove(&path);
-                (path, Some(node))
-            })
-            .collect::<Vec<_>>();
-
-        account_nodes.extend(self.removed_nodes.drain().map(|path| (path, None)));
+                account_nodes.push((path, Some(node)));
+            }
+            account_nodes.extend(self.removed_nodes.into_iter().map(|path| (path, None)));
+        }
         account_nodes.sort_unstable_by_key(|a| a.0);
 
-        let storage_tries = self
-            .storage_tries
-            .drain()
-            .map(|(hashed_address, updates)| (hashed_address, updates.into_sorted()))
-            .collect();
+        let mut storage_tries =
+            B256Map::with_capacity_and_hasher(self.storage_tries.len(), Default::default());
+        for (hashed_address, updates) in self.storage_tries {
+            storage_tries.insert(hashed_address, updates.into_sorted());
+        }
         TrieUpdatesSorted { account_nodes, storage_tries }
     }
 
     /// Creates a sorted copy without consuming self.
     /// More efficient than `.clone().into_sorted()` as it avoids cloning `HashMap` metadata.
     pub fn clone_into_sorted(&self) -> TrieUpdatesSorted {
-        let mut account_nodes = self
-            .account_nodes
-            .iter()
-            .map(|(path, node)| (*path, Some(node.clone())))
-            .collect::<Vec<_>>();
+        let mut account_nodes =
+            Vec::with_capacity(self.account_nodes.len() + self.removed_nodes.len());
+        account_nodes
+            .extend(self.account_nodes.iter().map(|(path, node)| (*path, Some(node.clone()))));
 
         // Add removed nodes that aren't already updated (updated nodes take precedence)
-        account_nodes.extend(
-            self.removed_nodes
-                .iter()
-                .filter(|path| !self.account_nodes.contains_key(*path))
-                .map(|path| (*path, None)),
-        );
+        if !self.removed_nodes.is_empty() {
+            account_nodes.extend(
+                self.removed_nodes
+                    .iter()
+                    .filter(|path| !self.account_nodes.contains_key(*path))
+                    .map(|path| (*path, None)),
+            );
+        }
         account_nodes.sort_unstable_by_key(|a| a.0);
 
-        let storage_tries = self
-            .storage_tries
-            .iter()
-            .map(|(&hashed_address, updates)| (hashed_address, updates.clone_into_sorted()))
-            .collect();
+        let mut storage_tries =
+            B256Map::with_capacity_and_hasher(self.storage_tries.len(), Default::default());
+        for (&hashed_address, updates) in &self.storage_tries {
+            storage_tries.insert(hashed_address, updates.clone_into_sorted());
+        }
         TrieUpdatesSorted { account_nodes, storage_tries }
     }
 
@@ -268,10 +319,22 @@ impl StorageTrieUpdates {
     }
 
     /// Extends storage trie updates.
-    pub fn extend(&mut self, other: Self) {
+    pub fn extend(&mut self, mut other: Self) {
         self.extend_common(&other);
-        self.storage_nodes.extend(exclude_empty_from_pair(other.storage_nodes));
-        self.removed_nodes.extend(exclude_empty(other.removed_nodes));
+        if self.storage_nodes.is_empty() {
+            other.storage_nodes.remove(&Nibbles::default());
+            self.storage_nodes = other.storage_nodes;
+        } else if !other.storage_nodes.is_empty() {
+            self.storage_nodes.reserve(other.storage_nodes.len());
+            self.storage_nodes.extend(exclude_empty_from_pair(other.storage_nodes));
+        }
+        if self.removed_nodes.is_empty() {
+            other.removed_nodes.remove(&Nibbles::default());
+            self.removed_nodes = other.removed_nodes;
+        } else if !other.removed_nodes.is_empty() {
+            self.removed_nodes.reserve(other.removed_nodes.len());
+            self.removed_nodes.extend(exclude_empty(other.removed_nodes));
+        }
     }
 
     /// Extends storage trie updates.
@@ -279,14 +342,29 @@ impl StorageTrieUpdates {
     /// Slightly less efficient than [`Self::extend`], but preferred to `extend(other.clone())`.
     pub fn extend_ref(&mut self, other: &Self) {
         self.extend_common(other);
-        self.storage_nodes.extend(exclude_empty_from_pair(
-            other.storage_nodes.iter().map(|(k, v)| (*k, v.clone())),
-        ));
-        self.removed_nodes.extend(exclude_empty(other.removed_nodes.iter().copied()));
+        if !other.storage_nodes.is_empty() {
+            self.storage_nodes.reserve(other.storage_nodes.len());
+            self.storage_nodes.extend(exclude_empty_from_pair(
+                other.storage_nodes.iter().map(|(k, v)| (*k, v.clone())),
+            ));
+        }
+        if !other.removed_nodes.is_empty() {
+            self.removed_nodes.reserve(other.removed_nodes.len());
+            self.removed_nodes.extend(exclude_empty(other.removed_nodes.iter().copied()));
+        }
     }
 
     fn extend_common(&mut self, other: &Self) {
-        self.storage_nodes.retain(|nibbles, _| !other.removed_nodes.contains(nibbles));
+        if other.removed_nodes.is_empty() || self.storage_nodes.is_empty() {
+            return;
+        }
+        if other.removed_nodes.len() < self.storage_nodes.len() {
+            for nibbles in &other.removed_nodes {
+                self.storage_nodes.remove(nibbles);
+            }
+        } else {
+            self.storage_nodes.retain(|nibbles, _| !other.removed_nodes.contains(nibbles));
+        }
     }
 
     /// Extend storage trie updates with sorted data, converting directly into the unsorted
@@ -327,17 +405,27 @@ impl StorageTrieUpdates {
 
     /// Convert storage trie updates into [`StorageTrieUpdatesSorted`].
     pub fn into_sorted(mut self) -> StorageTrieUpdatesSorted {
-        let mut storage_nodes = self
-            .storage_nodes
-            .into_iter()
-            .map(|(path, node)| {
-                // Updated nodes take precedence over removed nodes.
+        let mut storage_nodes =
+            Vec::with_capacity(self.storage_nodes.len() + self.removed_nodes.len());
+        if self.removed_nodes.is_empty() {
+            storage_nodes
+                .extend(self.storage_nodes.into_iter().map(|(path, node)| (path, Some(node))));
+        } else if self.removed_nodes.len() <= self.storage_nodes.len() {
+            // Updated nodes take precedence over removed nodes.
+            for path in self.removed_nodes {
+                if !self.storage_nodes.contains_key(&path) {
+                    storage_nodes.push((path, None));
+                }
+            }
+            storage_nodes
+                .extend(self.storage_nodes.into_iter().map(|(path, node)| (path, Some(node))));
+        } else {
+            for (path, node) in self.storage_nodes {
                 self.removed_nodes.remove(&path);
-                (path, Some(node))
-            })
-            .collect::<Vec<_>>();
-
-        storage_nodes.extend(self.removed_nodes.into_iter().map(|path| (path, None)));
+                storage_nodes.push((path, Some(node)));
+            }
+            storage_nodes.extend(self.removed_nodes.into_iter().map(|path| (path, None)));
+        }
         storage_nodes.sort_unstable_by_key(|a| a.0);
 
         StorageTrieUpdatesSorted { storage_nodes }
@@ -346,19 +434,20 @@ impl StorageTrieUpdates {
     /// Creates a sorted copy without consuming self.
     /// More efficient than `.clone().into_sorted()` as it avoids cloning `HashMap` metadata.
     pub fn clone_into_sorted(&self) -> StorageTrieUpdatesSorted {
-        let mut storage_nodes = self
-            .storage_nodes
-            .iter()
-            .map(|(path, node)| (*path, Some(node.clone())))
-            .collect::<Vec<_>>();
+        let mut storage_nodes =
+            Vec::with_capacity(self.storage_nodes.len() + self.removed_nodes.len());
+        storage_nodes
+            .extend(self.storage_nodes.iter().map(|(path, node)| (*path, Some(node.clone()))));
 
         // Add removed nodes that aren't already updated (updated nodes take precedence)
-        storage_nodes.extend(
-            self.removed_nodes
-                .iter()
-                .filter(|path| !self.storage_nodes.contains_key(*path))
-                .map(|path| (*path, None)),
-        );
+        if !self.removed_nodes.is_empty() {
+            storage_nodes.extend(
+                self.removed_nodes
+                    .iter()
+                    .filter(|path| !self.storage_nodes.contains_key(*path))
+                    .map(|path| (*path, None)),
+            );
+        }
         storage_nodes.sort_unstable_by_key(|a| a.0);
 
         StorageTrieUpdatesSorted { storage_nodes }
