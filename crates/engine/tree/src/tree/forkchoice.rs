@@ -247,19 +247,27 @@ where
                 return Ok(Some(TreeOutcome::new(OnForkChoiceUpdated::invalid_state())));
             }
 
-            // We need to effectively unwind the _canonical_ chain to the FCU's head, which is
-            // part of the canonical chain. We need to update the latest block state to reflect
-            // the canonical ancestor. This ensures that state providers and the transaction
-            // pool operate with the correct chain state after forkchoice update processing, and
-            // new payloads built on the reorg'd head will be added to the tree immediately.
-            if always_trigger_payload_job && self.config.unwind_canonical_header() {
+            let may_skip = self.may_skip_forkchoice_update_for_canonical_ancestor(
+                &canonical_header,
+                &state,
+            )?;
+
+            if canonical_header.hash() != self.state.tree_state.canonical_block_hash() &&
+                (!may_skip ||
+                    (always_trigger_payload_job && self.config.unwind_canonical_header()))
+            {
                 self.update_latest_block_to_canonical_ancestor(&canonical_header)?;
+                if !may_skip {
+                    if let Err(outcome) = self.ensure_consistent_forkchoice_state(state) {
+                        return Ok(Some(TreeOutcome::new(outcome)));
+                    }
+                }
             }
 
             // A canonical ancestor at or above the latest known finalized block can become the
             // parent of the next block, e.g. when the CL wants to reorg out the current head.
-            // The canonical chain remains untouched here; the block built on the ancestor
-            // triggers the actual reorg once it is inserted via newPayload and FCU'd.
+            // When the skip clause applies and no unwind was performed, the canonical tip may
+            // stay above the FCU head until a descendant payload is built.
             if let Some(attr) = attrs {
                 debug!(target: "engine::tree", head = canonical_header.number(), "handling payload attributes for canonical head");
                 // Clone only when we actually need to process the attributes
@@ -268,8 +276,6 @@ where
                 return Ok(Some(TreeOutcome::new(updated)));
             }
 
-            // The head block is already canonical and we're not processing payload attributes,
-            // so we're not triggering a payload job and can return right away
             return Ok(Some(Self::valid_outcome(state)));
         }
 
@@ -365,6 +371,43 @@ where
             };
 
         Ok((canonical_hash == Some(hash)).then_some(header))
+    }
+
+    /// Returns the block number of the latest known finalized block, if any.
+    ///
+    /// A forkchoice update MAY carry a zero finalized hash without clearing previously established
+    /// finality, so the in-memory finalized marker is preferred. If no finalized block has been
+    /// recorded yet, a nonzero finalized hash on the forkchoice state is used when it is
+    /// canonical.
+    fn latest_known_finalized_number(
+        &self,
+        state: &ForkchoiceState,
+    ) -> ProviderResult<Option<u64>> {
+        if let Some(finalized) = self.canonical_in_memory_state().get_finalized_num_hash() {
+            return Ok(Some(finalized.number))
+        }
+        if state.finalized_block_hash.is_zero() {
+            return Ok(None)
+        }
+        Ok(self
+            .find_canonical_header(state.finalized_block_hash)?
+            .map(|header| header.number()))
+    }
+
+    /// Whether the Engine API forkchoice skip clause applies for a canonical ancestor update.
+    ///
+    /// Client software MAY skip a forkchoice update without building if there is a known finalized
+    /// block and the head is a valid ancestor of that block. See the
+    /// [Engine API `engine_forkchoiceUpdated` specification](https://github.com/ethereum/execution-apis/blob/main/src/engine/paris.md#engine_forkchoiceupdatedv1).
+    fn may_skip_forkchoice_update_for_canonical_ancestor(
+        &self,
+        canonical_header: &SealedHeader<N::BlockHeader>,
+        state: &ForkchoiceState,
+    ) -> ProviderResult<bool> {
+        let Some(finalized_number) = self.latest_known_finalized_number(state)? else {
+            return Ok(false)
+        };
+        Ok(canonical_header.number() <= finalized_number)
     }
 
     /// Checks that nonzero safe and finalized hashes belong to the chain defined by the FCU head.
