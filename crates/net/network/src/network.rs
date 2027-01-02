@@ -602,6 +602,10 @@ pub(crate) enum NetworkHandleMessage<N: NetworkPrimitives = EthNetworkPrimitives
     DisconnectPeer(PeerId, Option<DisconnectReason>),
     /// Disconnects the session identified by its request channel if it is still active.
     DisconnectSession(PeerRequestSender<PeerRequest<N>>, DisconnectReason),
+    /// Penalize the supplying session and disconnect it for a breach on the same fork.
+    InvalidFrame(PeerRequestSender<PeerRequest<N>>),
+    /// Changes reputation only while the supplying session is still active.
+    SessionReputationChange(PeerRequestSender<PeerRequest<N>>, ReputationChangeKind),
     /// Bans a peer and disconnects an active non-trusted session if one exists.
     BanPeer(PeerId),
     /// Unbans a peer.

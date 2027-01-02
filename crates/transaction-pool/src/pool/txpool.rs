@@ -28,7 +28,7 @@ use alloy_consensus::{
         EIP1559_TX_TYPE_ID, EIP2930_TX_TYPE_ID, EIP4844_TX_TYPE_ID, EIP7702_TX_TYPE_ID,
         KECCAK_EMPTY, LEGACY_TX_TYPE_ID,
     },
-    Transaction,
+    Transaction, Typed2718,
 };
 use alloy_eips::{
     eip1559::{ETHEREUM_BLOCK_GAS_LIMIT_30M, MIN_PROTOCOL_BASE_FEE},
@@ -664,6 +664,15 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.get(hash).or_else(|| self.get(self.all_transactions.frame_hashes.get(hash)?))
     }
 
+    /// Only a live entry that passed public prefix validation counts as an incumbent.
+    pub(crate) fn has_validated_frame(&self, id: &TxHash) -> bool {
+        let all = &self.all_transactions;
+        all.frame_hashes
+            .get(id)
+            .and_then(|hash| all.by_hash.get(hash))
+            .is_some_and(|tx| tx.transaction.frame_validation().is_some())
+    }
+
     /// Returns transactions for the multiple given hashes, if they exist.
     pub(crate) fn get_all(
         &self,
@@ -879,7 +888,10 @@ impl<T: TransactionOrdering> TxPool<T> {
         mut on_chain_nonce: u64,
         on_chain_code_hash: Option<B256>,
     ) -> PoolResult<AddedTransaction<T::Transaction>> {
-        if self.contains(tx.hash()) {
+        // A different proof for this ID may have finished validation while we held no lock.
+        if self.contains(tx.hash()) ||
+            (tx.transaction.is_eip8141() && self.has_validated_frame(tx.transaction.rpc_hash()))
+        {
             return Err(PoolError::new(*tx.hash(), PoolErrorKind::AlreadyImported))
         }
 
@@ -1009,7 +1021,8 @@ impl<T: TransactionOrdering> TxPool<T> {
                     } => Err(PoolError::new(
                         *transaction.hash(),
                         PoolErrorKind::InvalidTransaction(
-                            InvalidPoolTransactionError::ExceedsGasLimit(
+                            InvalidPoolTransactionError::exceeds_block_gas_limit(
+                                transaction.transaction.is_eip8141(),
                                 tx_gas_limit,
                                 block_gas_limit,
                             ),

@@ -8,7 +8,7 @@
 //! Every tracked hash is in exactly one of two states:
 //!
 //! - _pending_: waiting for one of the peers that announced it, its _candidates_, to become idle
-//! - _fetching_: part of exactly one inflight request
+//! - _fetching_: part of one request, including validation of a returned full sidecar
 //!
 //! A hash remembers the peers that announced it as candidates. Each peer keeps a FIFO queue of
 //! hashes to request, and the first peers to announce a hash get it queued right away. Later
@@ -20,7 +20,7 @@
 //! total number of pending hashes. FIFO refers to the fetcher's input order; callers may
 //! reorder or deduplicate hashes within a wire announcement.
 //!
-//! When a request resolves, delivered hashes are dropped from tracking. Undelivered hashes go back
+//! Delivered hashes are dropped after any full sidecar is checked. Undelivered hashes go back
 //! to pending and are queued for their remaining candidates, most recent announcers first, or are
 //! dropped if none remain. The responding peer is dropped as a candidate for every undelivered
 //! hash that precedes the last delivered hash of the request, treating it as skipped, and for
@@ -57,19 +57,24 @@ use super::{
             AVERAGE_BYTE_SIZE_TX_ENCODED, MAX_COUNT_CANDIDATE_PEERS_PER_HASH,
             MAX_COUNT_EAGER_CANDIDATE_PEERS_PER_HASH, MAX_FETCH_ATTEMPTS_PER_HASH,
         },
+        tx_manager::DEFAULT_MAX_COUNT_BAD_IMPORTS,
         SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE,
         SOFT_LIMIT_COUNT_HASHES_IN_GET_POOLED_TRANSACTIONS_REQUEST,
     },
     PeerMetadata,
 };
-use crate::metrics::TransactionFetcherMetrics;
-use alloy_consensus::transaction::PooledTransaction;
-use alloy_eips::eip7594::MAX_BLOBS_PER_TX_FUSAKA;
+use crate::{cache::LruMap, metrics::TransactionFetcherMetrics};
+use alloy_consensus::{
+    transaction::{PooledTransaction, TxHashRef},
+    Transaction,
+};
+use alloy_eips::{eip7594::MAX_BLOBS_PER_TX_FUSAKA, Typed2718};
 use alloy_primitives::{
     map::{B256Map, B256Set, Entry, FbBuildHasher, HashMap},
     TxHash,
 };
 use futures::{stream::FuturesUnordered, Future, FutureExt, Stream, StreamExt};
+use reth_concurrency::_async::time;
 use reth_eth_wire::{EthVersion, GetPooledTransactions, PooledTransactions};
 use reth_eth_wire_types::{EthNetworkPrimitives, NetworkPrimitives};
 use reth_network_api::PeerRequest;
@@ -108,6 +113,8 @@ pub struct TransactionFetcher<N: NetworkPrimitives = EthNetworkPrimitives> {
     peers: HashMap<PeerKey, PeerState>,
     /// Maps peer ids to their compact key.
     peer_keys: HashMap<PeerId, PeerKey, FbBuildHasher<64>>,
+    /// Peer deadlines survive reconnects and are checked before settling a response.
+    pub(super) frame_validation_backoff: LruMap<PeerId, time::Instant, FbBuildHasher<64>>,
     /// Key assigned to the next new peer. Keys are never reused, so the candidates of a hash can
     /// safely refer to peers that disconnected in the meantime.
     next_peer_key: u32,
@@ -129,7 +136,7 @@ pub struct TransactionFetcher<N: NetworkPrimitives = EthNetworkPrimitives> {
     scratch_queue: Vec<(TxHash, u64)>,
     /// Configured limits.
     config: TransactionFetcherConfig,
-    metrics: TransactionFetcherMetrics,
+    pub(super) metrics: TransactionFetcherMetrics,
 }
 
 impl<N: NetworkPrimitives> TransactionFetcher<N> {
@@ -143,6 +150,10 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             order: Default::default(),
             peers: Default::default(),
             peer_keys: Default::default(),
+            frame_validation_backoff: LruMap::with_hasher(
+                DEFAULT_MAX_COUNT_BAD_IMPORTS,
+                Default::default(),
+            ),
             next_peer_key: 0,
             next_request_id: 0,
             next_generation: 0,
@@ -172,7 +183,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         self.hashes.len().saturating_sub(self.num_fetching)
     }
 
-    /// Returns the number of hashes that are part of an inflight request.
+    /// Returns the number of hashes being fetched or awaiting full sidecar validation.
     pub const fn num_fetching_hashes(&self) -> usize {
         self.num_fetching
     }
@@ -188,6 +199,10 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             .get(peer_id)
             .and_then(|key| self.peers.get(key))
             .is_none_or(|peer| peer.inflight == 0)
+    }
+
+    pub(super) fn frame_import_throttled(&self, peer: &PeerId) -> bool {
+        self.frame_validation_backoff.peek(peer).is_some_and(|until| *until > time::Instant::now())
     }
 
     /// Records hashes announced by the peer and queues them for fetching.
@@ -452,6 +467,23 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
     pub fn on_transactions_received<'a>(&mut self, hashes: impl IntoIterator<Item = &'a TxHash>) {
         for hash in hashes {
             self.remove_hash(hash);
+        }
+    }
+
+    /// Returns whether a delivered full sidecar is still awaiting pool validation.
+    pub(super) fn is_awaiting_sidecar(&self, hash: &TxHash) -> bool {
+        self.hashes.get(hash).is_some_and(|entry| entry.awaiting_sidecar)
+    }
+
+    /// Settle a full sidecar delivery using the original candidates and attempt count.
+    pub(super) fn on_sidecar_result(&mut self, hash: TxHash, retry: bool) {
+        let Some(entry) = self.hashes.get(&hash).filter(|entry| entry.awaiting_sidecar) else {
+            return
+        };
+        if retry && let Some((key, request_id)) = entry.fetching_by {
+            self.retry_delivery(key, request_id, hash);
+        } else {
+            self.remove_hash(&hash);
         }
     }
 
@@ -822,11 +854,48 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         let mut delivered = std::mem::take(&mut self.scratch_delivered);
         delivered.clear();
 
+        let current_session = self.peer_keys.get(&peer_id) == Some(&key);
         let outcome = result.map(|mut transactions| {
+            // The cell fetcher needs the sending session. Leave its bodies undelivered so
+            // on_delivery retries them with the remaining announcers.
+            if !current_session && version.is_eth72_or_newer() {
+                transactions.0.retain(SignedTransaction::is_broadcastable_in_full);
+            }
             let check =
                 self.check_response(&mut transactions, &requested, announced, &mut delivered);
+            if !check.mismatched && self.frame_import_throttled(&peer_id) {
+                // Retry each withheld frame separately so the truncation heuristic can't
+                // select the same throttled peer again at the end of a mixed response.
+                transactions.0.retain(|tx| {
+                    if !tx.is_eip8141() {
+                        return true
+                    }
+                    self.metrics.throttled_frame_transactions.increment(1);
+                    self.retry_delivery(key, request_id, *tx.tx_hash());
+                    false
+                });
+            }
             (transactions, check)
         });
+
+        let mut sidecars = Vec::new();
+        // A matching payload hash does not authenticate its sidecar. Keep the original
+        // request assigned until the pool checks it. Eth/72 verifies cells separately.
+        if !version.is_eth72_or_newer() &&
+            let Ok((transactions, check)) = &outcome &&
+            !check.mismatched &&
+            check.blobs > 0
+        {
+            for tx in &transactions.0 {
+                if tx.blob_count().unwrap_or_default() > 0 &&
+                    let Some(entry) = self.hashes.get_mut(tx.tx_hash()) &&
+                    entry.fetching_by == Some((key, request_id))
+                {
+                    entry.awaiting_sidecar = true;
+                    sidecars.push(*tx.tx_hash());
+                }
+            }
+        }
 
         let timed_out = matches!(&outcome, Err(RequestError::Timeout));
         let blob_capped =
@@ -855,7 +924,9 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                         version,
                         client_version,
                         transactions,
+                        sidecars,
                         report_peer: unsolicited > 0,
+                        current_session,
                     }
                 } else if unsolicited > 0 {
                     // the peer only sent transactions we didn't ask for
@@ -917,8 +988,12 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         FetchEvent::AnnouncementMismatch { peer_id }
     }
 
-    /// Settles the requested hashes of a resolved request: delivered hashes are dropped and
-    /// undelivered hashes are rescheduled for their remaining candidates.
+    /// Retry a single rejected delivery without treating it as a truncated response.
+    fn retry_delivery(&mut self, key: PeerKey, request_id: u64, hash: TxHash) {
+        self.on_delivery(key, request_id, &[hash], &B256Set::default(), false, false);
+    }
+
+    /// Keep unchecked sidecars assigned, drop completed hashes and reschedule failures.
     fn on_delivery(
         &mut self,
         key: PeerKey,
@@ -948,17 +1023,18 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
 
         // iterate in reverse so that queueing at the front of a queue preserves the request order
         for (idx, hash) in requested.iter().enumerate().rev() {
-            if delivered.contains(hash) {
-                self.remove_hash(hash);
-                continue
-            }
-
-            // the hash was received elsewhere in the meantime, or was even announced and assigned
-            // to another peer again
+            // A newer request for the same hash has its own candidates.
             let Some(entry) = self.hashes.get_mut(hash) else { continue };
             if entry.fetching_by != Some((key, request_id)) {
                 continue
             }
+            if delivered.contains(hash) {
+                if !entry.awaiting_sidecar {
+                    self.remove_hash(hash);
+                }
+                continue
+            }
+            entry.awaiting_sidecar = false;
             entry.fetching_by = None;
             self.num_fetching -= 1;
 
@@ -1081,9 +1157,10 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             assert!(ordered.contains(hash), "{hash} is missing from the eviction order");
             if let Some((peer, request_id)) = entry.fetching_by {
                 assert!(
-                    self.inflight.iter().any(|request| request.peer == peer &&
-                        request.request_id == request_id &&
-                        request.hashes.contains(hash)),
+                    entry.awaiting_sidecar ||
+                        self.inflight.iter().any(|request| request.peer == peer &&
+                            request.request_id == request_id &&
+                            request.hashes.contains(hash)),
                     "fetching hash has no matching request"
                 );
             }
@@ -1243,6 +1320,10 @@ pub enum FetchEvent<T = PooledTransaction> {
     TransactionsFetched {
         /// The ID of the peer from which transactions were fetched.
         peer_id: PeerId,
+        /// Full sidecars whose requests remain open until pool validation.
+        sidecars: Vec<TxHash>,
+        /// Whether the original session is still tracked when the response is processed.
+        current_session: bool,
         /// The negotiated protocol of the session that served the response.
         version: EthVersion,
         /// The client version of the session that served the response.
@@ -1319,6 +1400,8 @@ struct TxEntry {
     generation: u64,
     /// The peer and request currently fetching the transaction, if any.
     fetching_by: Option<(PeerKey, u64)>,
+    /// The response arrived but the pool has not checked its full sidecar yet.
+    awaiting_sidecar: bool,
     /// Sent requests for this entry, bounded independently of candidate replacement.
     attempts: usize,
     /// Peers dropped as candidates after failing to deliver the hash, whose announcements of it
@@ -1331,7 +1414,14 @@ impl TxEntry {
     fn new(peer: PeerKey, metadata: Option<TransactionMetadata>, generation: u64) -> Self {
         let mut candidates = SmallVec::new();
         candidates.push(Candidate::queued(peer, metadata));
-        Self { candidates, generation, fetching_by: None, attempts: 0, failed: SmallVec::new() }
+        Self {
+            candidates,
+            generation,
+            fetching_by: None,
+            awaiting_sidecar: false,
+            attempts: 0,
+            failed: SmallVec::new(),
+        }
     }
 
     fn has_candidate(&self, key: PeerKey) -> bool {
@@ -1618,7 +1708,8 @@ mod tests {
     use reth_eth_wire::EthVersion;
     use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
     use reth_transaction_pool::{
-        test_utils::MockTransactionFactory, EthPooledTransaction, PoolTransaction,
+        test_utils::{blob_tx_without_blobs, MockTransactionFactory},
+        EthPoolTransaction, EthPooledTransaction, PoolTransaction,
     };
     use test_case::test_case;
     use tokio::sync::mpsc;
@@ -2443,6 +2534,37 @@ mod tests {
         rig.dispatch();
         let (requested, _) = rig.take_request(peer_b).unwrap();
         assert_eq!(requested, hashes[1..]);
+    }
+
+    #[reth_concurrency::test]
+    fn buffered_eth72_response_retries_only_the_blob_body_after_disconnect() {
+        let mut rig = Rig::new();
+        let [sender, alternate] = [peer(1), peer(2)];
+        rig.add_peer(sender);
+        rig.peers.get_mut(&sender).unwrap().version = EthVersion::Eth72;
+        rig.add_peer(alternate);
+
+        let mut txs = pooled_txs(1);
+        let (blob, _) = blob_tx_without_blobs(1);
+        let sidecar = Arc::new(blob.blob_sidecar().unwrap().sidecar().clone());
+        txs.push(blob.try_into_pooled_eip4844(sidecar).unwrap().into_inner());
+        let hashes = hashes_of(&txs);
+        rig.announce(sender, &hashes);
+        rig.announce(alternate, &hashes);
+        assert_eq!(rig.dispatch(), 1);
+        let (_, response) = rig.take_request(sender).unwrap();
+        response.send(Ok(PooledTransactions(txs))).unwrap();
+        rig.disconnect(sender);
+
+        let Some(FetchEvent::TransactionsFetched { transactions, current_session, .. }) =
+            rig.next_event()
+        else {
+            panic!("expected the non-blob transaction")
+        };
+        assert!(!current_session);
+        assert_eq!(hashes_of(&transactions.0), hashes[..1]);
+        assert_eq!(rig.dispatch(), 1);
+        assert_eq!(rig.take_request(alternate).unwrap().0, hashes[1..]);
     }
 
     #[reth_concurrency::test]

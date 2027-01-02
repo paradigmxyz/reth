@@ -263,6 +263,8 @@ pub struct TransactionsManagerMetrics {
 #[derive(Metrics)]
 #[metrics(scope = "network")]
 pub struct TransactionFetcherMetrics {
+    /// Frame payloads and announcements withheld during per-peer validation backoff.
+    pub(crate) throttled_frame_transactions: Counter,
     /// Currently active outgoing [`GetPooledTransactions`](reth_eth_wire::GetPooledTransactions)
     /// requests.
     pub(crate) inflight_transaction_requests: Gauge,

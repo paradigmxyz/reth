@@ -57,9 +57,9 @@ type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, u64, Option<Cell
 type VerifyFuture<T> =
     Pin<Box<dyn Future<Output = (B256, Result<(PeerId, T), (usize, Option<PeerId>)>)> + Send>>;
 
-// A finished check: a transaction with its body's sender, or a peer that sent invalid cells with
-// whether the session that sent them is still open.
-type Checked<T> = Result<(PeerId, T), (PeerId, bool)>;
+// A verified transaction with its body's sender if still connected, or an invalid cell
+// sender and whether the sending session is still open.
+type Checked<T> = Result<(Option<PeerId>, T), (PeerId, bool)>;
 
 /// Most transactions waiting for their cells. This bounds the entries, while
 /// `MAX_BUFFERED_BYTES` bounds the bodies and cells they hold.
@@ -419,9 +419,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
 
     /// Advances requests and checks, and sends new requests to `peers`.
     ///
-    /// Returns the checks that finished: each transaction whose cells passed with the peer that
-    /// sent its body, or a peer whose own cells failed or don't match the body, with whether the
-    /// session that sent them is still open.
+    /// Returns verified transactions with the body's sender if still connected. For invalid
+    /// cells, returns the sender and whether the sending session is still open.
     pub(crate) fn poll<N: NetworkPrimitives>(
         &mut self,
         cx: &mut Context<'_>,
@@ -430,10 +429,16 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let mut checked = Vec::new();
         while let Poll::Ready(Some((hash, result))) = self.verifications.poll_next_unpin(cx) {
             match result {
-                Ok(tx) => {
+                Ok((peer, tx)) => {
+                    // A replacement session did not supply this body.
+                    let sender = self
+                        .pending
+                        .get(&hash)
+                        .filter(|pending| !pending.excludes(&peer))
+                        .map(|_| peer);
                     self.remove(&hash);
                     self.metrics.verified.increment(1);
-                    checked.push(Ok(tx));
+                    checked.push(Ok((sender, tx)));
                 }
                 Err((bytes, invalid)) => {
                     self.metrics.invalid.increment(1);
@@ -1086,7 +1091,7 @@ mod tests {
     async fn next_transactions(
         fetcher: &mut BlobFetcher<EthPooledTransaction>,
         peers: &Peers,
-    ) -> Vec<(PeerId, EthPooledTransaction)> {
+    ) -> Vec<(Option<PeerId>, EthPooledTransaction)> {
         reth_concurrency::_async::time::timeout(
             Duration::from_secs(10),
             std::future::poll_fn(|cx| fetcher.poll(cx, peers)),
@@ -1226,7 +1231,7 @@ mod tests {
         assert_eq!(request.cell_mask(0).unwrap(), BlobCellMask::DATA_COLUMNS);
         response.send(Ok(reply(hash, &cells, BlobCellMask::DATA_COLUMNS))).unwrap();
         let [(sender, tx)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
-        assert_eq!(sender, id);
+        assert_eq!(sender, Some(id));
         assert_eq!(tx.blob_cell_availability().unwrap().get(), BlobCellMask::DATA_COLUMNS);
         assert!(fetcher.pending.is_empty());
     }
@@ -1887,7 +1892,7 @@ mod tests {
         let (request, response) = next_request(&mut rxs[2]);
         response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
         let [(sender, _)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
-        assert_eq!(sender, ids[2]);
+        assert_eq!(sender, Some(ids[2]));
         assert!(rxs[0].try_recv().is_err() && rxs[1].try_recv().is_err());
     }
 
@@ -1936,7 +1941,7 @@ mod tests {
         let (request, response) = next_request(&mut rxs[2]);
         response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
         let [(sender, _)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
-        assert_eq!(sender, ids[2]);
+        assert_eq!(sender, Some(ids[2]));
         assert_consistent(&fetcher);
     }
 

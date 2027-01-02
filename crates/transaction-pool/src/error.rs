@@ -257,6 +257,9 @@ pub enum Eip8141PoolTransactionError {
     /// The transaction violates a structural EIP-8141 constraint.
     #[error("invalid EIP-8141 transaction: {0}")]
     InvalidTransaction(#[source] TxEip8141ValidationError),
+    /// The frame belongs to another chain.
+    #[error("EIP-8141 chain ID mismatch")]
+    ChainIdMismatch,
     /// Public admission requires EIP-8141 validation-frame simulation.
     #[error("public EIP-8141 mempool validation is unavailable")]
     PublicMempoolValidationUnavailable,
@@ -266,6 +269,9 @@ pub enum Eip8141PoolTransactionError {
     /// The current head has not activated EIP-8141 yet.
     #[error("EIP-8141 is not activated")]
     NotActivated,
+    /// A later head may have room for both gas reservations.
+    #[error("frame gas reservation {0} exceeds block gas limit {1}")]
+    ExceedsBlockGasLimit(u64, u64),
     /// A native protocol proof failed verification.
     #[error("EIP-8141 protocol proof failed")]
     ProofFailed,
@@ -351,6 +357,15 @@ pub enum InvalidPoolTransactionError {
 // === impl InvalidPoolTransactionError ===
 
 impl InvalidPoolTransactionError {
+    /// Classify the same capacity check at validation and at insertion after a head change.
+    pub(crate) const fn exceeds_block_gas_limit(is_frame: bool, gas: u64, limit: u64) -> Self {
+        if is_frame {
+            Self::Eip8141(Eip8141PoolTransactionError::ExceedsBlockGasLimit(gas, limit))
+        } else {
+            Self::ExceedsGasLimit(gas, limit)
+        }
+    }
+
     /// Returns a new [`InvalidPoolTransactionError::Other`] instance with the given
     /// [`PoolTransactionError`].
     pub fn other<E: PoolTransactionError + 'static>(err: E) -> Self {
@@ -470,9 +485,11 @@ impl InvalidPoolTransactionError {
             },
             Self::Eip8141(eip8141_err) => match eip8141_err {
                 Eip8141PoolTransactionError::InvalidTransaction(_) |
+                Eip8141PoolTransactionError::ChainIdMismatch |
                 Eip8141PoolTransactionError::ProofFailed => true,
                 Eip8141PoolTransactionError::PublicMempoolValidationUnavailable |
                 Eip8141PoolTransactionError::PublicMempoolPolicy(_) |
+                Eip8141PoolTransactionError::ExceedsBlockGasLimit(_, _) |
                 Eip8141PoolTransactionError::NotActivated => false,
             },
             Self::PriorityFeeBelowMinimum { .. } => false,
