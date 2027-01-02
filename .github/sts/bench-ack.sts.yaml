@@ -1,0 +1,15 @@
+# Allow the bench workflow's ack job to mint a short-lived token for org
+# membership checks, queue inspection, and PR comment acknowledgements.
+subject_pattern:
+  - repo:paradigmxyz/reth:ref:refs/heads/.+
+  - repo:paradigmxyz@97369466/reth@537233603:ref:refs/heads/.+
+claim_pattern:
+  repository_id: '537233603'
+  event_name: '(issue_comment|workflow_dispatch)'
+  job_workflow_ref: 'paradigmxyz/reth/\.github/workflows/bench\.yml@refs/heads/.+'
+permissions:
+  actions: read
+  contents: read
+  issues: write
+  members: read
+  pull_requests: write

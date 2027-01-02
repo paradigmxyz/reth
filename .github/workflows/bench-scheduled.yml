@@ -378,8 +378,6 @@ jobs:
 
       - name: Install dependencies
         id: install-deps
-        env:
-          DEREK_TOKEN: ${{ secrets.DEREK_TOKEN }}
         run: |
           mkdir -p "$HOME/.local/bin"
 
@@ -426,9 +424,6 @@ jobs:
           if ! command -v uv &>/dev/null; then
             curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$HOME/.local/bin" sh
           fi
-
-          # Configure git auth for private repos
-          git config --global url."https://x-access-token:${DEREK_TOKEN}@github.com/".insteadOf "https://github.com/"
 
           # thin-provisioning-tools (era_invalidate, required by schelk)
           if ! command -v era_invalidate &>/dev/null; then
@@ -510,8 +505,6 @@ jobs:
           TXGEN_DEPLOY_KEY: ${{ secrets.TXGEN_DEPLOY_KEY }}
           TXGEN_TOKEN: ${{ secrets.TXGEN_TOKEN }}
           GH_PROJECT_TOKEN: ${{ secrets.GH_PROJECT_TOKEN }}
-          DEREK_PAT: ${{ secrets.DEREK_PAT }}
-          DEREK_TOKEN: ${{ secrets.DEREK_TOKEN }}
           BENCH_REPO: ${{ github.repository }}
         run: |
           BASELINE_DIR="$(cd ../reth-baseline && pwd)"
@@ -780,23 +773,18 @@ jobs:
           uv run --frozen --project "$GITHUB_WORKSPACE/.bench-chart-workflow/scripts/bench-reth-charts" python3 .github/scripts/bench-reth-charts.py $CHART_ARGS
 
       - name: Upload results
+        id: upload-results
         if: "!cancelled()"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-scheduled-results
           path: ${{ env.BENCH_WORK_DIR }}
 
-      - name: Upload chart attachments
-        id: upload-charts
-        if: success() && env.BENCH_MODE != 'hourly'
-        env:
-          GH_TOKEN: ${{ secrets.DEREK_PAT }}
-        run: bash .github/scripts/bench-upload-charts.sh "$GITHUB_REPOSITORY" "$BENCH_WORK_DIR/charts" > "$BENCH_WORK_DIR/charts.md"
-
       - name: Write job summary
         if: success()
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          BENCH_RESULTS_URL: ${{ steps.upload-results.outputs.artifact-url }}
           INPUT_GRAFANA_URL: ${{ steps.metrics.outputs.grafana-url }}
         with:
           script: |
@@ -844,8 +832,8 @@ jobs:
               md += '\n';
             }
 
-            if (process.env.BENCH_MODE !== 'hourly') {
-              md += fs.readFileSync(process.env.BENCH_WORK_DIR + '/charts.md', 'utf8');
+            if (process.env.BENCH_MODE !== 'hourly' && process.env.BENCH_RESULTS_URL) {
+              md += `### Charts\n\n[Download bench-scheduled-results (includes chart PNGs)](${process.env.BENCH_RESULTS_URL})\n\n`;
             }
 
             const grafanaUrl = process.env.INPUT_GRAFANA_URL;

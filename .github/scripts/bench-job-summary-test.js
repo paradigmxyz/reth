@@ -20,8 +20,7 @@ for (const mode of ['engine', 'call']) {
       baseline: { name: 'main', ref: 'a'.repeat(40), stats },
       feature: { name: 'feature', ref: 'b'.repeat(40), stats },
     }));
-    const charts = '\n### Charts\n\n![Latency](https://github.com/user-attachments/assets/chart)\n';
-    if (mode === 'engine') fs.writeFileSync(path.join(directory, 'charts.md'), charts);
+    const charts = `### Charts\n\n[Download bench-results (includes chart PNGs)](${process.env.BENCH_RESULTS_URL})\n\n`;
     let markdown;
     await jobSummary({
       core: { summary: { addRaw(value) { markdown = value; return { async write() {} }; } } },
