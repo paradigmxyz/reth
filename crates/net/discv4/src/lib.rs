@@ -1584,6 +1584,22 @@ impl Discv4Service {
         // keep track of the pong
         self.received_pongs.on_pong(remote_id, remote_addr.ip());
 
+        // A ping in flight can displace the initial ping for the same ID at another IP.
+        // Keep the bond above, but verify the stored address before updating its entry.
+        if !matches!(reason, PingReason::AtCapacity { .. }) &&
+            let Some((stored, proven)) =
+                self.on_entry(remote_id, |entry| (entry.record, entry.has_endpoint_proof)) &&
+            stored.address.to_canonical() != node.address.to_canonical()
+        {
+            if !proven {
+                if !matches!(reason, PingReason::RePing) {
+                    self.notify(DiscoveryUpdate::Added(node));
+                }
+                self.try_ping(stored, PingReason::InitialInsert);
+            }
+            return
+        }
+
         match reason {
             PingReason::InitialInsert => {
                 self.update_on_pong(node, pong.enr_sq);
@@ -4679,13 +4695,22 @@ mod tests {
         };
         let empty = Err(mpsc::error::TryRecvError::Empty);
 
-        // The old IP is still bonded when a referral inserts the same ID at a new IP.
-        service.received_pongs.on_pong(id, old.address);
-        assert!(service.add_node(new));
-        let mut updates = service.update_stream().into_inner();
         let to = service.local_node_record.into();
         let expire = service.ping_expiration();
         let enr_sq = Some(enr.seq());
+
+        // A bond ping to the old IP displaces the initial ping to a new referral for the same ID.
+        let echo = service.send_ping(old, PingReason::EstablishBond);
+        assert!(service.add_node(new));
+        let mut updates = service.update_stream().into_inner();
+        service.on_pong(Pong { to, echo, expire, enr_sq }, old.udp_addr(), id);
+        assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Added(r)) if r == old));
+        assert!(service.has_bond(id, old.address));
+        assert_eq!(service.on_entry(id, |node| node.has_endpoint_proof), Some(false));
+        assert_eq!(service.pending_pings[&id].node, new);
+        assert!(!service.pending_enr_requests.contains_key(&id));
+
+        // An ENR request triggered by the old bond still goes to the old IP.
         let ping = Ping { from: old.into(), to, expire, enr_sq };
         service.on_ping(ping, old.udp_addr(), id, B256::random());
         assert_eq!(reply(&mut service, old.udp_addr()), empty);
@@ -4995,7 +5020,7 @@ mod tests {
         // The node pings from the referral's endpoint and is inserted with its own TCP port.
         free_farthest_bucket_slot(&mut service);
         let node = NodeRecord::new(endpoint, referral.id);
-        let ping = Ping {
+        let mut ping = Ping {
             from: node.into(),
             to: service.local_node_record.into(),
             expire: service.ping_expiration(),
@@ -5025,6 +5050,7 @@ mod tests {
         service.on_pong(make_pong(&service, echo_hash), other.udp_addr(), node.id);
         assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Removed(id)) if id == node.id));
         assert!(matches!(updates.try_recv(), Ok(DiscoveryUpdate::Added(r)) if r == other));
+        ping.from.tcp_port = 30304;
         service.on_ping(ping, endpoint, node.id, B256::random());
         assert!(updates.try_recv().is_err());
     }
