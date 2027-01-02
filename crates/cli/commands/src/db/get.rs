@@ -108,7 +108,7 @@ enum Subcommand {
         storage_key: Option<String>,
 
         /// List all shards for the given key (history tables only).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "block")]
         all_shards: bool,
 
         /// Output bytes instead of human-readable decoded value
@@ -676,7 +676,7 @@ mod tests {
 
     use super::*;
     use alloy_primitives::{address, b256, B256};
-    use clap::{Args, Parser};
+    use clap::{error::ErrorKind, Args, Parser};
     use reth_db_api::{
         models::{storage_sharded_key::StorageShardedKey, ShardedKey},
         AccountsHistory, HashedAccounts, Headers, StageCheckpoints, StoragesHistory,
@@ -730,5 +730,21 @@ mod tests {
                 18446744073709551615
             )
         );
+    }
+
+    #[test]
+    fn db_get_rejects_selecting_one_and_all_history_shards() {
+        for table in ["accounts-history", "storages-history"] {
+            let result = Command::try_parse_from([
+                "get",
+                "rocksdb",
+                table,
+                "0x0000000000000000000000000000000000000001",
+                "--block",
+                "123",
+                "--all-shards",
+            ]);
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::ArgumentConflict);
+        }
     }
 }
